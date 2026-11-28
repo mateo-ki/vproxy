@@ -11,7 +11,7 @@ use crate::proxy::{
     mihomo_dns_poison_overrides, optimize_traffic_rules, social_telegram_rules,
     streaming_media_rules, RoutingMode, TrafficRule,
 };
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, CornerRadius, Frame, Margin, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 
 /// 分流规则那行表头右侧动作组（一键更新 Geo 规则 + 导入规则 + 导出 JSON）预留的宽度。
 pub(crate) const RULES_ACTIONS_WIDTH: f32 = 320.0;
@@ -336,29 +336,49 @@ impl VpnApp {
                         let mut arrow_toggled = false;
                         let row_resp = ui
                             .horizontal(|ui| {
-                                let arrow = if is_expanded { "▾" } else { "▸" };
-                                let arrow_resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(arrow)
-                                                .small()
-                                                .strong()
-                                                .color(if is_expanded {
-                                                    theme::accent()
-                                                } else {
-                                                    theme::muted()
-                                                }),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(4)),
-                                    )
+                                // 独立展开图标：矢量画的小三角（▸/▾），不用文本字形——
+                                // ▸ (U+25B8) 在按钮文本样式下无字体覆盖会渲染成豆腐块。
+                                // 点图标展开/收起，行内其余区域仍可整行点击；
+                                // arrow_toggled 防止容器 interact 与按钮点击同帧双触发。
+                                let arrow_color = if is_expanded {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                };
+                                let (arrow_rect, arrow_resp) =
+                                    ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::click());
+                                let arrow_resp = arrow_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(if is_expanded {
                                         "收起该规则命中的域名与最近连接明细"
                                     } else {
                                         "展开该规则命中的域名与最近连接明细"
                                     });
+                                let icon_rect = arrow_rect
+                                    .shrink2(Vec2::new(3.5, 5.0))
+                                    .translate(Vec2::new(0.0, 0.5));
+                                let cx = icon_rect.center();
+                                let tip = if is_expanded {
+                                    Pos2::new(cx.x, icon_rect.max.y) // 展开：尖朝下 ▾
+                                } else {
+                                    Pos2::new(icon_rect.max.x, cx.y) // 收起：尖朝右 ▸
+                                };
+                                let (bl, tl) = if is_expanded {
+                                    (
+                                        Pos2::new(icon_rect.min.x, icon_rect.max.y - 2.0),
+                                        Pos2::new(icon_rect.min.x, icon_rect.min.y + 2.0),
+                                    )
+                                } else {
+                                    (
+                                        Pos2::new(icon_rect.min.x, icon_rect.max.y - 1.5),
+                                        Pos2::new(icon_rect.min.x, icon_rect.min.y + 1.5),
+                                    )
+                                };
+                                ui.painter().add(egui::epaint::PathShape::convex_polygon(
+                                    vec![tip, bl, tl],
+                                    arrow_color,
+                                    Stroke::NONE,
+                                ));
                                 if arrow_resp.clicked() {
                                     arrow_toggled = true;
                                     if is_expanded {
