@@ -18,12 +18,7 @@ fn is_unmatched_rule(rule: &str) -> bool {
         return true;
     }
     let b = r.as_bytes();
-    if b.len() >= 5
-        && (b[..5].eq_ignore_ascii_case(b"MATCH") || b[..5].eq_ignore_ascii_case(b"FINAL"))
-    {
-        return true;
-    }
-    false
+    b.len() >= 5 && (b[..5].eq_ignore_ascii_case(b"MATCH") || b[..5].eq_ignore_ascii_case(b"FINAL"))
 }
 
 /// 零堆内存分配的大小写无关子串搜索（针对 ASCII 路径执行零拷贝字节滑动窗口，非 ASCII 自动平滑回退）

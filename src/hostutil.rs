@@ -42,11 +42,7 @@ pub fn is_public_proxy_host(host: &str) -> bool {
 
     // Hostname: require at least one dot (reject bare "localhost"-like single labels
     // except we already rejected known ones; bare single labels are often junk).
-    if !lower.contains('.') {
-        return false;
-    }
-
-    true
+    lower.contains('.')
 }
 
 /// Hosts that free subscriptions often put as fake "nodes" (real websites / CDNs).
@@ -102,14 +98,10 @@ pub fn is_decoy_website_host(host: &str) -> bool {
         }
     }
     // Fastly / common CDN edge host patterns used as fake servers.
-    if lower.contains("fastly")
+    lower.contains("fastly")
         || lower.contains("cloudfront.net")
         || lower.ends_with(".cdn.cloudflare.net")
         || lower.contains("hosting-ip.com")
-    {
-        return true;
-    }
-    false
 }
 
 /// Host suitable for *quality export* (stricter than speedtest allow-list).

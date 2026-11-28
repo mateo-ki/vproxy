@@ -94,7 +94,7 @@ fn extract_skip_cert_verify(obj: &Map<String, Value>, node: &Node) -> bool {
         }
     }
     let raw_lower = node.raw.to_ascii_lowercase();
-    if raw_lower.contains("skip-cert-verify: true")
+    raw_lower.contains("skip-cert-verify: true")
         || raw_lower.contains("skip-cert-verify: 1")
         || raw_lower.contains("skip_cert_verify=1")
         || raw_lower.contains("skip_cert_verify=true")
@@ -102,10 +102,6 @@ fn extract_skip_cert_verify(obj: &Map<String, Value>, node: &Node) -> bool {
         || raw_lower.contains("allowinsecure=true")
         || raw_lower.contains("insecure=1")
         || raw_lower.contains("insecure=true")
-    {
-        return true;
-    }
-    false
 }
 
 fn node_to_clash_proxy(node: &Node) -> Option<Value> {

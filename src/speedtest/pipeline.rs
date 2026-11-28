@@ -84,14 +84,10 @@ pub fn reaches_proxy_stage(
             }
             // 若为域名，且解析出的地址疑似包含被投毒/保留地址，放行交由内核 DoH 尝试解析
             let is_domain = result.server.parse::<std::net::IpAddr>().is_err();
-            if is_domain
+            is_domain
                 && addresses
                     .iter()
                     .any(|sa| crate::speedtest::dns::is_suspected_polluted_ip(&sa.ip()))
-            {
-                return true;
-            }
-            false
         }
     }
 }
