@@ -11,7 +11,7 @@ use crate::proxy::{
     mihomo_dns_poison_overrides, optimize_traffic_rules, social_telegram_rules,
     streaming_media_rules, RoutingMode, TrafficRule,
 };
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 /// 分流规则那行表头右侧动作组（一键更新 Geo 规则 + 导入规则 + 导出 JSON）预留的宽度。
 pub(crate) const RULES_ACTIONS_WIDTH: f32 = 320.0;
@@ -291,7 +291,7 @@ impl VpnApp {
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                header_cell(ui, "命中的规则（点击行展开最近连接明细）");
+                header_cell(ui, "命中的规则（点击行或左侧箭头展开域名与连接明细）");
                 header_cell(ui, "派给");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     header_cell(ui, "条数 / 占比");
@@ -332,18 +332,41 @@ impl VpnApp {
                         let details = self.recent_rule_hit_details.get(&key);
                         let detail_count = details.map_or(0, std::collections::VecDeque::len);
 
+                        // 展开图标是否已在行内点击：防止容器 interact 同帧再触发一次
+                        let mut arrow_toggled = false;
                         let row_resp = ui
                             .horizontal(|ui| {
                                 let arrow = if is_expanded { "▾" } else { "▸" };
-                                ui.label(
-                                    RichText::new(arrow)
-                                        .small()
-                                        .color(if is_expanded {
-                                            theme::accent()
-                                        } else {
-                                            theme::muted()
-                                        }),
-                                );
+                                let arrow_resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(arrow)
+                                                .small()
+                                                .strong()
+                                                .color(if is_expanded {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::muted()
+                                                }),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if is_expanded {
+                                        "收起该规则命中的域名与最近连接明细"
+                                    } else {
+                                        "展开该规则命中的域名与最近连接明细"
+                                    });
+                                if arrow_resp.clicked() {
+                                    arrow_toggled = true;
+                                    if is_expanded {
+                                        self.expanded_rule_hit = None;
+                                    } else {
+                                        self.expanded_rule_hit = Some(key.clone());
+                                    }
+                                }
                                 ui.label(RichText::new(&hit.rule).color(theme::accent()).monospace());
                                 ui.label(RichText::new(format!("→ {}", hit.target)));
                                 if detail_count > 0 {
@@ -368,7 +391,7 @@ impl VpnApp {
                             .interact(egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                        if row_resp.clicked() {
+                        if row_resp.clicked() && !arrow_toggled {
                             if is_expanded {
                                 self.expanded_rule_hit = None;
                             } else {
@@ -384,6 +407,58 @@ impl VpnApp {
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    // 该规则命中的去重域名清单（按本轮实时连接样本聚合，
+                                    // 纯 IP 命中不在此列——那是 IP 规则的事，不是"域名"）
+                                    if let Some(list) = details.filter(|l| !l.is_empty()) {
+                                        let mut domains: Vec<&str> = Vec::new();
+                                        let mut seen = std::collections::HashSet::new();
+                                        for item in list.iter() {
+                                            let host = if item.host.is_empty() {
+                                                item.destination.as_str()
+                                            } else {
+                                                item.host.as_str()
+                                            };
+                                            if host.is_empty()
+                                                || host.parse::<std::net::IpAddr>().is_ok()
+                                                || !seen.insert(host.to_string())
+                                            {
+                                                continue;
+                                            }
+                                            domains.push(host);
+                                        }
+                                        if !domains.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "命中域名 {} 个",
+                                                        domains.len()
+                                                    ))
+                                                    .small()
+                                                    .strong()
+                                                    .color(theme::text_secondary()),
+                                                );
+                                                if ui
+                                                    .small_button("复制域名清单")
+                                                    .on_hover_text("每行一个域名，复制后可直接用于自定义分流规则")
+                                                    .clicked()
+                                                {
+                                                    copy_detail_text = Some(domains.join("\n"));
+                                                }
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                for domain in &domains {
+                                                    ui.label(
+                                                        RichText::new(*domain)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(theme::text_primary()),
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
                                     if let Some(list) = details.filter(|l| !l.is_empty()) {
                                         for (d_idx, item) in list.iter().enumerate() {
                                             ui.push_id(("rule_detail", &hit.rule, d_idx), |ui| {
