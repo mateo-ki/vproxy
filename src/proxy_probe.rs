@@ -529,6 +529,13 @@ async fn verify_nodes_with_mihomo_path(
                 };
                 let encoded = utf8_percent_encode(&proxy.name, NON_ALPHANUMERIC);
                 let url = format!("http://127.0.0.1:{controller_port}/proxies/{encoded}/delay");
+                let proxy_type = proxy
+                    .config
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let is_cold_tunnel = is_cold_start_udp_protocol(proxy_type)
+                    || proxy.config.get("dialer-proxy").is_some();
                 let mut outcome = probe_mihomo_target(
                     &client,
                     &url,
@@ -549,6 +556,26 @@ async fn verify_nodes_with_mihomo_path(
                     .await
                     {
                         outcome = Ok(cf_res);
+                    }
+                }
+                // 冷启动 UDP/QUIC 隧道（WireGuard / AWG / MASQUE / Hysteria / TUIC / 链式底座）：
+                // 首拍可能撞上 5~7 秒的隧道首次握手而被误判为 502/超时；拉长冷握手预算再复测一次。
+                if outcome.is_err() && is_cold_tunnel {
+                    let cold_budget_ms = timeout
+                        .as_millis()
+                        .max(8_000)
+                        .clamp(8_000, 15_000)
+                        .to_string();
+                    if let Ok(warm_res) = probe_mihomo_target(
+                        &client,
+                        &url,
+                        cold_budget_ms.as_str(),
+                        &primary_url,
+                        primary_label,
+                    )
+                    .await
+                    {
+                        outcome = Ok(warm_res);
                     }
                 }
                 // 二次复测取最小值：P2P 型网络（URnetwork 等）首次连接含组网协商，
@@ -660,6 +687,71 @@ async fn probe_single_http_204(
     }
 }
 
+pub(crate) fn is_cold_start_udp_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "wireguard" | "wg" | "awg" | "masque" | "hysteria" | "hysteria2" | "hy2" | "tuic"
+    )
+}
+
+/// 经本地 SOCKS5 入站对纯 IP 字面量发起一次轻量 TCP 拨号预热（默认 1.1.1.1:80）：
+/// 绕过刚拉起隧道时的本地 DNS 冷启动阻塞，把握手（最高 5~7s）走通后再跑上层 HTTP 204 测速，
+/// 避免把健康的 WireGuard / AWG / MASQUE 节点首拍误判成 502 死节点。
+pub(crate) async fn socks5_dial_ip_warmup(
+    socks_port: u16,
+    target_ip: [u8; 4],
+    target_port: u16,
+    timeout: Duration,
+) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).await.ok()?;
+        stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await.ok()?;
+        if greeting != [0x05, 0x00] {
+            return None;
+        }
+        let req = [
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            target_ip[0],
+            target_ip[1],
+            target_ip[2],
+            target_ip[3],
+            (target_port >> 8) as u8,
+            (target_port & 0xff) as u8,
+        ];
+        stream.write_all(&req).await.ok()?;
+        let mut reply_head = [0u8; 4];
+        stream.read_exact(&mut reply_head).await.ok()?;
+        if reply_head[0] != 0x05 || reply_head[1] != 0x00 {
+            return None;
+        }
+        let extra = match reply_head[3] {
+            0x01 => 6,
+            0x04 => 18,
+            0x03 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await.ok()?;
+                usize::from(len[0]) + 2
+            }
+            _ => 0,
+        };
+        if extra > 0 {
+            let mut tail = vec![0u8; extra];
+            let _ = stream.read_exact(&mut tail).await;
+        }
+        Some(true)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// 经本地 HTTP 代理端口探测连通性并返回统一延迟（unified-delay 口径）：
 /// 1. 主目标失败回退时独立重新计时，不把主目标的超时等待算入回退延迟；
 /// 2. 首轮成功后在同一 HTTP/1.1 Keep-Alive 隧道上复测一次纯 RTT，剔除冷握手耗时，
@@ -670,6 +762,29 @@ pub(crate) async fn probe_http_proxy_unified_delay(
 ) -> std::result::Result<(i64, &'static str), String> {
     let (primary, fallback) = crate::constants::network::resolve_probe_urls(test_url);
     probe_http_proxy_unified_delay_urls(client, &primary, &fallback).await
+}
+
+/// 带冷启动 SOCKS5 纯 IP 拨号预热的代理延迟探测：健康/TCP 节点零额外开销，仅在
+/// UDP/链式底座节点首测失败时尝试纯 IP 拨号预热握手并复测一次。
+pub(crate) async fn probe_http_proxy_unified_delay_with_warmup(
+    client: &reqwest::Client,
+    test_url: Option<&str>,
+    socks_port: Option<u16>,
+    is_cold_tunnel: bool,
+) -> std::result::Result<(i64, &'static str), String> {
+    let (primary, fallback) = crate::constants::network::resolve_probe_urls(test_url);
+    match probe_http_proxy_unified_delay_urls(client, &primary, &fallback).await {
+        Ok(res) => Ok(res),
+        Err(first_err) if is_cold_tunnel => {
+            if let Some(port) = socks_port {
+                let _ = socks5_dial_ip_warmup(port, [1, 1, 1, 1], 80, Duration::from_secs(7)).await;
+            }
+            probe_http_proxy_unified_delay_urls(client, &primary, &fallback)
+                .await
+                .map_err(|_| first_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(dead_code)]
@@ -1250,6 +1365,33 @@ mod tests {
             delay_ms < 90,
             "expected warm unified RTT < 90ms, got {delay_ms}ms"
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_ip_warmup_completes_handshake_without_dns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [0x05, 0x01, 0x00]);
+            stream.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x01]);
+            assert_eq!(&req[4..8], &[1, 1, 1, 1]);
+            assert_eq!(u16::from_be_bytes([req[8], req[9]]), 80);
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+
+        assert!(socks5_dial_ip_warmup(port, [1, 1, 1, 1], 80, Duration::from_secs(2)).await);
+        let _ = server.await;
     }
 
     #[test]

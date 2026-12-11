@@ -36,7 +36,10 @@ pub fn parse_uri(uri: &str, source_id: Option<&str>) -> Option<Node> {
     if lower.starts_with("ssr://") || lower.starts_with("shadowsocksr://") {
         return parse_ssr(&uri, source_id);
     }
-    if lower.starts_with("wireguard://") || lower.starts_with("wg://") {
+    if lower.starts_with("wireguard://")
+        || lower.starts_with("wg://")
+        || lower.starts_with("awg://")
+    {
         return parse_wireguard(&uri, source_id);
     }
     if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
@@ -704,6 +707,8 @@ fn parse_ssr(uri: &str, source_id: Option<&str>) -> Option<Node> {
 
 fn parse_wireguard(uri: &str, source_id: Option<&str>) -> Option<Node> {
     let normalized = uri
+        .replacen("awg://", "wireguard://", 1)
+        .replacen("AWG://", "wireguard://", 1)
         .replacen("wg://", "wireguard://", 1)
         .replacen("WG://", "wireguard://", 1);
     let (mut private_key, host, port, name, q) = if let Ok(url) = Url::parse(&normalized) {
@@ -786,6 +791,14 @@ fn parse_wireguard(uri: &str, source_id: Option<&str>) -> Option<Node> {
 
     let mtu: Option<u64> = q.get("mtu").and_then(|m| m.parse::<u64>().ok());
 
+    // AmneziaWG (AWG) 混淆参数 -> Mihomo `amnezia-wg-option` 规范字段
+    let mut awg_opts = serde_json::Map::new();
+    for key in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+        if let Some(val) = q.get(key).and_then(|v| v.trim().parse::<u64>().ok()) {
+            awg_opts.insert(key.to_string(), json!(val));
+        }
+    }
+
     let mut config = json!({
         "type": "wireguard",
         "server": host,
@@ -806,6 +819,12 @@ fn parse_wireguard(uri: &str, source_id: Option<&str>) -> Option<Node> {
         }
         if let Some(m) = mtu {
             obj.insert("mtu".into(), json!(m));
+        }
+        if !awg_opts.is_empty() {
+            obj.insert(
+                "amnezia-wg-option".into(),
+                serde_json::Value::Object(awg_opts),
+            );
         }
     }
 
@@ -1472,6 +1491,26 @@ mod tests {
             .expect("reserved array");
         assert_eq!(res.len(), 3);
         assert_eq!(res[0], 1);
+    }
+
+    #[test]
+    fn parses_amneziawg_uri_with_obfuscation_options() {
+        let uri = "awg://aW5pdGlhbF9wcml2YXRlX2tleQ==@engage.cloudflareclient.com:2408/?publickey=bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=&address=172.16.0.2/32&mtu=1280&jc=4&jmin=40&jmax=70&s1=15&s2=20&h1=101&h2=202&h3=303&h4=404#WARP-AWG";
+        let node = parse_uri(uri, None).expect("amneziawg parse");
+        assert_eq!(node.protocol, "wireguard");
+        assert_eq!(node.name, "WARP-AWG");
+        let awg = node
+            .config
+            .get("amnezia-wg-option")
+            .and_then(|v| v.as_object())
+            .expect("amnezia-wg-option object");
+        assert_eq!(awg.get("jc"), Some(&json!(4)));
+        assert_eq!(awg.get("jmin"), Some(&json!(40)));
+        assert_eq!(awg.get("jmax"), Some(&json!(70)));
+        assert_eq!(awg.get("s1"), Some(&json!(15)));
+        assert_eq!(awg.get("s2"), Some(&json!(20)));
+        assert_eq!(awg.get("h1"), Some(&json!(101)));
+        assert_eq!(awg.get("h4"), Some(&json!(404)));
     }
 
     #[test]

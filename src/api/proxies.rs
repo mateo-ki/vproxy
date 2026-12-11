@@ -601,8 +601,13 @@ async fn run_kernel_proxy_probe(
                 Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
             };
 
-            let outcome =
-                crate::proxy_probe::probe_http_proxy_unified_delay(&client, Some(test_url)).await;
+            let outcome = crate::proxy_probe::probe_http_proxy_unified_delay_with_warmup(
+                &client,
+                Some(test_url),
+                Some(runner.mixed_port),
+                crate::proxy_probe::is_cold_start_udp_protocol(&node.protocol),
+            )
+            .await;
             drop(runner);
 
             match outcome {

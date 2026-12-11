@@ -307,6 +307,8 @@ pub struct VpnApp {
     /// 核对结果只喂给「自动重开系统代理」那个开关，界面不显示（2026-10-15 他要求撤掉那条提示）。
     pub(crate) drift_checked_at: Option<std::time::Instant>,
     pub(crate) drift_busy: bool,
+    /// 被其他工具抢占系统代理后本轮已自动夺回的次数（上限 2 次，防与第三方软件死循环互抢）。
+    pub(crate) drift_rearm_attempts: u8,
 
     pub(crate) edit_auto_fetch: bool,
     pub(crate) edit_interval_min: u32,
@@ -864,6 +866,7 @@ impl VpnApp {
             parked_at: None,
             drift_checked_at: None,
             drift_busy: false,
+            drift_rearm_attempts: 0,
             edit_auto_fetch: false,
             edit_interval_min: 60,
             edit_auto_speed: false,

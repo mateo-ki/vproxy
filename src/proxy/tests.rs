@@ -724,6 +724,51 @@ fn online_mihomo_presets_enable_geo_updates() {
 }
 
 #[test]
+fn chinadirect_and_gfwlist_prepend_user_rules_ahead_of_presets() {
+    let selected = node(
+        "trojan",
+        json!({"server":"1.2.3.4","port":443,"password":"p"}),
+    );
+    let custom_proxy = TrafficRule {
+        matcher: RuleMatcher::DomainSuffix("internal-api.cn".into()),
+        action: RuleAction::Proxy,
+    };
+    let custom_reject = TrafficRule {
+        matcher: RuleMatcher::ProcessName("noisy.exe".into()),
+        action: RuleAction::Reject,
+    };
+
+    for routing_mode in [RoutingMode::ChinaDirect, RoutingMode::GfwList] {
+        let options = MihomoConfigOptions {
+            routing_mode,
+            rules: vec![custom_proxy.clone(), custom_reject.clone()],
+            ..MihomoConfigOptions::default()
+        };
+        let mihomo_cfg = build_mihomo_config(&selected, options.clone()).unwrap();
+        let mihomo_rules = mihomo_cfg["rules"].as_array().unwrap();
+        assert_eq!(mihomo_rules[0], "DOMAIN-SUFFIX,internal-api.cn,PROXY");
+        assert_eq!(mihomo_rules[1], "PROCESS-NAME,noisy.exe,REJECT");
+
+        let plan = lower_options_to_ir(&options, Some(&selected));
+        let vpcore_yaml = VpCoreCompiler::new()
+            .compile(&plan)
+            .unwrap()
+            .to_string_pretty()
+            .unwrap();
+        let domain_pos = vpcore_yaml
+            .find("DOMAIN-SUFFIX,internal-api.cn,PROXY")
+            .expect("custom domain rule must be present in VP-Core YAML");
+        let process_pos = vpcore_yaml
+            .find("PROCESS-NAME,noisy.exe,REJECT")
+            .expect("custom process rule must be present in VP-Core YAML");
+        let preset_pos = vpcore_yaml
+            .find("GEOSITE,category-ads-all,REJECT")
+            .expect("preset rule must follow user rules");
+        assert!(domain_pos < preset_pos && process_pos < preset_pos);
+    }
+}
+
+#[test]
 fn builds_tun_dns_and_ordered_routing_config() {
     let selected = node(
         "vless",

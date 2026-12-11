@@ -67,6 +67,10 @@ pub struct TunConfig {
     pub dns_hijack: Vec<String>,
     pub auto_route: bool,
     pub auto_detect_interface: bool,
+    /// Windows TUN 模式下把物理网卡 DNS 临时快照并重指到 TUN 网关对端（198.18.0.2 / fdfe:dcba:9876::2），
+    /// 彻底杜绝多宿主并发查询与 Win11 自动 DoH 泄露；停止或崩溃恢复时按快照自动还原。
+    #[serde(default)]
+    pub strict_dns_guard: bool,
 }
 
 impl Default for TunConfig {
@@ -76,6 +80,7 @@ impl Default for TunConfig {
             dns_hijack: vec!["any:53".into()],
             auto_route: true,
             auto_detect_interface: true,
+            strict_dns_guard: false,
         }
     }
 }
@@ -263,6 +268,20 @@ pub fn optimize_traffic_rules(rules: &[TrafficRule]) -> Vec<TrafficRule> {
         optimized.push(rule.clone());
     }
     optimized
+}
+
+/// 将用户规则置于预设分流规则之前，去重被前置同动作规则覆盖的预设条目。
+pub(crate) fn merge_user_and_preset_rules(
+    user_rules: &[TrafficRule],
+    preset: Vec<TrafficRule>,
+) -> (Vec<TrafficRule>, usize) {
+    if user_rules.is_empty() {
+        return (preset, 0);
+    }
+    let user_count = user_rules.len();
+    let mut combined = user_rules.to_vec();
+    combined.extend(preset);
+    (optimize_traffic_rules(&combined), user_count)
 }
 
 #[inline]

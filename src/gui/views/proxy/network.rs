@@ -285,6 +285,13 @@ impl VpnApp {
                                     &mut self.proxy_config.tun.auto_detect_interface,
                                     "自动检测网卡",
                                 );
+                                ui.checkbox(
+                                    &mut self.proxy_config.tun.strict_dns_guard,
+                                    "严格 DNS Guard",
+                                )
+                                .on_hover_text(
+                                    "开启后在管理员 TUN 启动时快照并把物理网卡 DNS 临时重指到 TUN 对端网关 (198.18.0.2 / fdfe:dcba:9876::2)，验证可用后再放行，退出或异常恢复时按快照还原，防止多宿主与 Win11 DoH 泄露。",
+                                );
                             });
                         }
 

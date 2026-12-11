@@ -4,7 +4,10 @@ use super::{NetworkProtocol, ProxyMode, RoutingMode, RuleAction, RuleMatcher};
 use crate::kernel::{find_kernel_executable, KernelKind};
 use crate::models::Node;
 use crate::proxy::compiler::BackendCompiler;
-use crate::proxy_probe::{probe_http_proxy_unified_delay, ProxyProbeProgress, ProxyProbeResult};
+use crate::proxy_probe::{
+    is_cold_start_udp_protocol, probe_http_proxy_unified_delay_with_warmup, ProxyProbeProgress,
+    ProxyProbeResult,
+};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -271,7 +274,13 @@ async fn probe_batch_with_sing_box(
                         .build()
                     {
                         Ok(client) => {
-                            probe_http_proxy_unified_delay(&client, test_url.as_deref()).await
+                            probe_http_proxy_unified_delay_with_warmup(
+                                &client,
+                                test_url.as_deref(),
+                                Some(port),
+                                is_cold_start_udp_protocol(&node.protocol),
+                            )
+                            .await
                         }
                         Err(error) => Err(error.to_string()),
                     },

@@ -41,13 +41,26 @@ pub const MIRROR_DIRECT_HOSTS: [&str; 4] = [
     "ghfast.top",
 ];
 
-/// 下载候选，按实测速度排序：Fastly 全球极速 CDN 优先（实测 8MB/s，2 秒下完），镜像与官方兜底。
-const UPSTREAMS: [&str; 4] = [
+/// 下载候选，按实测速度排序：Fastly / CDN 优先，镜像与官方兜底。
+/// `ghfast.top` 已同步登记在 `MIRROR_DIRECT_HOSTS` 中，直连镜像并发/对冲时不会误走代理死循环。
+const UPSTREAMS: [&str; 5] = [
     "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/",
     "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/",
+    "https://ghfast.top/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/",
     "https://gh-proxy.com/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/",
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/",
 ];
+
+const MMDB_UPSTREAMS: [&str; 5] = [
+    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
+    "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
+    "https://ghfast.top/https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/",
+    "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/",
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/",
+];
+
+/// 启动阶段预备 Geo 规则库的硬超时预算：避免弱网/无网新机长期阻塞内核启动。
+pub const STARTUP_GEO_PREP_BUDGET: Duration = Duration::from_secs(10);
 
 /// mihomo 的 `-d` 工作目录，geo 文件就放这里。
 pub fn mihomo_dir() -> PathBuf {
@@ -300,34 +313,15 @@ pub async fn ensure_meow_home_geo(home: &Path, proxy_url: Option<&str>) -> Resul
         }
     }
     if !mmdb_ok {
-        const MMDB_UPSTREAMS: [&str; 4] = [
-            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
-            "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/",
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/",
-        ];
-        let mmdb_task = async {
-            let mut builder = Client::builder()
-                .user_agent("vproxy geo-updater")
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(20));
-            if let Some(proxy_url) = proxy_url {
-                builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
-            } else {
-                builder = builder.no_proxy();
-            }
-            let client = builder.build()?;
-            let mut failures = Vec::new();
-            for upstream in MMDB_UPSTREAMS {
-                let url = format!("{upstream}Country.mmdb");
-                match download_into(&client, &url, &mmdb, "Country.mmdb").await {
-                    Ok(bytes) => return Ok(bytes),
-                    Err(error) => failures.push(format!("{}: {error}", host_of(&url))),
-                }
-            }
-            Err(anyhow!("{}", failures.join("；")))
-        };
-        match tokio::time::timeout(Duration::from_secs(25), mmdb_task).await {
+        let client = build_geo_client(proxy_url, GeoProvisionPolicy::STARTUP)?;
+        let mmdb_task = download_from_upstreams(
+            &client,
+            &MMDB_UPSTREAMS,
+            &mmdb,
+            "Country.mmdb",
+            GeoProvisionPolicy::STARTUP,
+        );
+        match tokio::time::timeout(Duration::from_secs(15), mmdb_task).await {
             Ok(Ok(bytes)) => {
                 report.push(format!("Country.mmdb 就绪 {}", human_mb(bytes)));
             }
@@ -335,7 +329,7 @@ pub async fn ensure_meow_home_geo(home: &Path, proxy_url: Option<&str>) -> Resul
                 return Err(anyhow!("Meow 的 Country.mmdb 下载失败：{error}"));
             }
             Err(_) => {
-                return Err(anyhow!("Meow 的 Country.mmdb 下载超时（25s）"));
+                return Err(anyhow!("Meow 的 Country.mmdb 下载超时（15s）"));
             }
         }
     } else {
@@ -428,8 +422,8 @@ pub async fn ensure_vpcore_geo(home: &Path, proxy_url: Option<&str>) -> Result<S
         return Ok("VP-Core 自有分流数据库已就绪".into());
     }
 
-    // 全机缺少时才从镜像下载所需库到 vpcore 目录
-    provision_files(home, &needed, proxy_url, false).await
+    // 全机缺少时才从镜像限时下载（走启动快速策略，超时不卡主启动）
+    provision_files_with_policy(home, &needed, proxy_url, false, GeoProvisionPolicy::STARTUP).await
 }
 
 /// 将 vpcore 所需的分流数据库硬链接（或复制）到目标临时工作目录（供 vpcore run -c 启动时直接相对加载）。
@@ -482,6 +476,148 @@ fn validate_geo_body(name: &str, bytes: &[u8]) -> Result<u64> {
     Ok(bytes.len() as u64)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GeoProvisionPolicy {
+    connect_timeout: Duration,
+    header_timeout: Duration,
+    chunk_stall_timeout: Duration,
+    attempt_timeout: Duration,
+    hedge_delay: Duration,
+    overall_budget: Option<Duration>,
+}
+
+impl GeoProvisionPolicy {
+    /// 内核启动前限时快抢：短 TTFB、断流即切、总体 10s 上限。
+    const STARTUP: Self = Self {
+        connect_timeout: Duration::from_secs(4),
+        header_timeout: Duration::from_secs(5),
+        chunk_stall_timeout: Duration::from_secs(5),
+        attempt_timeout: Duration::from_secs(10),
+        hedge_delay: Duration::from_millis(1600),
+        overall_budget: Some(STARTUP_GEO_PREP_BUDGET),
+    };
+
+    /// 手动更新或代理启动后的后台补全：宽松单次超时，但依然保留断流检测与多镜像对冲。
+    const FULL: Self = Self {
+        connect_timeout: Duration::from_secs(6),
+        header_timeout: Duration::from_secs(10),
+        chunk_stall_timeout: Duration::from_secs(8),
+        attempt_timeout: Duration::from_secs(60),
+        hedge_delay: Duration::from_millis(2400),
+        overall_budget: Some(Duration::from_secs(90)),
+    };
+}
+
+/// 启动前 Geo 预备结果。
+#[derive(Debug, Clone)]
+pub struct StartupGeoOutcome {
+    pub ready: bool,
+    pub detail: String,
+}
+
+fn geo_dirs_ready_for_startup(kernel: crate::kernel::KernelKind, uses_geo: bool) -> bool {
+    let mihomo = mihomo_dir();
+    let root = crate::kernel::managed_kernel_root();
+    let needs_shared_dat = uses_geo
+        || matches!(
+            kernel,
+            crate::kernel::KernelKind::Meow | crate::kernel::KernelKind::VpCore
+        );
+    if needs_shared_dat && !geo_ready(&mihomo) {
+        return false;
+    }
+    if kernel == crate::kernel::KernelKind::Meow
+        && !is_valid_mmdb_file(&root.join("meow").join("Country.mmdb"))
+    {
+        return false;
+    }
+    if kernel == crate::kernel::KernelKind::VpCore {
+        let vpcore_home = root.join(crate::kernel::KernelKind::VpCore.directory_name());
+        let has_geosite = geo_file_usable(&vpcore_home, "geosite.dat", MIN_GEOSITE_BYTES);
+        let has_geoip = geo_file_usable(&vpcore_home, "geoip.dat", MIN_GEOIP_BYTES)
+            || is_valid_mmdb_file(&vpcore_home.join("Country.mmdb"))
+            || vpcore_home.join("geoip.metadb").exists();
+        if !has_geosite || !has_geoip {
+            return false;
+        }
+    }
+    true
+}
+
+fn geo_file_usable(dir: &Path, lower_name: &str, min_len: u64) -> bool {
+    let alt_name = match lower_name {
+        "geosite.dat" => "GeoSite.dat",
+        "geoip.dat" => "GeoIP.dat",
+        _ => lower_name,
+    };
+    [dir.join(lower_name), dir.join(alt_name)].iter().any(|p| {
+        std::fs::metadata(p)
+            .map(|m| m.len() >= min_len)
+            .unwrap_or(false)
+    })
+}
+
+/// 代理启动前统一预备 Geo 数据库（所有内核共用一次限时抢跑，避免重复叠加阻塞）：
+/// 1. 优先将已有合规库从任意内核目录秒级硬链接同步至全部内核；
+/// 2. 缺失时在 10 秒总预算内并发+对冲拉取到主目录并立刻分发；
+/// 3. 即使直连弱网超时也不拦阻内核启动（待内核就绪后可走代理后台补全并热重载）。
+pub async fn ensure_startup_geo_ready(
+    kernel: crate::kernel::KernelKind,
+    uses_geo: bool,
+    proxy_url: Option<&str>,
+) -> StartupGeoOutcome {
+    let mihomo = mihomo_dir();
+    let _ = std::fs::create_dir_all(&mihomo);
+    let _ = sync_geo_to_all_kernels(&mihomo);
+    if geo_dirs_ready_for_startup(kernel, uses_geo) {
+        return StartupGeoOutcome {
+            ready: true,
+            detail: "分流数据库已就绪".to_string(),
+        };
+    }
+
+    let detail = match provision_files_with_policy(
+        &mihomo,
+        &GEO_FILES,
+        proxy_url,
+        false,
+        GeoProvisionPolicy::STARTUP,
+    )
+    .await
+    {
+        Ok(msg) => msg,
+        Err(error) => {
+            tracing::warn!(%error, "启动前分流数据库预拉取未全部完成，将在内核启动后后台继续补全");
+            format!("部分或全部数据库暂未就绪: {error}")
+        }
+    };
+
+    let _ = sync_geo_to_all_kernels(&mihomo);
+    if kernel == crate::kernel::KernelKind::Meow && !geo_dirs_ready_for_startup(kernel, uses_geo) {
+        let meow_home = crate::kernel::managed_kernel_root().join("meow");
+        if let Err(error) = ensure_meow_home_geo(&meow_home, proxy_url).await {
+            tracing::warn!(%error, "Meow Country.mmdb 预备未完成，将在后台继续补全");
+        }
+    }
+
+    StartupGeoOutcome {
+        ready: geo_dirs_ready_for_startup(kernel, uses_geo),
+        detail,
+    }
+}
+
+fn build_geo_client(proxy_url: Option<&str>, policy: GeoProvisionPolicy) -> Result<Client> {
+    let mut builder = Client::builder()
+        .user_agent("vproxy geo-updater")
+        .connect_timeout(policy.connect_timeout);
+    if let Some(proxy_url) = proxy_url {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    } else {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
 /// 缺什么补什么；返回一句给人看的报告。`force = true` 时两个库全部重下。
 pub async fn provision(dir: &Path, proxy_url: Option<&str>, force: bool) -> Result<String> {
     provision_files(dir, &GEO_FILES, proxy_url, force).await
@@ -494,74 +630,263 @@ pub async fn provision_files(
     proxy_url: Option<&str>,
     force: bool,
 ) -> Result<String> {
-    std::fs::create_dir_all(dir)?;
-    let mut builder = Client::builder()
-        .user_agent("vproxy geo-updater")
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(180));
-    if let Some(proxy_url) = proxy_url {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
-    } else {
-        builder = builder.no_proxy();
-    }
-    let client = builder.build()?;
+    provision_files_with_policy(dir, names, proxy_url, force, GeoProvisionPolicy::FULL).await
+}
 
-    let mut report = Vec::new();
+async fn provision_files_with_policy(
+    dir: &Path,
+    names: &[&str],
+    proxy_url: Option<&str>,
+    force: bool,
+    policy: GeoProvisionPolicy,
+) -> Result<String> {
+    let client = build_geo_client(proxy_url, policy)?;
+    provision_files_with_upstreams(dir, names, &UPSTREAMS, &client, force, policy).await
+}
+
+async fn provision_files_with_upstreams(
+    dir: &Path,
+    names: &[&str],
+    upstreams: &[&str],
+    client: &Client,
+    force: bool,
+    policy: GeoProvisionPolicy,
+) -> Result<String> {
+    std::fs::create_dir_all(dir)?;
+
+    let mut report = Vec::with_capacity(names.len());
+    let mut missing: Vec<String> = Vec::new();
     for &name in names {
         let target = dir.join(name);
         let min_len = min_bytes_for_file(name);
         let existing = std::fs::metadata(&target).ok().map(|meta| meta.len());
         if !force && existing.is_some_and(|len| len >= min_len) {
             report.push(format!("{name} 已就绪 {}", human_mb(existing.unwrap_or(0))));
-            continue;
+        } else {
+            missing.push(name.to_string());
         }
-        let mut failures = Vec::new();
-        let mut done = false;
-        for upstream in UPSTREAMS {
-            let url = format!("{upstream}{name}");
-            match download_into(&client, &url, &target, name).await {
-                Ok(bytes) => {
-                    report.push(format!(
-                        "{name} 更新成功 {}（源 {}）",
-                        human_mb(bytes),
-                        host_of(&url)
-                    ));
-                    done = true;
-                    break;
+    }
+
+    if missing.is_empty() {
+        return Ok(report.join("，"));
+    }
+
+    let upstreams_owned: Vec<String> = upstreams.iter().map(|s| (*s).to_string()).collect();
+    let dir_owned = dir.to_path_buf();
+    let client_cloned = client.clone();
+
+    let batch = async {
+        let mut set = tokio::task::JoinSet::new();
+        for name in missing {
+            let target = dir_owned.join(&name);
+            let upstreams_ref = upstreams_owned.clone();
+            let client_ref = client_cloned.clone();
+            set.spawn(async move {
+                let refs: Vec<&str> = upstreams_ref.iter().map(String::as_str).collect();
+                let (bytes, winner_url) =
+                    download_from_upstreams_with_winner(&client_ref, &refs, &target, &name, policy)
+                        .await?;
+                Ok::<String, anyhow::Error>(format!(
+                    "{name} 更新成功 {}（源 {}）",
+                    human_mb(bytes),
+                    host_of(&winner_url)
+                ))
+            });
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(line)) => report.push(line),
+                Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+                Err(join_err) if first_err.is_none() => {
+                    first_err = Some(anyhow!("分流数据库下载任务异常终止: {join_err}"));
                 }
-                Err(error) => failures.push(format!("{}: {error}", host_of(&url))),
+                _ => {}
             }
         }
-        if !done {
-            return Err(anyhow!(
-                "分流数据库 {name} 三个源都失败（{}），代理没开时请先启动内核再更新",
-                failures.join("；")
-            ));
+        if let Some(err) = first_err {
+            return Err(err);
         }
+        Ok(report.join("，"))
+    };
+
+    if let Some(budget) = policy.overall_budget {
+        match tokio::time::timeout(budget, batch).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "分流数据库下载超过总预算时间（{}s）",
+                budget.as_secs()
+            )),
+        }
+    } else {
+        batch.await
     }
-    Ok(report.join("，"))
 }
 
-async fn download_into(client: &Client, url: &str, target: &Path, name: &str) -> Result<u64> {
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(error) => return Err(anyhow!("{error:#}")),
-    };
-    let status = response.status();
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {status}"));
-    }
-    let body = match response.bytes().await {
-        Ok(body) => body,
-        Err(error) => return Err(anyhow!("读取响应失败: {error:#}")),
-    };
-    let bytes = validate_geo_body(name, &body)?;
-    // 先落到 .part 再替换：内核永远不会看到写了一半的库。
-    let part = PathBuf::from(format!("{}.part", target.display()));
-    std::fs::write(&part, &body)?;
-    let _ = std::fs::remove_file(target);
-    std::fs::rename(&part, target)?;
+async fn download_from_upstreams(
+    client: &Client,
+    upstreams: &[&str],
+    target: &Path,
+    name: &str,
+    policy: GeoProvisionPolicy,
+) -> Result<u64> {
+    let (bytes, _) =
+        download_from_upstreams_with_winner(client, upstreams, target, name, policy).await?;
     Ok(bytes)
+}
+
+fn spawn_geo_fetch(
+    set: &mut tokio::task::JoinSet<(String, Result<Vec<u8>>)>,
+    client: &Client,
+    url: String,
+    name: &str,
+    policy: GeoProvisionPolicy,
+) {
+    let client_c = client.clone();
+    let name_c = name.to_string();
+    set.spawn(async move {
+        let res = fetch_validated_geo_bytes(&client_c, &url, &name_c, policy).await;
+        (url, res)
+    });
+}
+
+fn write_geo_atomic(target: &Path, bytes_vec: &[u8]) -> Result<u64> {
+    // 使用带唯一后缀的临时文件再原子替换：防止启动预拉取与后台任务并发写同一 .part 互相踩踏。
+    let part_name = format!(
+        ".{}.part-{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("geo.dat"),
+        uuid::Uuid::new_v4()
+    );
+    let part = target.with_file_name(part_name);
+    let write_res = (|| -> Result<()> {
+        std::fs::write(&part, bytes_vec)?;
+        let _ = std::fs::remove_file(target);
+        std::fs::rename(&part, target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
+    }
+    Ok(bytes_vec.len() as u64)
+}
+
+async fn download_from_upstreams_with_winner(
+    client: &Client,
+    upstreams: &[&str],
+    target: &Path,
+    name: &str,
+    policy: GeoProvisionPolicy,
+) -> Result<(u64, String)> {
+    if upstreams.is_empty() {
+        return Err(anyhow!("未配置分流数据库镜像源"));
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut failures = Vec::new();
+
+    // 先起主源；若 hedge_delay 内未获胜（或主源提前报错），依次对冲下一家镜像，先完成者胜并落盘、取消其余请求。
+    spawn_geo_fetch(
+        &mut set,
+        client,
+        format!("{}{}", upstreams[0], name),
+        name,
+        policy,
+    );
+    let mut next_idx = 1usize;
+
+    loop {
+        if next_idx < upstreams.len() {
+            tokio::select! {
+                joined = set.join_next(), if !set.is_empty() => {
+                    match joined {
+                        Some(Ok((url, Ok(body)))) => {
+                            let len = write_geo_atomic(target, &body)?;
+                            return Ok((len, url));
+                        }
+                        Some(Ok((url, Err(err)))) => {
+                            failures.push(format!("{}: {err}", host_of(&url)));
+                            // 前一源快速失败时立即拉起下一家，无需空等 hedge_delay
+                            let url = format!("{}{}", upstreams[next_idx], name);
+                            next_idx += 1;
+                            spawn_geo_fetch(&mut set, client, url, name, policy);
+                        }
+                        Some(Err(join_err)) => failures.push(format!("任务中断: {join_err}")),
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(policy.hedge_delay) => {
+                    let url = format!("{}{}", upstreams[next_idx], name);
+                    next_idx += 1;
+                    spawn_geo_fetch(&mut set, client, url, name, policy);
+                }
+            }
+        } else {
+            match set.join_next().await {
+                Some(Ok((url, Ok(body)))) => {
+                    let len = write_geo_atomic(target, &body)?;
+                    return Ok((len, url));
+                }
+                Some(Ok((url, Err(err)))) => failures.push(format!("{}: {err}", host_of(&url))),
+                Some(Err(join_err)) => failures.push(format!("任务中断: {join_err}")),
+                None => break,
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "分流数据库 {name} 所有镜像均失败（{}），代理未就绪时可先直接启动内核后再更新",
+        failures.join("；")
+    ))
+}
+
+async fn fetch_validated_geo_bytes(
+    client: &Client,
+    url: &str,
+    name: &str,
+    policy: GeoProvisionPolicy,
+) -> Result<Vec<u8>> {
+    let bytes_vec = tokio::time::timeout(policy.attempt_timeout, async {
+        let mut response =
+            match tokio::time::timeout(policy.header_timeout, client.get(url).send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(anyhow!("{error:#}")),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "等待响应头超时（{}s）",
+                        policy.header_timeout.as_secs()
+                    ))
+                }
+            };
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow!("HTTP {status}"));
+        }
+        let capacity = response.content_length().unwrap_or(0).min(64 * 1024 * 1024) as usize;
+        let mut buf = Vec::with_capacity(capacity);
+        loop {
+            match tokio::time::timeout(policy.chunk_stall_timeout, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => return Err(anyhow!("读取响应流失败: {error:#}")),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "下载卡顿断流（超过 {}s 无新数据）",
+                        policy.chunk_stall_timeout.as_secs()
+                    ))
+                }
+            }
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("单次下载超时（超过 {}s）", policy.attempt_timeout.as_secs()))??;
+
+    validate_geo_body(name, &bytes_vec)?;
+    Ok(bytes_vec)
 }
 
 fn human_mb(bytes: u64) -> String {
@@ -878,6 +1203,125 @@ mod tests {
 
         purge_corrupt_geo_files(&dir);
         assert!(!mmdb_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_mirror_falls_back_via_hedge_to_fast_mirror() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 源 1：接收请求后故意黑洞挂起（不发送完整响应）
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = slow_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        // 源 2：立即返回合法的 geosite.dat 体
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let payload = vec![0x0a_u8; MIN_GEOSITE_BYTES as usize + 64];
+        let payload_len = payload.len();
+        let fast_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = fast_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("vproxy-geo-hedge-{}", uuid::Uuid::new_v4()));
+        let policy = GeoProvisionPolicy {
+            connect_timeout: Duration::from_secs(2),
+            header_timeout: Duration::from_secs(2),
+            chunk_stall_timeout: Duration::from_secs(2),
+            attempt_timeout: Duration::from_secs(4),
+            hedge_delay: Duration::from_millis(200),
+            overall_budget: Some(Duration::from_secs(5)),
+        };
+        let client = build_geo_client(None, policy).unwrap();
+        let u1 = format!("http://{slow_addr}/");
+        let u2 = format!("http://{fast_addr}/");
+        let upstreams = [u1.as_str(), u2.as_str()];
+
+        let started = tokio::time::Instant::now();
+        let report = provision_files_with_upstreams(
+            &dir,
+            &["geosite.dat"],
+            &upstreams,
+            &client,
+            true,
+            policy,
+        )
+        .await
+        .expect("对冲快速源应当胜出");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "对冲应毫秒级切到健康源，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(report.contains("更新成功"));
+        assert!(dir.join("geosite.dat").exists());
+
+        slow_task.abort();
+        let _ = fast_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overall_budget_caps_hung_mirrors() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hung.local_addr().unwrap();
+        let hung_task = tokio::spawn(async move {
+            loop {
+                if let Ok((mut stream, _)) = hung.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    });
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("vproxy-geo-budget-{}", uuid::Uuid::new_v4()));
+        let policy = GeoProvisionPolicy {
+            connect_timeout: Duration::from_secs(2),
+            header_timeout: Duration::from_secs(5),
+            chunk_stall_timeout: Duration::from_secs(5),
+            attempt_timeout: Duration::from_secs(10),
+            hedge_delay: Duration::from_millis(150),
+            overall_budget: Some(Duration::from_millis(600)),
+        };
+        let client = build_geo_client(None, policy).unwrap();
+        let u1 = format!("http://{addr}/");
+        let started = tokio::time::Instant::now();
+        let res = provision_files_with_upstreams(
+            &dir,
+            &["geosite.dat"],
+            &[u1.as_str()],
+            &client,
+            true,
+            policy,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        hung_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

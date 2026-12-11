@@ -25,6 +25,33 @@ pub const WARP_MASQUE_V6: &[&str] = &[
 /// 经实测全部可通的端口列表
 pub const WARP_MASQUE_PORTS: &[u16] = &[443, 500, 1701, 4500, 4443, 8443, 8095];
 
+/// 用于优选扫描的补充 Cloudflare Anycast 候选 IPv4（不强行塞进离线 57 节点模板，仅作测速优选扩展）
+pub const WARP_SCAN_EXTRA_V4: &[&str] = &[
+    "162.159.192.1",
+    "162.159.193.1",
+    "162.159.195.1",
+    "188.114.96.1",
+    "188.114.97.1",
+    "188.114.98.1",
+    "188.114.99.1",
+];
+
+/// Endpoint 优选结果缓存有效期（6 小时，对齐 xehn TTL 策略）
+pub const WARP_ENDPOINT_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WarpEndpointProbeResult {
+    pub ip: String,
+    pub port: u16,
+    pub rtt_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct WarpEndpointCache {
+    pub updated_at_epoch_secs: i64,
+    pub endpoints: Vec<WarpEndpointProbeResult>,
+}
+
 /// Cloudflare WARP MASQUE 官方 SNI 域名及接入节点
 pub use crate::constants::network::{
     OFFICIAL_WARP_SNI as OFFICIAL_SNI, WARP_SNI_NODE_IP as SNI_NODE_IP,
@@ -552,7 +579,7 @@ pub(crate) async fn register_warp_masque_native_at(
         .and_then(Value::as_str)
         .unwrap_or("2606:4700:110:8878:e7b0:f0eb:a03d:8524");
 
-    // 3. 展开 57 个节点
+    // 3. 展开 57 个节点，并优先按本地优选缓存（或快速并发 UDP 探测）排序最佳接入点
     let mut nodes = Vec::new();
     for &ip in WARP_MASQUE_V4 {
         for &port in WARP_MASQUE_PORTS {
@@ -582,7 +609,195 @@ pub(crate) async fn register_warp_masque_native_at(
         source_id,
     ));
 
+    if base == CLOUDFLARE_WARP_API_BASE {
+        let now_secs = chrono::Utc::now().timestamp();
+        let cache_path = default_warp_cache_path();
+        let ranked = match load_cached_warp_endpoints(&cache_path, now_secs) {
+            Some(cached) => cached,
+            None => {
+                let fresh = scan_warp_endpoints(
+                    &default_warp_scan_targets(false),
+                    std::time::Duration::from_millis(650),
+                    16,
+                )
+                .await;
+                if !fresh.is_empty() {
+                    let _ = save_cached_warp_endpoints(&cache_path, now_secs, &fresh);
+                }
+                fresh
+            }
+        };
+        if !ranked.is_empty() {
+            sort_warp_nodes_by_probe(&mut nodes, &ranked);
+        }
+    }
+
     Ok(nodes)
+}
+
+/// 构造最小 QUIC Version-Negotiation 探测包（1200 字节以满足 QUIC Initial 下限），
+/// 促使 Cloudflare Anycast 节点即时回包从而在无 root 权限下测出真实 UDP RTT。
+pub fn build_quic_probe_packet() -> Vec<u8> {
+    let mut pkt = vec![0u8; 1200];
+    pkt[0] = 0xc0; // Long header + fixed bit
+                   // 使用保留探测版本号（0x1a2a3a4a），触发标准 QUIC Version Negotiation 响应
+    pkt[1..5].copy_from_slice(&[0x1a, 0x2a, 0x3a, 0x4a]);
+    pkt[5] = 8; // DCID len = 8
+    pkt[6..14].copy_from_slice(b"VPROXYWP");
+    pkt[14] = 0; // SCID len = 0
+    pkt
+}
+
+pub fn default_warp_scan_targets(include_v6: bool) -> Vec<(String, u16)> {
+    let mut targets = Vec::new();
+    for &ip in WARP_MASQUE_V4.iter().chain(WARP_SCAN_EXTRA_V4.iter()) {
+        for &port in WARP_MASQUE_PORTS {
+            targets.push((ip.to_string(), port));
+        }
+    }
+    if include_v6 {
+        for &ip in WARP_MASQUE_V6 {
+            for &port in &[443u16, 8443, 8095] {
+                targets.push((ip.to_string(), port));
+            }
+        }
+    }
+    targets
+}
+
+pub fn default_warp_cache_path() -> std::path::PathBuf {
+    crate::data_root().join("cache").join("warp-endpoints.json")
+}
+
+pub fn load_cached_warp_endpoints(
+    path: &std::path::Path,
+    now_epoch_secs: i64,
+) -> Option<Vec<WarpEndpointProbeResult>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cache: WarpEndpointCache = serde_json::from_str(&raw).ok()?;
+    if now_epoch_secs.saturating_sub(cache.updated_at_epoch_secs) > WARP_ENDPOINT_CACHE_TTL_SECS
+        || cache.endpoints.is_empty()
+    {
+        return None;
+    }
+    Some(cache.endpoints)
+}
+
+pub fn save_cached_warp_endpoints(
+    path: &std::path::Path,
+    now_epoch_secs: i64,
+    endpoints: &[WarpEndpointProbeResult],
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = WarpEndpointCache {
+        updated_at_epoch_secs: now_epoch_secs,
+        endpoints: endpoints.to_vec(),
+    };
+    std::fs::write(path, serde_json::to_string_pretty(&payload)?)?;
+    Ok(())
+}
+
+async fn probe_single_warp_endpoint(
+    ip: String,
+    port: u16,
+    timeout: std::time::Duration,
+    probe_pkt: &[u8],
+) -> Option<WarpEndpointProbeResult> {
+    let parsed_ip: std::net::IpAddr = ip.parse().ok()?;
+    let bind_addr = if parsed_ip.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+    let target = std::net::SocketAddr::new(parsed_ip, port);
+    sock.connect(target).await.ok()?;
+    let started = tokio::time::Instant::now();
+    sock.send(probe_pkt).await.ok()?;
+    let mut buf = [0u8; 256];
+    let recv_res = tokio::time::timeout(timeout, sock.recv(&mut buf))
+        .await
+        .ok()?;
+    if matches!(recv_res, Ok(n) if n > 0) {
+        Some(WarpEndpointProbeResult {
+            ip,
+            port,
+            rtt_ms: started.elapsed().as_millis().max(1) as u64,
+        })
+    } else {
+        None
+    }
+}
+
+/// 并发探测 WARP UDP Endpoint，返回按 RTT 升序排列的可达节点。
+pub async fn scan_warp_endpoints(
+    targets: &[(String, u16)],
+    timeout: std::time::Duration,
+    concurrency: usize,
+) -> Vec<WarpEndpointProbeResult> {
+    use tokio::task::JoinSet;
+    let pkt = std::sync::Arc::new(build_quic_probe_packet());
+    let limit = concurrency.max(1);
+    let mut iter = targets.iter().cloned();
+    let mut set = JoinSet::new();
+    let mut found = Vec::new();
+    loop {
+        while set.len() < limit {
+            let Some((ip, port)) = iter.next() else {
+                break;
+            };
+            let pkt = pkt.clone();
+            set.spawn(async move { probe_single_warp_endpoint(ip, port, timeout, &pkt).await });
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        if let Ok(Some(res)) = joined {
+            found.push(res);
+        }
+    }
+    found.sort_by_key(|r| r.rtt_ms);
+    found
+}
+
+/// 刷新并持久化本地 WARP Endpoint 优选缓存。
+pub async fn refresh_warp_endpoint_cache(include_v6: bool) -> Vec<WarpEndpointProbeResult> {
+    let targets = default_warp_scan_targets(include_v6);
+    let results = scan_warp_endpoints(&targets, std::time::Duration::from_millis(800), 16).await;
+    if !results.is_empty() {
+        let _ = save_cached_warp_endpoints(
+            &default_warp_cache_path(),
+            chrono::Utc::now().timestamp(),
+            &results,
+        );
+    }
+    results
+}
+
+/// 按探测结果重排节点列表：优先将低延迟可达 Endpoint 排在前面，并写入初始延迟提示。
+pub fn sort_warp_nodes_by_probe(nodes: &mut [Node], ranked: &[WarpEndpointProbeResult]) {
+    let mut rank_map = std::collections::HashMap::with_capacity(ranked.len());
+    for (idx, item) in ranked.iter().enumerate() {
+        rank_map
+            .entry((item.ip.clone(), item.port))
+            .or_insert((idx, item.rtt_ms));
+    }
+    for node in nodes.iter_mut() {
+        if let Some((_, rtt)) = rank_map.get(&(node.server.clone(), node.port)) {
+            if node.latency_ms.is_none() {
+                node.latency_ms = Some(*rtt as i64);
+                node.latency_ok = Some(true);
+            }
+        }
+    }
+    nodes.sort_by_key(|n| {
+        rank_map
+            .get(&(n.server.clone(), n.port))
+            .map(|(idx, _)| (0usize, *idx))
+            .unwrap_or((1usize, usize::MAX))
+    });
 }
 
 #[cfg(test)]
@@ -688,5 +903,57 @@ proxies:
         // SEC1 should be 121 bytes (base64 length around 164)
         let sec1_bytes = B64.decode(&sec1).expect("decode sec1");
         assert_eq!(sec1_bytes.len(), 121);
+    }
+
+    #[tokio::test]
+    async fn scan_warp_endpoints_ranks_by_rtt_and_respects_cache_ttl() {
+        let fast = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let slow = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_port = fast.local_addr().unwrap().port();
+        let slow_port = slow.local_addr().unwrap().port();
+        let dead_port = {
+            let tmp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+
+        let fast_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((_, peer)) = fast.recv_from(&mut buf).await {
+                let _ = fast.send_to(b"VN", peer).await;
+            }
+        });
+        let slow_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((_, peer)) = slow.recv_from(&mut buf).await {
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                let _ = slow.send_to(b"VN", peer).await;
+            }
+        });
+
+        let results = scan_warp_endpoints(
+            &[
+                ("127.0.0.1".into(), slow_port),
+                ("127.0.0.1".into(), dead_port),
+                ("127.0.0.1".into(), fast_port),
+            ],
+            std::time::Duration::from_millis(250),
+            4,
+        )
+        .await;
+        let _ = tokio::join!(fast_srv, slow_srv);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].port, fast_port);
+        assert_eq!(results[1].port, slow_port);
+
+        let cache_file =
+            std::env::temp_dir().join(format!("vproxy-warp-cache-{}.json", uuid::Uuid::new_v4()));
+        save_cached_warp_endpoints(&cache_file, 1_000_000, &results).unwrap();
+        assert!(load_cached_warp_endpoints(&cache_file, 1_000_100).is_some());
+        assert!(load_cached_warp_endpoints(
+            &cache_file,
+            1_000_000 + WARP_ENDPOINT_CACHE_TTL_SECS + 1
+        )
+        .is_none());
+        let _ = std::fs::remove_file(&cache_file);
     }
 }

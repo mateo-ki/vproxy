@@ -544,6 +544,13 @@ impl BackendCompiler for MihomoCompiler {
                 chain_exit_obj,
             ) {
                 if e_name != x_name {
+                    let entry_proxy = candidate_proxies
+                        .iter()
+                        .find(|p| p.get("name").and_then(Value::as_str) == Some(e_name.as_str()))
+                        .cloned();
+                    if let Some(ref e_val) = entry_proxy {
+                        adjust_nested_tunnel_chain(e_val, &mut x_val);
+                    }
                     if let Some(x_obj) = x_val.as_object_mut() {
                         x_obj.insert("name".into(), Value::String("链式代理".into()));
                         x_obj.insert("dialer-proxy".into(), Value::String((*e_name).clone()));
@@ -1549,6 +1556,74 @@ impl BackendCompiler for MihomoCompiler {
     }
 }
 
+/// 嵌套 WireGuard / MASQUE 链式代理适配：
+/// 若内外两层同为 WireGuard/MASQUE 隧道，避让冲突的隧道内网 IPv4（如双端同为 172.16.0.2），
+/// 并按外层 MTU 下调内层 MTU，防止二次封装后分片丢包导致握手成功但流量卡死。
+fn adjust_nested_tunnel_chain(entry: &Value, exit: &mut Value) {
+    let is_udp_tunnel = |v: &Value| {
+        matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("wireguard" | "masque")
+        )
+    };
+    if !is_udp_tunnel(entry) || !is_udp_tunnel(exit) {
+        return;
+    }
+
+    let first_ipv4_bare = |v: &Value| -> Option<String> {
+        let field = v.get("ip").or_else(|| v.get("address"))?;
+        let candidate = match field {
+            Value::String(s) => s.trim(),
+            Value::Array(arr) => arr.iter().find_map(Value::as_str)?.trim(),
+            _ => return None,
+        };
+        let bare = candidate.split('/').next().unwrap_or("").trim();
+        (!bare.is_empty() && !bare.contains(':')).then(|| bare.to_string())
+    };
+
+    if let (Some(e_v4), Some(x_v4)) = (first_ipv4_bare(entry), first_ipv4_bare(exit)) {
+        if e_v4 == x_v4 {
+            let shifted = if e_v4 == "172.16.0.3" {
+                "172.16.0.4"
+            } else {
+                "172.16.0.3"
+            };
+            if let Some(obj) = exit.as_object_mut() {
+                for key in ["ip", "address"] {
+                    match obj.get_mut(key) {
+                        Some(Value::String(s)) => {
+                            let suffix = s
+                                .split_once('/')
+                                .map(|(_, m)| format!("/{m}"))
+                                .unwrap_or_default();
+                            *s = format!("{shifted}{suffix}");
+                        }
+                        Some(Value::Array(arr)) => {
+                            if let Some(Value::String(first)) = arr.first_mut() {
+                                let suffix = first
+                                    .split_once('/')
+                                    .map(|(_, m)| format!("/{m}"))
+                                    .unwrap_or_default();
+                                *first = format!("{shifted}{suffix}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let outer_mtu = entry.get("mtu").and_then(Value::as_u64).unwrap_or(1280);
+    let safe_inner_mtu = outer_mtu.saturating_sub(80).clamp(1200, 1280);
+    let current_inner = exit.get("mtu").and_then(Value::as_u64);
+    if current_inner.is_none_or(|m| m > safe_inner_mtu) {
+        if let Some(obj) = exit.as_object_mut() {
+            obj.insert("mtu".into(), json!(safe_inner_mtu));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2248,5 +2323,26 @@ fn main(config) {
                 "MATCH,PROXY"
             ])
         );
+    }
+
+    #[test]
+    fn nested_warp_wireguard_chain_shifts_colliding_inner_ip_and_reduces_mtu() {
+        let entry = json!({
+            "type": "masque",
+            "name": "Outer-WARP",
+            "ip": "172.16.0.2",
+            "mtu": 1280
+        });
+        let mut exit = json!({
+            "type": "wireguard",
+            "name": "Inner-WG",
+            "ip": ["172.16.0.2/32"],
+            "address": ["172.16.0.2/32"],
+            "mtu": 1420
+        });
+        adjust_nested_tunnel_chain(&entry, &mut exit);
+        assert_eq!(exit["ip"], json!(["172.16.0.3/32"]));
+        assert_eq!(exit["address"], json!(["172.16.0.3/32"]));
+        assert_eq!(exit["mtu"], json!(1200));
     }
 }

@@ -596,6 +596,8 @@ mod failed_start_cleanup_tests {
 pub(crate) struct ProxyRuntime {
     pub(crate) status: ProxyRuntimeStatus,
     pub(crate) options: MihomoConfigOptions,
+    /// 用户配置/持久化期望的控制端口；运行期端口冲突改绑临时端口时保留此值，避免后续热重载误判端口变更。
+    configured_controller_port: u16,
     pending_options: Option<MihomoConfigOptions>,
     pub(crate) child: Option<ProxyChild>,
     pub(crate) work_dir: Option<ProxyWorkDir>,
@@ -730,8 +732,45 @@ impl ProxyRuntime {
     }
 
     pub(crate) fn apply_options(&mut self, options: MihomoConfigOptions) {
+        self.configured_controller_port = options.controller_port;
         self.options = self.merged_options(options);
         self.pending_options = None;
+    }
+
+    fn controller_port_matches_active_or_configured(&self, port: u16) -> bool {
+        port == self.options.controller_port || port == self.configured_controller_port
+    }
+
+    fn merged_options_for_live_controller(
+        &self,
+        options: MihomoConfigOptions,
+    ) -> MihomoConfigOptions {
+        let mut effective = self.merged_options(options);
+        effective.controller_port = self.options.controller_port;
+        effective
+    }
+
+    fn apply_hot_reloaded_options(
+        &mut self,
+        mut options: MihomoConfigOptions,
+        live_controller_port: u16,
+    ) {
+        self.configured_controller_port = if options.controller_port == live_controller_port
+            && self.configured_controller_port != live_controller_port
+        {
+            self.configured_controller_port
+        } else {
+            options.controller_port
+        };
+        options.controller_port = live_controller_port;
+        self.options = self.merged_options(options);
+        self.pending_options = None;
+        self.status.controller_port = live_controller_port;
+    }
+
+    fn restore_configured_controller_port(&mut self) {
+        self.options.controller_port = self.configured_controller_port;
+        self.status.controller_port = self.configured_controller_port;
     }
 }
 
@@ -843,6 +882,103 @@ async fn reload_controller_config(
     result
 }
 
+struct PostStartupGeoContext {
+    runtime: Arc<Mutex<ProxyRuntime>>,
+    operation: Arc<Mutex<()>>,
+    generation: u64,
+    kernel: KernelKind,
+    mixed_port: u16,
+    controller_port: u16,
+    controller_secret: String,
+    data_root: PathBuf,
+    work_root: PathBuf,
+    config_path: PathBuf,
+}
+
+/// 启动阶段弱网未备齐分流库时的后台补全 + 热重载：
+/// 先让内核秒级拉起代理端口，再经由刚就绪的本地代理通道拉取 Geo 库并原地热重载生效。
+fn spawn_post_startup_geo_bootstrap(ctx: PostStartupGeoContext) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        if ctx.runtime.lock().await.generation != ctx.generation {
+            return;
+        }
+        let proxy_url = format!("http://127.0.0.1:{}", ctx.mixed_port);
+        let main_dir = crate::geo::mihomo_dir();
+        if !crate::geo::geo_ready(&main_dir) {
+            if let Err(err) = crate::geo::provision(&main_dir, Some(&proxy_url), false).await {
+                tracing::debug!(%err, "后台代理补全分流数据库未完成，稍后可手动更新");
+                return;
+            }
+        }
+        if ctx.kernel == KernelKind::Meow {
+            let meow_home = managed_kernel_root().join(KernelKind::Meow.directory_name());
+            if let Err(err) = crate::geo::ensure_meow_home_geo(&meow_home, Some(&proxy_url)).await {
+                tracing::debug!(%err, "后台补全 Meow Country.mmdb 未完成");
+            }
+        }
+        let _ = crate::geo::sync_geo_to_all_kernels(&main_dir);
+
+        // 与 stop / restart / reload_config 串行化，防止并发删除 work_dir 或覆写同一 config_path
+        let _operation = ctx.operation.lock().await;
+        if ctx.runtime.lock().await.generation != ctx.generation {
+            return;
+        }
+        if ctx.kernel == KernelKind::VpCore {
+            crate::geo::populate_vpcore_work_dir(&ctx.data_root, &ctx.work_root);
+        }
+        if ctx.controller_port == 0 {
+            return;
+        }
+        let reload_res: Result<()> = match ctx.kernel {
+            KernelKind::Mihomo | KernelKind::Meow => {
+                async {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(10))
+                        .build()?;
+                    with_controller_auth(
+                        client.post(format!(
+                            "http://127.0.0.1:{}/configs/geo",
+                            ctx.controller_port
+                        )),
+                        &ctx.controller_secret,
+                    )
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                    Ok(())
+                }
+                .await
+            }
+            KernelKind::VpCore => match tokio::fs::read_to_string(&ctx.config_path).await {
+                Ok(config_text) => {
+                    reload_controller_config(
+                        ctx.controller_port,
+                        &ctx.controller_secret,
+                        &ctx.config_path,
+                        &config_text,
+                    )
+                    .await
+                }
+                Err(err) => Err(err.into()),
+            },
+            KernelKind::SingBox | KernelKind::Xray => Ok(()),
+        };
+        match reload_res {
+            Ok(()) => tracing::info!(
+                kernel = ctx.kernel.display_name(),
+                "分流数据库已在后台补全并热重载生效"
+            ),
+            Err(err) => tracing::debug!(
+                kernel = ctx.kernel.display_name(),
+                %err,
+                "分流数据库已就绪并同步至内核目录（下次重启或重载后生效）"
+            ),
+        }
+    });
+}
+
 #[derive(Clone)]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) struct ProxyConfigSnapshot {
@@ -877,6 +1013,7 @@ impl ProxyManager {
         Self {
             runtime: Arc::new(Mutex::new(ProxyRuntime {
                 status: ProxyRuntimeStatus::stopped(options.clone()),
+                configured_controller_port: options.controller_port,
                 options,
                 pending_options: None,
                 child: None,
@@ -1496,13 +1633,14 @@ impl ProxyManager {
             let effective = runtime.merged_options(options.clone());
             // Listener/authentication changes need a reconnect; issue reload requests
             // only to the controller belonging to the currently running process.
-            if effective.controller_port != runtime.options.controller_port
+            if !runtime.controller_port_matches_active_or_configured(effective.controller_port)
                 || effective.controller_secret != runtime.options.controller_secret
                 || effective.mixed_port != runtime.options.mixed_port
             {
                 runtime.defer_options(options);
                 return Ok(false);
             }
+            let effective = runtime.merged_options_for_live_controller(effective);
             (
                 kernel,
                 config_path,
@@ -1528,7 +1666,7 @@ impl ProxyManager {
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut runtime = self.runtime.lock().await;
-        runtime.apply_options(options);
+        runtime.apply_hot_reloaded_options(options, controller_port);
         let routing_mode = runtime.options.routing_mode;
         runtime.status.routing_mode = routing_mode;
         let kernel_name = match kernel {
@@ -1585,13 +1723,14 @@ impl ProxyManager {
                 return Ok(false);
             }
             options = runtime.merged_options(options);
-            if options.controller_port != runtime.options.controller_port
+            if !runtime.controller_port_matches_active_or_configured(options.controller_port)
                 || options.controller_secret != runtime.options.controller_secret
                 || options.mixed_port != runtime.options.mixed_port
             {
                 runtime.defer_options(options);
                 return Ok(false);
             }
+            options = runtime.merged_options_for_live_controller(options);
             let Some(kernel) = runtime.status.kernel else {
                 return Ok(false);
             };
@@ -1739,7 +1878,7 @@ impl ProxyManager {
         synchronize_system_proxy_after_hot_tun(&mut runtime, self.system_proxy.clone(), &options)
             .await?;
 
-        runtime.apply_options(options.clone());
+        runtime.apply_hot_reloaded_options(options.clone(), controller_port);
         runtime.status.mode = options.mode;
         runtime.status.routing_mode = options.routing_mode;
         runtime.status.last_error = None;
@@ -2123,50 +2262,56 @@ impl ProxyManager {
             mark_failed(&mut runtime, message.clone());
             return Err(anyhow!(message));
         }
-        // 分流数据库没备好就别急着起内核：半截库会让内核直接拒绝启动，而且报出来的
-        // 是一句要人复制才能看懂的长错误。这里缺就补（镜像优先，其次系统代理）。
-        // 不限 Mihomo：shoes 的 geosite/geoip 规则同样引用这份库（shared mihomo 目录）。
-        if runtime.options.uses_geo() {
-            let dir = crate::geo::mihomo_dir();
-            if !crate::geo::geo_ready(&dir) {
-                let system = crate::system_proxy::current_system_proxy_url();
-                if let Err(error) = crate::geo::provision(&dir, system.as_deref(), false).await {
-                    tracing::warn!(%error, "分流数据库准备未完全完成，尝试继续启动");
-                }
-            }
-        }
-        if kernel == KernelKind::Meow {
-            // meow 的 GEOSITE/GEOIP 读 home 目录的 dat 与 Country.mmdb；
-            // mmdb 缺失时 meow 会自己走 GitHub 下载，境内大概率卡住启动，这里抢先备好。
-            let system = crate::system_proxy::current_system_proxy_url();
-            let meow_home = managed_kernel_root().join(KernelKind::Meow.directory_name());
-            if let Err(error) =
-                crate::geo::ensure_meow_home_geo(&meow_home, system.as_deref()).await
-            {
-                tracing::warn!(%error, "meow geo 准备未完全完成，尝试继续启动");
-            }
-        }
-        if kernel == KernelKind::VpCore {
-            let system = crate::system_proxy::current_system_proxy_url();
-            let vpcore_home = managed_kernel_root().join(KernelKind::VpCore.directory_name());
-            if let Err(error) = crate::geo::ensure_vpcore_geo(&vpcore_home, system.as_deref()).await
-            {
-                tracing::warn!(%error, "vp_core geo 准备未完全完成，尝试继续启动");
-            }
-        }
-
-        let startup_started = tokio::time::Instant::now();
-        let mut startup_deadline = startup_started + STARTUP_PROXY_TOTAL_TIMEOUT;
-
         runtime.generation = runtime.generation.wrapping_add(1);
         let generation = runtime.generation;
         runtime.status.state = ProxyState::Starting;
         runtime.status.kernel = Some(kernel);
         runtime.status.node_id = Some(node.id.clone());
         runtime.current_node = Some(node.clone());
-        runtime.status.message = format!("正在启动 {}", kernel.display_name());
         runtime.status.local_proxy_ready = false;
         runtime.status.last_error = None;
+        runtime.status.message = format!("正在准备分流数据库并启动 {}...", kernel.display_name());
+        let entry_epoch = self.request_epoch.load(Ordering::SeqCst);
+        let uses_geo = runtime.options.uses_geo();
+        drop(runtime);
+
+        // 统一限时预备分流库（所有内核共用一次 10s 预算的镜像对冲 + 跨内核硬链接），
+        // 避免在 runtime 锁内同步连拉 mihomo + vpcore 卡死界面或等待数十分钟；
+        // 若弱网未能在启动窗内下完，直接放行启动内核，待代理端口就绪后走代理补全并热重载。
+        let system = crate::system_proxy::current_system_proxy_url();
+        let startup_geo =
+            crate::geo::ensure_startup_geo_ready(kernel, uses_geo, system.as_deref()).await;
+
+        if self.request_epoch.load(Ordering::SeqCst) != entry_epoch {
+            let expected_mixed_port = self.runtime.lock().await.options.mixed_port;
+            if let Some(snapshot) = preserved_system_proxy_snapshot.take() {
+                let expected = format!("127.0.0.1:{expected_mixed_port}");
+                let _ = restore_system_proxy_verified(
+                    self.system_proxy.clone(),
+                    snapshot,
+                    false,
+                    Some(&expected),
+                )
+                .await;
+            }
+            let mut runtime = self.runtime.lock().await;
+            if runtime.generation == generation {
+                runtime.status.state = ProxyState::Stopped;
+                runtime.status.kernel = None;
+                runtime.status.local_proxy_ready = false;
+                runtime.status.last_error = None;
+                runtime.status.message = "已取消启动".to_string();
+                runtime.recovery_pending = false;
+                runtime.recovery_waiting_for_route = false;
+                runtime.restore_configured_controller_port();
+            }
+            return Ok(());
+        }
+
+        let mut runtime = self.runtime.lock().await;
+        let startup_started = tokio::time::Instant::now();
+        let mut startup_deadline = startup_started + STARTUP_PROXY_TOTAL_TIMEOUT;
+        runtime.status.message = format!("正在启动 {}", kernel.display_name());
 
         let port_preflight = startup_port_preflight(
             cfg!(target_os = "macos"),
@@ -2174,6 +2319,7 @@ impl ProxyManager {
             runtime.options.mode,
         );
         // 外部工具（如 v2rayN）常占用 9090 控制端口；控制端口属于本地 IPC，被占用时自动改绑空闲端口。
+        runtime.configured_controller_port = runtime.options.controller_port;
         let ctrl_port = runtime.options.controller_port;
         if ctrl_port > 0
             && required_startup_ports(kernel, &runtime.options).contains(&ctrl_port)
@@ -2535,6 +2681,22 @@ impl ProxyManager {
                     }
                 }
             }
+
+            // 3. Windows 平台：可选严格 DNS Guard（快照物理网卡并重指到 TUN 网关对端，探活失败自动回滚）
+            #[cfg(windows)]
+            if runtime.options.tun.strict_dns_guard {
+                let guard_ipv6 = runtime.options.dns.ipv6;
+                let guard_outcome = tokio::task::spawn_blocking(move || {
+                    crate::platform::dns_guard::activate_tun_dns_guard(guard_ipv6)
+                })
+                .await
+                .ok();
+                if let Some(outcome) = guard_outcome {
+                    if !outcome.applied && !outcome.message.is_empty() {
+                        tracing::info!(message = %outcome.message, "TUN 严格 DNS Guard 未接管");
+                    }
+                }
+            }
         }
 
         if runtime.options.mode.has_system() && self.system_proxy.supported() {
@@ -2734,6 +2896,21 @@ impl ProxyManager {
             });
         }
 
+        if !startup_geo.ready {
+            spawn_post_startup_geo_bootstrap(PostStartupGeoContext {
+                runtime: self.runtime.clone(),
+                operation: self.operation.clone(),
+                generation,
+                kernel,
+                mixed_port: runtime.options.mixed_port,
+                controller_port: runtime.options.controller_port,
+                controller_secret: runtime.options.controller_secret.clone(),
+                data_root: work_dir.data_root().to_path_buf(),
+                work_root: work_dir.root().to_path_buf(),
+                config_path: work_dir.config_path(),
+            });
+        }
+
         runtime.child = Some(child);
         runtime.work_dir = Some(work_dir);
         Ok(())
@@ -2840,10 +3017,12 @@ impl ProxyManager {
         if restore_proxy {
             let had_snapshot = preserved_snapshot.is_some();
             if let Some(snapshot) = preserved_snapshot.as_ref() {
-                if let Err(error) = restore_system_proxy(
+                let expected = format!("127.0.0.1:{}", options.mixed_port);
+                if let Err(error) = restore_system_proxy_verified(
                     self.system_proxy.clone(),
                     snapshot.clone(),
                     options.terminal_proxy,
+                    Some(&expected),
                 )
                 .await
                 {
@@ -2854,7 +3033,10 @@ impl ProxyManager {
             }
             #[cfg(windows)]
             if options.mode.has_tun() {
-                tokio::task::spawn_blocking(crate::platform::self_heal_stale_dns);
+                tokio::task::spawn_blocking(|| {
+                    let _ = crate::platform::dns_guard::restore_tun_dns_guard();
+                    let _ = crate::platform::self_heal_stale_dns();
+                });
             }
             if !had_snapshot && options.terminal_proxy {
                 tokio::task::spawn_blocking(crate::system_proxy::terminal::disable);
@@ -2866,10 +3048,12 @@ impl ProxyManager {
             // Keep the original snapshot when that fallback fails, so Stop can retry.
             if !restore_proxy {
                 if let Some(snapshot) = preserved_snapshot.as_ref() {
-                    if let Err(error) = restore_system_proxy(
+                    let expected = format!("127.0.0.1:{}", options.mixed_port);
+                    if let Err(error) = restore_system_proxy_verified(
                         self.system_proxy.clone(),
                         snapshot.clone(),
                         options.terminal_proxy,
+                        Some(&expected),
                     )
                     .await
                     {
@@ -2883,7 +3067,8 @@ impl ProxyManager {
             let mut runtime = self.runtime.lock().await;
             // The child has confirmed its exit above. A failed OS restoration
             // must not leave a stale PID or advertise a live local listener.
-            runtime.status = ProxyRuntimeStatus::stopped(options);
+            runtime.restore_configured_controller_port();
+            runtime.status = ProxyRuntimeStatus::stopped(runtime.options.clone());
             runtime.current_node = None;
             runtime.system_proxy_snapshot = preserved_snapshot;
             mark_failed(&mut runtime, message.clone());
@@ -2900,7 +3085,8 @@ impl ProxyManager {
         }
 
         let mut runtime = self.runtime.lock().await;
-        runtime.status = ProxyRuntimeStatus::stopped(options);
+        runtime.restore_configured_controller_port();
+        runtime.status = ProxyRuntimeStatus::stopped(runtime.options.clone());
         runtime.current_node = None;
         Ok(preserved_snapshot)
     }
@@ -4135,6 +4321,9 @@ pub async fn verify_nodes_with_kernel_progress(
 }
 
 pub(crate) fn mark_failed(runtime: &mut ProxyRuntime, message: String) {
+    if runtime.child.is_none() {
+        runtime.restore_configured_controller_port();
+    }
     runtime.recovery_pending =
         runtime.recovery_target.is_some() && retryable_local_start_failure(&message);
     runtime.recovery_waiting_for_route = runtime.recovery_pending;
@@ -4483,6 +4672,128 @@ mod recovery_tests {
         }
     }
 
+    #[tokio::test]
+    async fn fallback_controller_port_allows_rule_hot_reload_and_restores_on_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let configured_port = if live_port == 19090 { 19091 } else { 19090 };
+        let initial = MihomoConfigOptions {
+            mode: ProxyMode::None,
+            routing_mode: RoutingMode::ChinaDirect,
+            controller_port: configured_port,
+            controller_secret: "fallback-secret".into(),
+            ..Default::default()
+        };
+        let manager = ProxyManager::new(initial.clone());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(end) = received.windows(4).position(|s| s == b"\r\n\r\n") {
+                    break end;
+                }
+            };
+            let headers = String::from_utf8(received[..header_end].to_vec()).unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while received.len() < header_end + 4 + length {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                received.extend_from_slice(&chunk[..count]);
+            }
+            let payload: Value =
+                serde_json::from_slice(&received[header_end + 4..header_end + 4 + length]).unwrap();
+            let reloaded_yaml = if cfg!(target_os = "macos") {
+                payload["payload"].as_str().unwrap().to_string()
+            } else {
+                let reloaded_path = payload["path"].as_str().unwrap();
+                tokio::fs::read_to_string(reloaded_path).await.unwrap()
+            };
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            reloaded_yaml
+        });
+
+        let mut child_cmd = if cfg!(windows) {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd.stdout(std::process::Stdio::null());
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("30");
+            cmd
+        };
+        let child = child_cmd.kill_on_drop(true).spawn().unwrap();
+        let work_dir = ProxyWorkDir::create(KernelKind::VpCore).await.unwrap();
+        let config_path = work_dir.config_path();
+        tokio::fs::write(&config_path, "mixed-port: 9980\n")
+            .await
+            .unwrap();
+        {
+            let mut runtime = manager.runtime.lock().await;
+            runtime.status.state = ProxyState::Running;
+            runtime.status.kernel = Some(KernelKind::VpCore);
+            runtime.status.local_proxy_ready = true;
+            runtime.configured_controller_port = configured_port;
+            runtime.options.controller_port = live_port;
+            runtime.status.controller_port = live_port;
+            runtime.child = Some(ProxyChild::Standard(Box::new(child)));
+            runtime.work_dir = Some(work_dir);
+            runtime.current_node = Some(selected_node("live-vpcore"));
+        }
+
+        let mut updated = initial.clone();
+        updated.rules.insert(
+            0,
+            crate::proxy::TrafficRule {
+                matcher: crate::proxy::RuleMatcher::DomainSuffix("hot.example.com".into()),
+                action: crate::proxy::RuleAction::Proxy,
+            },
+        );
+        assert!(
+            manager.reload_config(updated).await.unwrap(),
+            "rule update must hot-reload onto the fallback controller port instead of deferring"
+        );
+        let reloaded_yaml = server.await.unwrap();
+        assert!(
+            reloaded_yaml.contains("DOMAIN-SUFFIX,hot.example.com,PROXY"),
+            "reloaded config must contain the added quick rule:\n{reloaded_yaml}"
+        );
+        assert!(
+            reloaded_yaml.contains(&format!("127.0.0.1:{live_port}")),
+            "reloaded config must keep listening on the live fallback port:\n{reloaded_yaml}"
+        );
+
+        let mut changed_port = initial.clone();
+        changed_port.controller_port = configured_port + 1;
+        assert!(
+            !manager.reload_config(changed_port).await.unwrap(),
+            "explicit controller port change must still defer until reconnect"
+        );
+
+        manager.stop_inner().await.unwrap();
+        let runtime = manager.runtime.lock().await;
+        assert_eq!(runtime.options.controller_port, configured_port);
+        assert_eq!(runtime.status.controller_port, configured_port);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_live_kernel_is_not_restarted_for_network_timeouts() {
@@ -4686,7 +4997,10 @@ async fn disable_runtime_system_proxy(
     controller: Arc<dyn SystemProxyControl>,
 ) -> Result<()> {
     if let Some(snapshot) = runtime.system_proxy_snapshot.clone() {
-        if let Err(error) = restore_system_proxy(controller, snapshot, false).await {
+        let expected = format!("127.0.0.1:{}", runtime.options.mixed_port);
+        if let Err(error) =
+            restore_system_proxy_verified(controller, snapshot, false, Some(&expected)).await
+        {
             record_system_proxy_error(runtime, &error);
             return Err(error);
         }
@@ -4773,11 +5087,14 @@ pub fn sanitize_self_referential(
     if let Some(cleaned) = crate::system_proxy::sanitize_platform_snapshot(&snapshot, server) {
         return cleaned;
     }
+    let expected = server.trim();
     let points_at_us = snapshot.enabled
-        && snapshot
-            .server
-            .as_deref()
-            .is_some_and(|current| current.contains(server.trim()));
+        && (crate::system_proxy::classify_drift(&snapshot, expected)
+            == crate::system_proxy::Drift::InSync
+            || snapshot
+                .server
+                .as_deref()
+                .is_some_and(|current| !expected.is_empty() && current.contains(expected)));
     if points_at_us {
         tracing::warn!(
             server,
@@ -4798,7 +5115,21 @@ pub async fn restore_system_proxy(
     snapshot: SystemProxySnapshot,
     clear_terminal_proxy: bool,
 ) -> Result<()> {
-    tokio::task::spawn_blocking(move || controller.restore(&snapshot))
+    restore_system_proxy_verified(controller, snapshot, clear_terminal_proxy, None).await
+}
+
+/// 还原系统代理前再次过滤自指死快照：若待还原快照指向我方活动端口，直接清空避免留下死代理循环。
+pub async fn restore_system_proxy_verified(
+    controller: Arc<dyn SystemProxyControl>,
+    snapshot: SystemProxySnapshot,
+    clear_terminal_proxy: bool,
+    expected_server: Option<&str>,
+) -> Result<()> {
+    let effective_snapshot = match expected_server {
+        Some(srv) => sanitize_self_referential(snapshot, srv),
+        None => snapshot,
+    };
+    tokio::task::spawn_blocking(move || controller.restore(&effective_snapshot))
         .await
         .context("系统代理恢复任务执行失败")??;
     if clear_terminal_proxy {
@@ -5075,6 +5406,41 @@ mod system_proxy_transaction_tests {
         );
         assert_eq!(controller.captures.load(Ordering::SeqCst), 0);
         assert!(controller.restored.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sanitize_self_referential_catches_multi_scheme_dead_snapshot() {
+        let dirty = SystemProxySnapshot {
+            enabled: true,
+            server: Some("http=127.0.0.1:9980;https=127.0.0.1:9980".into()),
+            override_list: Some("<local>".into()),
+        };
+        let cleaned = sanitize_self_referential(dirty, "127.0.0.1:9980");
+        assert!(!cleaned.enabled);
+        assert!(cleaned.server.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_system_proxy_verified_clears_self_referential_snapshot() {
+        let controller = Arc::new(MockSystemProxy::default());
+        let self_dirty = SystemProxySnapshot {
+            enabled: true,
+            server: Some("http=127.0.0.1:9980;https=127.0.0.1:9980".into()),
+            override_list: Some("<local>".into()),
+        };
+        restore_system_proxy_verified(
+            controller.clone(),
+            self_dirty,
+            false,
+            Some("127.0.0.1:9980"),
+        )
+        .await
+        .unwrap();
+        let calls = controller.restored.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].enabled);
+        assert!(calls[0].server.is_none());
+        assert_eq!(controller.captures.load(Ordering::SeqCst), 0);
     }
 }
 

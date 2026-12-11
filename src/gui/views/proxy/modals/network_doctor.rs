@@ -206,6 +206,34 @@ pub async fn perform_network_diagnosis(
             }
             crate::platform::SmartMultiHomedStatus::Unsupported => {}
         }
+
+        // 1.1c 物理网卡 IPv6 RA/RDNSS DNS 泄露检查（netsh ipv6 none 无法清除路由器通告的 DNS）
+        if options.mode.has_tun() {
+            let leaky_v6 =
+                tokio::task::spawn_blocking(crate::platform::dns_guard::audit_leaky_ipv6_resolvers)
+                    .await
+                    .unwrap_or_default();
+            if !leaky_v6.is_empty() {
+                let summary = leaky_v6
+                    .iter()
+                    .map(|(alias, addrs)| format!("{alias} ({})", addrs.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                items.push(DiagnosticItem {
+                    id: "sys_ipv6_rdnss_leak".into(),
+                    category: "系统网络".into(),
+                    name: "物理网卡 IPv6 DNS 旁路风险".into(),
+                    status: DiagnosticStatus::Warning,
+                    detail: format!(
+                        "当前物理网卡仍保有 TUN 作用域外的 IPv6 解析器（可能由路由器 RA/RDNSS 下发）: {summary}。"
+                    ),
+                    repairable: false,
+                    suggestion: Some(
+                        "建议在网络配置开启「IPv6 双栈」与「严格 DNS Guard」（需管理员启动）以接管并验证 IPv6 DNS。".into(),
+                    ),
+                });
+            }
+        }
     }
     #[cfg(not(windows))]
     {

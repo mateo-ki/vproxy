@@ -1,6 +1,7 @@
 use crate::kernel::KernelKind;
 use anyhow::{anyhow, Result};
 
+pub mod dns_guard;
 pub mod firewall;
 #[cfg(target_os = "macos")]
 pub mod macos_helper;
@@ -1772,6 +1773,7 @@ unsafe extern "system" fn seh_crash_unhandled_exception_filter(
     _exception_info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     crate::system_proxy::direct_disable_wininet_proxy_atomic();
+    let _ = dns_guard::restore_tun_dns_guard();
     let _ = restore_all_stale_loopback_dns();
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -1788,6 +1790,7 @@ unsafe extern "system" fn console_ctrl_handler(
                 "Console ctrl signal {ctrl_type} received; atomic disabling wininet system proxy & restoring stale DNS..."
             ));
             crate::system_proxy::direct_disable_wininet_proxy_atomic();
+            let _ = dns_guard::restore_tun_dns_guard();
             let _ = restore_all_stale_loopback_dns();
             0 // 返回 FALSE (0)，允许后续默认处理或操作系统继续关闭/注销流程
         }
@@ -2137,6 +2140,7 @@ pub fn disable_smart_multi_homed_dns() -> Result<()> {
 pub fn self_heal_stale_dns() -> bool {
     #[cfg(windows)]
     {
+        let restored_guard = dns_guard::restore_tun_dns_guard().unwrap_or(0) > 0;
         let stale = check_stale_loopback_dns();
         let has_stale = stale.iter().any(|item| {
             item.server_addresses
@@ -2157,7 +2161,7 @@ pub fn self_heal_stale_dns() -> bool {
                 }
             }
         }
-        false
+        restored_guard
     }
     #[cfg(not(windows))]
     {
@@ -2698,6 +2702,7 @@ pub fn run_elevated_kernel_supervisor(args: ElevatedKernelArgs) -> Result<()> {
     // 内核退出（或主 GUI 异常终止）后的系统网络保护：
     // 强制恢复所有被内核（如 Meow TUN）篡改后遗留的 127.0.0.1 / ::1 / 198.18.0.2 死回环 DNS，
     // 并在提权环境下刷新 DNS 缓存，确保系统物理网卡立即恢复直连网络！
+    let _ = dns_guard::restore_tun_dns_guard();
     let _ = restore_all_stale_loopback_dns();
 
     unsafe {

@@ -2,7 +2,7 @@ use crate::export::nodes_to_clash_proxies;
 use crate::models::Node;
 use crate::proxy::compiler::BackendCompiler;
 use crate::proxy::config::{
-    apply_mihomo_dns_poison_overrides, gfwlist_traffic_rules, optimize_traffic_rules,
+    apply_mihomo_dns_poison_overrides, gfwlist_traffic_rules, merge_user_and_preset_rules,
     recommended_traffic_rules, RoutingMode, TrafficRule,
 };
 use crate::proxy::types::{AutoRoutingStrategy, MihomoConfigOptions, ProxyMode};
@@ -39,16 +39,15 @@ fn build_mihomo_config_legacy(node: &Node, options: MihomoConfigOptions) -> Resu
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Mihomo 代理配置缺少名称"))?;
 
-    let selected_rules = match options.routing_mode {
-        RoutingMode::Rule => {
-            let mut combined = options.rules.clone();
-            combined.extend(recommended_traffic_rules());
-            optimize_traffic_rules(&combined)
+    let (selected_rules, _) = match options.routing_mode {
+        RoutingMode::Rule | RoutingMode::ChinaDirect => {
+            merge_user_and_preset_rules(&options.rules, recommended_traffic_rules())
         }
-        RoutingMode::ChinaDirect => recommended_traffic_rules(),
-        RoutingMode::GfwList => gfwlist_traffic_rules(),
-        RoutingMode::Global | RoutingMode::Direct | RoutingMode::Chain => Vec::new(),
-        RoutingMode::Subscription => options.rules.clone(),
+        RoutingMode::GfwList => {
+            merge_user_and_preset_rules(&options.rules, gfwlist_traffic_rules())
+        }
+        RoutingMode::Global | RoutingMode::Direct | RoutingMode::Chain => (Vec::new(), 0),
+        RoutingMode::Subscription => (options.rules.clone(), options.rules.len()),
     };
     // 境内 DoH 污染出的国内 IP 会让 GEOIP,CN 误判直连，先按域名定性（仅 mihomo）。
     let mut selected_rules = selected_rules;

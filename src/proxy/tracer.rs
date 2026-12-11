@@ -2172,4 +2172,16 @@ dns:
         assert!(!safe_report.dns_analysis.triggered_local_dns);
         assert_eq!(safe_report.dns_analysis.risk, TraceDnsRisk::Safe);
     }
+
+    #[test]
+    fn test_dns_audit_catches_plaintext_domestic_resolver_mixed_in_nameserver() {
+        let mut opts = MihomoConfigOptions::default();
+        opts.dns.nameservers = vec!["https://1.1.1.1/dns-query".into(), "223.5.5.5".into()];
+        let report = audit_dns_config(&opts);
+        assert!(
+            report.findings.iter().any(|f| f.code == "DNS-02"),
+            "concurrent DNS querying lets plaintext domestic resolver win: {:?}",
+            report.findings
+        );
+    }
 }

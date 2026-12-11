@@ -389,17 +389,13 @@ impl BackendCompiler for VpCoreCompiler {
                 obj.remove(key);
             }
 
-            // 配置针对 vp_core 的 Geo 自动更新与远程兜底地址
-            obj.insert(
-                "geosite-url".into(),
-                serde_json::json!("https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"),
-            );
-            obj.insert(
-                "geoip-url".into(),
-                serde_json::json!(
-                    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"
-                ),
-            );
+            // 不下发 geosite-url / geoip-url：VProxy 统一用多镜像对冲与硬链接在托管目录管理
+            // 分流库（src/geo.rs）。若配置里带了这两个字段且新机磁盘尚未就绪，vpcore 启动时
+            // 会同步阻塞远程拉取，导致 weak/slow 网络下内核端口迟迟不监听、GUI 一直卡在启动中；
+            // 去掉后，即使缺库 vpcore 也能 0.5 秒内优雅跳过缺失规则先行拉起端口，随后 VProxy
+            // 通过已就绪代理极速补全库并热重载。
+            obj.remove("geosite-url");
+            obj.remove("geoip-url");
 
             // 保持 IPv6 双栈同步
             if plan.dns.ipv6 {
@@ -758,8 +754,8 @@ mod tests {
         assert!(yaml.contains("proxy-groups:"));
         assert!(yaml.contains("rules:"));
         assert!(!yaml.contains("geox-url:"));
-        assert!(yaml.contains("geosite-url:"));
-        assert!(yaml.contains("geoip-url:"));
+        assert!(!yaml.contains("geosite-url:"));
+        assert!(!yaml.contains("geoip-url:"));
         // 节点域名抗污染：DNS 上游必须扩充为多路并集（UDP 双雄 + DoH）
         assert!(yaml.contains("223.5.5.5"));
         assert!(yaml.contains("119.29.29.29"));

@@ -828,6 +828,7 @@ fn node_to_share_uri(node: &Node) -> Option<String> {
         "hysteria2" | "hy2" => rebuild_hysteria2_uri(cfg, node),
         "socks5" | "socks" => rebuild_socks_uri(cfg, node),
         "http" | "https" => rebuild_http_uri(cfg, node),
+        "wireguard" | "wg" => rebuild_wireguard_uri(cfg, node),
         "masque" => crate::parser::warp_masque::rebuild_masque_uri(cfg, node),
         "snell" => rebuild_snell_uri(cfg, node),
         "naive" => rebuild_naive_uri(cfg, node),
@@ -860,7 +861,11 @@ fn raw_scheme_matches_protocol(raw: &str, protocol: &str) -> bool {
         "vless" => lower.starts_with("vless://"),
         "trojan" => lower.starts_with("trojan://"),
         "tuic" => lower.starts_with("tuic://"),
-        "wireguard" | "wg" => lower.starts_with("wireguard://") || lower.starts_with("wg://"),
+        "wireguard" | "wg" => {
+            lower.starts_with("wireguard://")
+                || lower.starts_with("wg://")
+                || lower.starts_with("awg://")
+        }
         "hysteria" => lower.starts_with("hysteria://") && !lower.starts_with("hysteria2://"),
         "hysteria2" | "hy2" => lower.starts_with("hysteria2://") || lower.starts_with("hy2://"),
         "socks5" | "socks" => lower.starts_with("socks5://") || lower.starts_with("socks://"),
@@ -881,6 +886,7 @@ fn looks_like_share_uri(raw: &str) -> bool {
         || lower.starts_with("tuic://")
         || lower.starts_with("wireguard://")
         || lower.starts_with("wg://")
+        || lower.starts_with("awg://")
         || lower.starts_with("hysteria://")
         || lower.starts_with("hysteria2://")
         || lower.starts_with("hy2://")
@@ -889,6 +895,79 @@ fn looks_like_share_uri(raw: &str) -> bool {
         || ((lower.starts_with("http://") || lower.starts_with("https://"))
             && raw.contains('@')
             && !raw.contains('\n'))
+}
+
+fn rebuild_wireguard_uri(cfg: &Value, node: &Node) -> Option<String> {
+    let obj = cfg.as_object()?;
+    let server = str_field(cfg, &["server"]).unwrap_or_else(|| node.server.clone());
+    let port = port_field(cfg).unwrap_or(node.port);
+    let priv_key = str_field(cfg, &["private-key", "private_key", "privateKey"])?;
+    let mut params: Vec<String> = Vec::new();
+    if let Some(pub_key) = str_field(cfg, &["public-key", "public_key", "publicKey"]) {
+        params.push(format!("publickey={}", urlencoding_lite(&pub_key)));
+    }
+    if let Some(ip_val) = obj.get("ip").or_else(|| obj.get("address")) {
+        let addr_joined = match ip_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        if !addr_joined.is_empty() {
+            params.push(format!("address={}", urlencoding_lite(&addr_joined)));
+        }
+    }
+    if let Some(psk) = str_field(cfg, &["pre-shared-key", "pre_shared_key", "preshared-key"]) {
+        params.push(format!("presharedkey={}", urlencoding_lite(&psk)));
+    }
+    if let Some(res) = obj.get("reserved").and_then(Value::as_array) {
+        let joined = res
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            params.push(format!("reserved={joined}"));
+        }
+    }
+    if let Some(mtu) = obj.get("mtu").and_then(Value::as_u64) {
+        params.push(format!("mtu={mtu}"));
+    }
+    let mut has_awg = false;
+    if let Some(awg) = obj.get("amnezia-wg-option").and_then(Value::as_object) {
+        for key in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+            if let Some(v) = awg.get(key).and_then(Value::as_u64) {
+                has_awg = true;
+                params.push(format!("{key}={v}"));
+            }
+        }
+    }
+    let scheme = if has_awg { "awg" } else { "wireguard" };
+    let host_fmt = if server.contains(':') && !server.starts_with('[') {
+        format!("[{server}]")
+    } else {
+        server
+    };
+    let name = str_field(cfg, &["name"]).unwrap_or_else(|| node.name.clone());
+    let mut uri = format!(
+        "{scheme}://{}@{host_fmt}:{port}",
+        urlencoding_lite(&priv_key)
+    );
+    if !params.is_empty() {
+        uri.push('?');
+        uri.push_str(&params.join("&"));
+    }
+    if !name.is_empty() {
+        uri.push('#');
+        uri.push_str(&urlencoding_lite(&name));
+    }
+    Some(uri)
 }
 
 fn rebuild_ss_uri(cfg: &Value, node: &Node) -> Option<String> {

@@ -215,7 +215,7 @@ fn proxy_to_node(item: &Value, source_id: Option<&str>) -> Option<Node> {
         "trojan" => "trojan",
         "hysteria2" | "hy2" => "hysteria2",
         "hysteria" => "hysteria",
-        "wireguard" | "wg" => "wireguard",
+        "wireguard" | "wg" | "awg" | "amneziawg" => "wireguard",
         "http" | "https" => "http",
         "socks5" | "socks" => "socks5",
         "tuic" => "tuic",

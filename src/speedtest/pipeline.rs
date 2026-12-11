@@ -1,5 +1,7 @@
 use crate::db::Database;
-use crate::kernel::{select_proxy_kernel, select_proxy_kernel_preference_for_node, KernelKind};
+use crate::kernel::{
+    select_proxy_kernel, select_proxy_kernel_preference_for_node, KernelKind, KernelPreference,
+};
 use crate::models::{LatencyResult, Node, SpeedTestSummary, GOOGLE_PROXY_TEST_KIND};
 use crate::proxy::verify_nodes_with_kernel_progress;
 use crate::proxy_probe::{ProxyProbeProgress, ProxyProbeResult};
@@ -630,114 +632,46 @@ pub async fn run_speedtest_pipeline(
             }
         }
     } else {
-        let mihomo_results = run_sequential_kernel(
-            KernelKind::Mihomo,
-            mihomo_nodes,
-            proxy_timeout,
-            network_limit.clone(),
-            proxy_batch_size,
-            conditional_isolation,
-            progress.as_ref(),
-            rejected_done,
-            rejected_ok,
-            proxy_total,
-            started,
-            opts.speedtest_url.clone(),
-        )
-        .await?;
-        let done_after_mihomo = rejected_done + mihomo_results.len();
-        let ok_after_mihomo = rejected_ok + mihomo_results.iter().filter(|r| r.ok).count();
-        proxy_results.extend(mihomo_results);
-
-        let sing_box_results = if !cancelled.load(Ordering::Relaxed) {
-            run_sequential_kernel(
-                KernelKind::SingBox,
-                sing_box_nodes,
+        let mut buckets = [
+            (KernelKind::Mihomo, mihomo_nodes),
+            (KernelKind::SingBox, sing_box_nodes),
+            (KernelKind::Xray, xray_nodes),
+            (KernelKind::Meow, meow_nodes),
+            (KernelKind::VpCore, vpcore_nodes),
+        ];
+        let order = ordered_sequential_kernels(opts.kernel_preference);
+        let mut done_so_far = rejected_done;
+        let mut ok_so_far = rejected_ok;
+        for kernel in order {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some((_, bucket)) = buckets.iter_mut().find(|(k, _)| *k == kernel) else {
+                continue;
+            };
+            let nodes = std::mem::take(bucket);
+            if nodes.is_empty() {
+                continue;
+            }
+            let batch_results = run_sequential_kernel(
+                kernel,
+                nodes,
                 proxy_timeout,
                 network_limit.clone(),
                 proxy_batch_size,
                 conditional_isolation,
                 progress.as_ref(),
-                done_after_mihomo,
-                ok_after_mihomo,
+                done_so_far,
+                ok_so_far,
                 proxy_total,
                 started,
                 opts.speedtest_url.clone(),
             )
-            .await?
-        } else {
-            Vec::new()
-        };
-        let done_after_sing_box = done_after_mihomo + sing_box_results.len();
-        let ok_after_sing_box = ok_after_mihomo + sing_box_results.iter().filter(|r| r.ok).count();
-        proxy_results.extend(sing_box_results);
-
-        let xray_results = if !cancelled.load(Ordering::Relaxed) {
-            run_sequential_kernel(
-                KernelKind::Xray,
-                xray_nodes,
-                proxy_timeout,
-                network_limit.clone(),
-                proxy_batch_size,
-                conditional_isolation,
-                progress.as_ref(),
-                done_after_sing_box,
-                ok_after_sing_box,
-                proxy_total,
-                started,
-                opts.speedtest_url.clone(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        let done_after_xray = done_after_sing_box + xray_results.len();
-        let ok_after_xray = ok_after_sing_box + xray_results.iter().filter(|r| r.ok).count();
-        proxy_results.extend(xray_results);
-
-        let meow_results = if !cancelled.load(Ordering::Relaxed) {
-            run_sequential_kernel(
-                KernelKind::Meow,
-                meow_nodes,
-                proxy_timeout,
-                network_limit.clone(),
-                proxy_batch_size,
-                conditional_isolation,
-                progress.as_ref(),
-                done_after_xray,
-                ok_after_xray,
-                proxy_total,
-                started,
-                opts.speedtest_url.clone(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        let done_after_meow = done_after_xray + meow_results.len();
-        let ok_after_meow = ok_after_xray + meow_results.iter().filter(|r| r.ok).count();
-        proxy_results.extend(meow_results);
-
-        let vpcore_results = if !cancelled.load(Ordering::Relaxed) {
-            run_sequential_kernel(
-                KernelKind::VpCore,
-                vpcore_nodes,
-                proxy_timeout,
-                network_limit,
-                proxy_batch_size,
-                conditional_isolation,
-                progress.as_ref(),
-                done_after_meow,
-                ok_after_meow,
-                proxy_total,
-                started,
-                opts.speedtest_url.clone(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        proxy_results.extend(vpcore_results);
+            .await?;
+            done_so_far += batch_results.len();
+            ok_so_far += batch_results.iter().filter(|r| r.ok).count();
+            proxy_results.extend(batch_results);
+        }
     }
 
     if let Some(progress) = progress.as_ref() {
@@ -860,6 +794,23 @@ pub async fn run_speedtest_pipeline(
         avg_download_kbps,
         results,
     })
+}
+
+/// 按测速内核偏好排定串行执行顺序：若用户明确指定了测速内核，将其置于首位先测，回退内核后置。
+fn ordered_sequential_kernels(preference: KernelPreference) -> [KernelKind; 5] {
+    let mut order = [
+        KernelKind::Mihomo,
+        KernelKind::SingBox,
+        KernelKind::Xray,
+        KernelKind::Meow,
+        KernelKind::VpCore,
+    ];
+    if let Some(preferred) = preference.kernel() {
+        if let Some(pos) = order.iter().position(|&k| k == preferred) {
+            order[..=pos].rotate_right(1);
+        }
+    }
+    order
 }
 
 // 串行内核探测的流水线状态（批次游标、拒绝计数、起止时间）彼此独立推进，打包成结构体反而要为每个调用点手工搬运字段。
@@ -995,6 +946,37 @@ mod two_stage_tests {
         assert!(
             !reaches_proxy_stage(&port_zero, None),
             "端口 0 不该交给内核"
+        );
+    }
+
+    #[test]
+    fn sequential_order_prioritizes_explicit_speedtest_kernel() {
+        use super::ordered_sequential_kernels;
+        use crate::kernel::{KernelKind, KernelPreference};
+
+        assert_eq!(
+            ordered_sequential_kernels(KernelPreference::Auto),
+            [
+                KernelKind::Mihomo,
+                KernelKind::SingBox,
+                KernelKind::Xray,
+                KernelKind::Meow,
+                KernelKind::VpCore,
+            ]
+        );
+        assert_eq!(
+            ordered_sequential_kernels(KernelPreference::VpCore)[0],
+            KernelKind::VpCore
+        );
+        assert_eq!(
+            ordered_sequential_kernels(KernelPreference::SingBox),
+            [
+                KernelKind::SingBox,
+                KernelKind::Mihomo,
+                KernelKind::Xray,
+                KernelKind::Meow,
+                KernelKind::VpCore,
+            ]
         );
     }
 }

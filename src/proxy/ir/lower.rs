@@ -3,7 +3,7 @@ use super::types::{
 };
 use crate::models::Node;
 use crate::proxy::config::{
-    gfwlist_traffic_rules, optimize_traffic_rules, recommended_traffic_rules, RoutingMode,
+    gfwlist_traffic_rules, merge_user_and_preset_rules, recommended_traffic_rules, RoutingMode,
     RuleAction, RuleMatcher,
 };
 use crate::proxy::types::MihomoConfigOptions;
@@ -207,14 +207,12 @@ pub fn lower_options_to_ir(
 
     // 4.4 场景预设与用户自定义分流规则（全自动智能分流：用户自定义规则排在最前作为高优先级例外，随后自动跟进完整的权威基础分流集：局域网放行、广告拦截、GeoSite CN 国内直连、GeoIP CN 国内直连）
     let (user_traffic_rules, user_rules_count) = match options.routing_mode {
-        RoutingMode::Rule => {
-            let user_count = options.rules.len();
-            let mut combined = options.rules.clone();
-            combined.extend(recommended_traffic_rules());
-            (optimize_traffic_rules(&combined), user_count)
+        RoutingMode::Rule | RoutingMode::ChinaDirect => {
+            merge_user_and_preset_rules(&options.rules, recommended_traffic_rules())
         }
-        RoutingMode::ChinaDirect => (recommended_traffic_rules(), 0),
-        RoutingMode::GfwList => (gfwlist_traffic_rules(), 0),
+        RoutingMode::GfwList => {
+            merge_user_and_preset_rules(&options.rules, gfwlist_traffic_rules())
+        }
         RoutingMode::Global | RoutingMode::Direct | RoutingMode::Chain => (Vec::new(), 0),
         RoutingMode::Subscription => {
             let user_count = options.rules.len();
