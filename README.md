@@ -35,13 +35,14 @@ Rust + egui 编写的高性能现代化跨平台代理工作站：采集订阅�
 
 **分流规则**
 - GEOSITE / GEOIP / 域名 / 端口 / 进程名等匹配器，规则可增删改；支持默认纯 IP DoH 与 `sniffer.skip-domain` 防误嗅探
-- 规则命中页支持分组筛选、关键词检索与点击展开最近连接明细，DNS 记录页支持分流分组统计过滤
+- **规则命中页**支持分组筛选、关键词检索、本轮目标合并计数展开明细；DNS 记录页支持分流分组统计过滤
 - 单屏四步「路由与 DNS 链路追踪」（支持控制台测速图标左侧快捷直达）：展示入站 → DNS 安全判定 → 命中规则 → 出口节点，集成前置 IP 规则触发解析与明文泄露风险提示
+- **快捷加规则与热重载**：在连接/审计列表直接加规则自动同步规则文本并热重载内核；GeoIP/GeoSite 采用多镜像阶梯对冲、启动限时快抢与代理就绪后后台补全热重载（新机弱网下 VP-Core 亦可秒级拉起）
 - 导入 / 导出：吃 mihomo 规则文本、JSON 数组、Clash Verge 扩展脚本，解析后先给预览再落库
 
 **代理与内核**
-- 系统代理（默认开启防覆盖守护，支持控制器端口冲突自动改绑空闲端口）、TUN（提权交接后只留一个实例）、终端 `HTTP_PROXY` 三条都管；内部直连与本地控制请求彻底隔离系统代理
-- 网络体检内置 DNS 防泄露静态审计与 Windows 智能多宿主解析检查（支持一键写入 `DisableSmartNameResolution=1` 修复）
+- 系统代理（默认开启防覆盖守护、关闭不强抢、死快照自指过滤，支持控制器端口冲突自动改绑空闲端口）、TUN（提权交接单实例、可选严格物理网卡 DNS 守卫），以及终端 `HTTP_PROXY` 控制
+- 网络体检内置 DNS 防泄露静态审计、物理网卡 IPv6 RA/RDNSS 旁路泄露检查与 Windows 智能多宿主解析一键修复（`DisableSmartNameResolution=1`）
 - 内核缺失或切换回退时开下载/「历史版本」弹窗：支持 ghfast / gh-proxy / 官方直连 / 走代理 / 本地导入，按 GitHub Releases + SHA-256 校验安全下载替换（安装包默认不含内核、轻量分发）
 - 按 exe 路径加防火墙允许规则；单实例互斥；托盘
 
@@ -54,7 +55,7 @@ Rust + egui 编写的高性能现代化跨平台代理工作站：采集订阅�
 ## 协议
 
 **解析**（分享链接 / 订阅 / Clash YAML / Base64 / 混合文本）：
-`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
+`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
 
 **连接**（按节点自动选择内核，见 [架构与内核选路](docs/architecture.md)）：
 

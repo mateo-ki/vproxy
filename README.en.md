@@ -38,10 +38,10 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 - Built-in smart policy groups: AI service unlocking, US streaming optimization, multi-thread download aggregation, and DIRECT bypass for domestic traffic
 
 ### 🌐 Routing Rules & Geo Data
-- GEOSITE / GEOIP / Domain / Port / Process matching rules with live hit tracking, policy-group/keyword filters, expandable recent-connection details, and DNS target-group filtering
-- Pure IP DoH defaults, `sniffer.skip-domain` anti-hijack protection, and built-in DNS leak audit + Windows Smart Multi-Homed Name Resolution guard (`DisableSmartNameResolution=1` one-click fix) in Network Doctor
+- GEOSITE / GEOIP / Domain / Port / Process matching rules with live hit tracking, policy-group/keyword filters, aggregated per-target expandable connection details, and quick rule creation with hot-reload from live connections
+- Pure IP DoH defaults, `sniffer.skip-domain` anti-hijack protection, and built-in DNS leak audit + Windows Smart Multi-Homed Name Resolution & IPv6 RDNSS leak checks in Network Doctor, plus optional TUN Strict DNS Guard
 - Single-screen Route & DNS Trace dialog (accessible from the dashboard radar shortcut left of speedtest) showing inbound -> DNS safety -> matched rule -> egress with plain-language DNS diagnostics
-- Hot reload and online updates for GeoIP and GeoSite databases
+- Hot reload, multi-mirror hedged GeoIP/GeoSite downloads with bounded 10s startup budget, and non-blocking post-start proxy-accelerated geo bootstrap (so VP-Core comes online in <1s even on slow fresh setups)
 - Full import/export support for Clash rules, JSON arrays, and Clash Verge snippets
 
 ### 🎨 User Interface & Internationalization (i18n)
@@ -60,7 +60,7 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 ## Supported Protocols
 
 **Parsing** (share links / subscriptions / Clash YAML / Base64 / mixed text):
-`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
+`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
 
 **Connection** (kernels are picked automatically per node, see [Architecture & Kernel Routing](docs/architecture.md)):
 
