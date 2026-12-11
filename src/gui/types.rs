@@ -263,6 +263,7 @@ pub struct RuleHitDetail {
     pub destination: String,
     pub process: String,
     pub network: String,
+    pub hits: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

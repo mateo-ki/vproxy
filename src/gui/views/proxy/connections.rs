@@ -1381,27 +1381,41 @@ impl VpnApp {
         if !is_open || close_modal {
             self.quick_rule_modal = None;
         } else if save_rule {
+            let payload = state.payload.trim().to_string();
+            if payload.is_empty() {
+                self.status = "规则匹配内容不能为空".to_string();
+                return;
+            }
             let matcher = match state.rule_type {
-                QuickRuleType::DomainSuffix => {
-                    crate::proxy::RuleMatcher::DomainSuffix(state.payload.trim().to_string())
-                }
-                QuickRuleType::Domain => {
-                    crate::proxy::RuleMatcher::Domain(state.payload.trim().to_string())
-                }
-                QuickRuleType::IpCidr => {
-                    crate::proxy::RuleMatcher::IpCidr(state.payload.trim().to_string())
-                }
-                QuickRuleType::ProcessName => {
-                    crate::proxy::RuleMatcher::ProcessName(state.payload.trim().to_string())
-                }
+                QuickRuleType::DomainSuffix => crate::proxy::RuleMatcher::DomainSuffix(payload),
+                QuickRuleType::Domain => crate::proxy::RuleMatcher::Domain(payload),
+                QuickRuleType::IpCidr => crate::proxy::RuleMatcher::IpCidr(payload),
+                QuickRuleType::ProcessName => crate::proxy::RuleMatcher::ProcessName(payload),
             };
             let new_rule = crate::proxy::TrafficRule {
                 matcher,
                 action: state.action,
             };
+            if self.proxy_config.rules.is_empty() && !self.custom_rules_text.trim().is_empty() {
+                self.proxy_config.rules =
+                    crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text).rules;
+            }
+            self.proxy_config
+                .rules
+                .retain(|existing| existing.matcher != new_rule.matcher);
             self.proxy_config.rules.insert(0, new_rule);
+            if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
+                self.custom_rules_text = lines
+                    .into_iter()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if self.proxy_config.routing_mode == crate::proxy::RoutingMode::Subscription {
+                    self.proxy_config.subscription_rules_yaml =
+                        Some(self.custom_rules_text.clone());
+                }
+            }
             self.save_proxy_config();
-            self.status = format!("已添加规则并热重载生效: {}", state.payload.trim());
             self.quick_rule_modal = None;
         } else {
             self.quick_rule_modal = Some(state);

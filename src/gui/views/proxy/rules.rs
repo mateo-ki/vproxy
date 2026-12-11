@@ -301,7 +301,6 @@ impl VpnApp {
             let group_filter = self.rule_hits_group_filter.clone();
             let hits_snapshot = self.rule_hits_today.clone();
             let mut copy_detail_text: Option<String> = None;
-            let mut inspect_dns_group: Option<String> = None;
 
             egui::ScrollArea::vertical()
                 .id_salt("rule_hits_table")
@@ -331,22 +330,17 @@ impl VpnApp {
                         let is_expanded = self.expanded_rule_hit.as_ref() == Some(&key);
                         let details = self.recent_rule_hit_details.get(&key);
                         let detail_count = details.map_or(0, std::collections::VecDeque::len);
+                        let session_hits: u32 = details
+                            .map(|list| list.iter().map(|d| d.hits.max(1)).sum())
+                            .unwrap_or(0);
 
                         // 展开图标是否已在行内点击：防止容器 interact 同帧再触发一次
                         let mut arrow_toggled = false;
                         let row_resp = ui
                             .horizontal(|ui| {
-                                // 独立展开图标：矢量画的小三角（▸/▾），不用文本字形——
-                                // ▸ (U+25B8) 在按钮文本样式下无字体覆盖会渲染成豆腐块。
-                                // 点图标展开/收起，行内其余区域仍可整行点击；
-                                // arrow_toggled 防止容器 interact 与按钮点击同帧双触发。
-                                let arrow_color = if is_expanded {
-                                    theme::accent()
-                                } else {
-                                    theme::muted()
-                                };
+                                // 独立展开/收起图标：矢量折线尖括号（› / ⌄），比实心小三角更清晰利落。
                                 let (arrow_rect, arrow_resp) =
-                                    ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::click());
                                 let arrow_resp = arrow_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(if is_expanded {
@@ -354,30 +348,37 @@ impl VpnApp {
                                     } else {
                                         "展开最近连接明细"
                                     });
-                                let icon_rect = arrow_rect
-                                    .shrink2(Vec2::new(3.5, 5.0))
-                                    .translate(Vec2::new(0.0, 0.5));
-                                let cx = icon_rect.center();
-                                let tip = if is_expanded {
-                                    Pos2::new(cx.x, icon_rect.max.y) // 展开：尖朝下 ▾
+                                let icon_color = if is_expanded || arrow_resp.hovered() {
+                                    theme::accent()
                                 } else {
-                                    Pos2::new(icon_rect.max.x, cx.y) // 收起：尖朝右 ▸
+                                    theme::text_secondary()
                                 };
-                                let (bl, tl) = if is_expanded {
-                                    (
-                                        Pos2::new(icon_rect.min.x, icon_rect.max.y - 2.0),
-                                        Pos2::new(icon_rect.min.x, icon_rect.min.y + 2.0),
-                                    )
+                                if arrow_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        arrow_rect,
+                                        CornerRadius::same(4),
+                                        theme::accent().gamma_multiply(0.12),
+                                    );
+                                }
+                                let c = arrow_rect.center();
+                                let pts = if is_expanded {
+                                    // 展开：向下折线尖括号 ⌄
+                                    vec![
+                                        Pos2::new(c.x - 4.0, c.y - 1.5),
+                                        Pos2::new(c.x, c.y + 2.5),
+                                        Pos2::new(c.x + 4.0, c.y - 1.5),
+                                    ]
                                 } else {
-                                    (
-                                        Pos2::new(icon_rect.min.x, icon_rect.max.y - 1.5),
-                                        Pos2::new(icon_rect.min.x, icon_rect.min.y + 1.5),
-                                    )
+                                    // 收起：向右折线尖括号 ›
+                                    vec![
+                                        Pos2::new(c.x - 1.5, c.y - 4.0),
+                                        Pos2::new(c.x + 2.5, c.y),
+                                        Pos2::new(c.x - 1.5, c.y + 4.0),
+                                    ]
                                 };
-                                ui.painter().add(egui::epaint::PathShape::convex_polygon(
-                                    vec![tip, bl, tl],
-                                    arrow_color,
-                                    Stroke::NONE,
+                                ui.painter().add(egui::epaint::PathShape::line(
+                                    pts,
+                                    Stroke::new(1.6, icon_color),
                                 ));
                                 if arrow_resp.clicked() {
                                     arrow_toggled = true;
@@ -390,8 +391,13 @@ impl VpnApp {
                                 ui.label(RichText::new(&hit.rule).color(theme::accent()).monospace());
                                 ui.label(RichText::new(format!("→ {}", hit.target)));
                                 if detail_count > 0 {
+                                    let badge = if session_hits > detail_count as u32 {
+                                        format!("(本轮 {detail_count} 个目标 · 共 {session_hits} 次)")
+                                    } else {
+                                        format!("(本轮 {detail_count} 条明细)")
+                                    };
                                     ui.label(
-                                        RichText::new(format!("({detail_count} 条近期明细)"))
+                                        RichText::new(badge)
                                             .small()
                                             .color(theme::muted()),
                                     );
@@ -428,6 +434,15 @@ impl VpnApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     if let Some(list) = details.filter(|l| !l.is_empty()) {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "本轮捕获 {session_hits} 次连接、合并为 {detail_count} 个近期目标（单组最多保留 25 个；右侧 {} 条为今日含重启前总次数）",
+                                                hit.hits
+                                            ))
+                                            .small()
+                                            .color(theme::muted()),
+                                        );
+                                        ui.add_space(4.0);
                                         for (d_idx, item) in list.iter().enumerate() {
                                             ui.push_id(("rule_detail", &hit.rule, d_idx), |ui| {
                                                 ui.horizontal(|ui| {
@@ -486,6 +501,17 @@ impl VpnApp {
                                                                 copy_detail_text =
                                                                     Some(target_host.to_string());
                                                             }
+                                                            let item_hits = item.hits.max(1);
+                                                            ui.label(
+                                                                RichText::new(format!("×{item_hits}"))
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .color(if item_hits > 1 {
+                                                                        theme::accent()
+                                                                    } else {
+                                                                        theme::muted()
+                                                                    }),
+                                                            );
                                                         },
                                                     );
                                                 });
@@ -500,15 +526,6 @@ impl VpnApp {
                                             );
                                         });
                                     }
-                                    ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .small_button(format!("前往 DNS 记录只看「{}」分组 →", hit.target))
-                                            .clicked()
-                                        {
-                                            inspect_dns_group = Some(hit.target.clone());
-                                        }
-                                    });
                                 });
                             ui.add_space(4.0);
                         }
@@ -518,11 +535,6 @@ impl VpnApp {
             if let Some(txt) = copy_detail_text {
                 ui.ctx().copy_text(txt.clone());
                 self.status = format!("已复制命中目标: {txt}");
-            }
-            if let Some(grp) = inspect_dns_group {
-                self.connections_dns_group_filter = grp;
-                self.connections_tab = crate::gui::types::ConnectionsTab::Dns;
-                self.dashboard_drawer = Some(crate::gui::types::DashboardDrawer::Connections);
             }
         });
         if refresh {

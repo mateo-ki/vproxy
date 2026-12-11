@@ -254,22 +254,54 @@ impl VpnApp {
                         BgMsg::ProxyDrift(drift) => {
                             self.drift_busy = false;
                             use crate::system_proxy::Drift;
-                            if !matches!(drift, Drift::InSync) {
-                                let text = crate::system_proxy::drift_text(&drift);
-                                crate::startup_log(&format!("[系统代理核对] {text}"));
-                                // 开关开着才动手（默认关：那是用户的 HKCU）。
-                                if self.settings.auto_rearm_system_proxy {
-                                    self.status = format!("{text} -> 正在按设置写回");
-                                    let manager = self.proxy_manager.clone();
-                                    let tx = self.tx.clone();
-                                    self.rt.spawn(async move {
-                                        let message = match manager.rearm_system_proxy().await {
-                                            Ok(done) => done,
-                                            Err(error) => format!("系统代理写回失败：{error}"),
-                                        };
-                                        crate::startup_log(&format!("[系统代理核对] {message}"));
-                                        let _ = tx.send(BgMsg::Status(message));
-                                    });
+                            match drift {
+                                Drift::InSync => {
+                                    self.drift_rearm_attempts = 0;
+                                }
+                                // 用户/系统把开关直接拨成了关闭（ProxyEnable=0）：提示而不强行写回覆盖用户意愿。
+                                Drift::Disabled => {
+                                    let text = crate::system_proxy::drift_text(&drift);
+                                    crate::startup_log(&format!(
+                                        "[系统代理核对] {text}（保留关闭状态，不强行覆盖）"
+                                    ));
+                                    self.status = format!(
+                                        "{text}；如需浏览器继续走代理请重新打开系统代理开关"
+                                    );
+                                }
+                                // 被第三方软件（如 v2rayN）改写到别的端口：按设置自动写回，最多连续尝试 2 次避免互抢死循环。
+                                Drift::OtherServer { .. } => {
+                                    let text = crate::system_proxy::drift_text(&drift);
+                                    crate::startup_log(&format!("[系统代理核对] {text}"));
+                                    if self.settings.auto_rearm_system_proxy {
+                                        const MAX_DRIFT_REARM_ATTEMPTS: u8 = 2;
+                                        if self.drift_rearm_attempts < MAX_DRIFT_REARM_ATTEMPTS {
+                                            self.drift_rearm_attempts =
+                                                self.drift_rearm_attempts.saturating_add(1);
+                                            let attempt = self.drift_rearm_attempts;
+                                            self.status = format!(
+                                                "{text} -> 正在写回 ({attempt}/{MAX_DRIFT_REARM_ATTEMPTS})"
+                                            );
+                                            let manager = self.proxy_manager.clone();
+                                            let tx = self.tx.clone();
+                                            self.rt.spawn(async move {
+                                                let message =
+                                                    match manager.rearm_system_proxy().await {
+                                                        Ok(done) => done,
+                                                        Err(error) => {
+                                                            format!("系统代理写回失败：{error}")
+                                                        }
+                                                    };
+                                                crate::startup_log(&format!(
+                                                    "[系统代理核对] {message}"
+                                                ));
+                                                let _ = tx.send(BgMsg::Status(message));
+                                            });
+                                        } else {
+                                            self.status = format!(
+                                                "{text}（已连续 {MAX_DRIFT_REARM_ATTEMPTS} 次被外部抢占，已停止自动夺回）"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1241,6 +1273,7 @@ impl VpnApp {
                                             self.start_proxy();
                                         }
                                     } else {
+                                        self.drift_rearm_attempts = 0;
                                         self.note_proxy_state_transition(ProxyState::Running);
                                         self.proxy_status.state = ProxyState::Running;
                                         // 立刻静默查出口归属：状态卡"机房/住宅"马上有真实数据
@@ -1399,29 +1432,18 @@ impl VpnApp {
 
                                     let now_str =
                                         chrono::Local::now().format("%H:%M:%S").to_string();
-                                    if self.recent_rule_hit_details.len() < 300
-                                        || self.recent_rule_hit_details.contains_key(&key)
-                                    {
-                                        let bucket =
-                                            self.recent_rule_hit_details.entry(key).or_default();
-                                        let dup_front = bucket.front().is_some_and(|d| {
-                                            d.host == conn.host
-                                                && d.destination == conn.destination
-                                                && d.process == conn.process
-                                        });
-                                        if !dup_front {
-                                            if bucket.len() >= 25 {
-                                                bucket.pop_back();
-                                            }
-                                            bucket.push_front(crate::gui::types::RuleHitDetail {
-                                                time_str: now_str.clone(),
-                                                host: conn.host.clone(),
-                                                destination: conn.destination.clone(),
-                                                process: conn.process.clone(),
-                                                network: conn.network.to_uppercase(),
-                                            });
-                                        }
-                                    }
+                                    record_rule_hit_detail(
+                                        &mut self.recent_rule_hit_details,
+                                        key,
+                                        crate::gui::types::RuleHitDetail {
+                                            time_str: now_str.clone(),
+                                            host: conn.host.clone(),
+                                            destination: conn.destination.clone(),
+                                            process: conn.process.clone(),
+                                            network: conn.network.to_uppercase(),
+                                            hits: 1,
+                                        },
+                                    );
 
                                     // 记录新增 DNS 解析 / 域名请求轨迹
                                     if !conn.host.is_empty() || conn.destination.contains(":53") {
@@ -1821,6 +1843,39 @@ impl VpnApp {
     }
 }
 
+fn record_rule_hit_detail(
+    details: &mut std::collections::HashMap<
+        (String, String),
+        std::collections::VecDeque<crate::gui::types::RuleHitDetail>,
+    >,
+    key: (String, String),
+    mut detail: crate::gui::types::RuleHitDetail,
+) {
+    if details.len() >= 300 && !details.contains_key(&key) {
+        return;
+    }
+    let added_hits = detail.hits.max(1);
+    let bucket = details.entry(key).or_default();
+    if let Some(pos) = bucket.iter().position(|d| {
+        d.host == detail.host
+            && d.destination == detail.destination
+            && d.process == detail.process
+            && d.network == detail.network
+    }) {
+        if let Some(mut existing) = bucket.remove(pos) {
+            existing.time_str = detail.time_str;
+            existing.hits = existing.hits.max(1).saturating_add(added_hits);
+            bucket.push_front(existing);
+        }
+        return;
+    }
+    if bucket.len() >= 25 {
+        bucket.pop_back();
+    }
+    detail.hits = added_hits;
+    bucket.push_front(detail);
+}
+
 #[cfg(test)]
 mod system_proxy_callback_tests {
     use super::*;
@@ -1864,5 +1919,39 @@ mod system_proxy_callback_tests {
         assert!(app.selected_proxy_node_id.is_none());
         assert!(runtime.child.is_none());
         drop(runtime);
+    }
+
+    #[test]
+    fn repeated_rule_hits_merge_count_and_bubble_latest_timestamp() {
+        let mut details = std::collections::HashMap::new();
+        let key = (
+            "DOMAIN-KEYWORD(google,PROXY)".to_string(),
+            "PROXY > 韩国-19".to_string(),
+        );
+        let mk = |time: &str, host: &str| crate::gui::types::RuleHitDetail {
+            time_str: time.into(),
+            host: host.into(),
+            destination: format!("{host}:443"),
+            process: String::new(),
+            network: "TCP".into(),
+            hits: 1,
+        };
+
+        record_rule_hit_detail(&mut details, key.clone(), mk("05:54:15", "www.google.com"));
+        record_rule_hit_detail(
+            &mut details,
+            key.clone(),
+            mk("05:54:38", "aicode.googleapis.com"),
+        );
+        record_rule_hit_detail(&mut details, key.clone(), mk("05:55:44", "www.google.com"));
+        record_rule_hit_detail(&mut details, key.clone(), mk("05:56:01", "www.google.com"));
+
+        let bucket = details.get(&key).unwrap();
+        assert_eq!(bucket.len(), 2);
+        assert_eq!(bucket[0].host, "www.google.com");
+        assert_eq!(bucket[0].time_str, "05:56:01");
+        assert_eq!(bucket[0].hits, 3);
+        assert_eq!(bucket[1].host, "aicode.googleapis.com");
+        assert_eq!(bucket[1].hits, 1);
     }
 }
