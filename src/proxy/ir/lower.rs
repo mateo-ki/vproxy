@@ -75,6 +75,7 @@ pub fn lower_options_to_ir(
         mode: options.mode,
         tun: options.tun.clone(),
         port_mappings: options.port_mappings.clone(),
+        bypass_list: options.bypass_list.clone(),
     };
 
     // 2. 构建 OutboundPlan
@@ -164,6 +165,45 @@ pub fn lower_options_to_ir(
             no_resolve: true,
             source: RuleSource::Inbound,
         });
+    }
+
+    // 4.2.5 用户自定义排除列表（相比默认内网绕过列表新增的条目）强制注入高优先级 DIRECT 规则
+    if options.routing_mode != RoutingMode::Direct {
+        let default_set: std::collections::HashSet<String> = crate::proxy::default_bypass_list()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for entry in &options.bypass_list {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || default_set.contains(&trimmed.to_ascii_lowercase()) {
+                continue;
+            }
+            let matcher = if let Some(cidr) =
+                crate::proxy::bypass_cidrs(std::slice::from_ref(entry))
+                    .into_iter()
+                    .next()
+            {
+                IRMatcher::IpCidr(cidr)
+            } else if let Some(suffix) = trimmed
+                .strip_prefix("*.")
+                .or_else(|| trimmed.strip_prefix('.'))
+            {
+                if suffix.is_empty() {
+                    continue;
+                }
+                IRMatcher::DomainSuffix(suffix.to_string())
+            } else if trimmed.parse::<std::net::IpAddr>().is_ok() || trimmed.contains('*') {
+                continue;
+            } else {
+                IRMatcher::Domain(trimmed.to_string())
+            };
+            rules.push(IRRule {
+                matchers: vec![matcher],
+                action: IRAction::Direct,
+                no_resolve: true,
+                source: RuleSource::User,
+            });
+        }
     }
 
     // 4.3 安全隐私防御规则注入 (WebRTC IP 泄露防御 & 广告追踪过滤)

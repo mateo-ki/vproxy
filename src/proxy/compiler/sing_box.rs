@@ -87,7 +87,8 @@ impl BackendCompiler for SingBoxCompiler {
         })];
 
         if plan.inbounds.mode.has_tun() {
-            inbounds.push(json!({
+            let exclude_cidrs = crate::proxy::bypass_cidrs(&plan.inbounds.bypass_list);
+            let mut tun_in = json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "address": ["172.19.0.1/30"],
@@ -98,7 +99,11 @@ impl BackendCompiler for SingBoxCompiler {
                     crate::proxy::TunStack::Gvisor => "gvisor",
                     crate::proxy::TunStack::Mixed => "mixed",
                 }
-            }));
+            });
+            if !exclude_cidrs.is_empty() {
+                tun_in["route_exclude_address"] = json!(exclude_cidrs);
+            }
+            inbounds.push(tun_in);
         }
 
         // 独立端口映射入站

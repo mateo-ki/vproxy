@@ -202,6 +202,79 @@ pub struct MihomoConfigOptions {
     /// 运行期注入的链式代理节点实体（前置中继节点, 落地出口节点），不持久化到 SQLite
     #[serde(default, skip_serializing)]
     pub chain_nodes: Option<Box<(crate::models::Node, crate::models::Node)>>,
+    /// 排除列表（系统代理绕过域名/网段、TUN 路由排除地址及内核直连规则）
+    #[serde(default = "default_bypass_list")]
+    pub bypass_list: Vec<String>,
+}
+
+/// 默认系统代理绕过与 TUN 排除列表（含回环、内网网段与 `.local` 域名）。
+pub fn default_bypass_list() -> Vec<String> {
+    vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+        "10.0.0.0/8".into(),
+        "172.16.0.0/12".into(),
+        "192.168.0.0/16".into(),
+        "169.254.0.0/16".into(),
+        "*.local".into(),
+    ]
+}
+
+/// 解析用户输入的多行/逗号/分号分隔排除列表，清理空白并保持顺序去重。
+pub fn normalize_bypass_entries(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for token in raw.split([',', ';', '\n', '\r', ' ', '\t']) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 将排除列表格式化为适合单行/多行文本框展示的文本。
+pub fn format_bypass_entries(entries: &[String]) -> String {
+    entries.join(", ")
+}
+
+/// 从排除列表中提取可用于 TUN `route-exclude-address` 的标准 IP/CIDR（跳过回环地址）。
+pub fn bypass_cidrs(entries: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut cidrs = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        let parsed = if let Some((addr_str, prefix_str)) = trimmed.split_once('/') {
+            let Ok(ip) = addr_str.trim().parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let Ok(prefix) = prefix_str.trim().parse::<u8>() else {
+                continue;
+            };
+            let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix > max_prefix || ip.is_loopback() {
+                continue;
+            }
+            format!("{ip}/{prefix}")
+        } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() {
+                continue;
+            }
+            let prefix = if ip.is_ipv4() { 32 } else { 128 };
+            format!("{ip}/{prefix}")
+        } else {
+            continue;
+        };
+        if seen.insert(parsed.clone()) {
+            cidrs.push(parsed);
+        }
+    }
+    cidrs
 }
 
 fn default_url_test_size() -> u16 {
@@ -249,6 +322,7 @@ impl Default for MihomoConfigOptions {
             chain_exit_node_id: None,
             chain_exit_node_name: None,
             chain_nodes: None,
+            bypass_list: default_bypass_list(),
         }
     }
 }

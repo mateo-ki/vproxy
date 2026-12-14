@@ -2648,3 +2648,91 @@ fn real_mihomo_starts_and_stays_up_with_an_unresolved_port_mapping() {
         "被跳过的映射端口 {mapped_port} 居然在听：编译端没有真的跳过"
     );
 }
+
+#[test]
+fn bypass_list_populates_tun_exclude_and_custom_direct_rules() {
+    let n = node(
+        "ss",
+        json!({
+            "server": "1.2.3.4",
+            "port": 8388,
+            "cipher": "aes-128-gcm",
+            "password": "pass"
+        }),
+    );
+    let sing_node = node(
+        "hysteria2",
+        json!({
+            "server": "1.2.3.4",
+            "port": 443,
+            "password": "pass"
+        }),
+    );
+
+    let parsed = crate::proxy::normalize_bypass_entries(
+        "192.168.0.0/16, *.corp.local;\n10.88.0.0/16 192.168.0.0/16",
+    );
+    assert_eq!(
+        parsed,
+        vec!["192.168.0.0/16", "*.corp.local", "10.88.0.0/16"]
+    );
+
+    let mut bypass = crate::proxy::default_bypass_list();
+    bypass.push("10.88.0.0/16".into());
+    bypass.push("*.corp.local".into());
+
+    let opts = MihomoConfigOptions {
+        mode: ProxyMode::Tun,
+        routing_mode: RoutingMode::Global,
+        bypass_list: bypass,
+        ..Default::default()
+    };
+
+    let plan = lower_options_to_ir(&opts, Some(&n));
+    let mihomo_json = MihomoCompiler::new()
+        .compile(&plan)
+        .expect("mihomo compile")
+        .as_json_value()
+        .expect("mihomo json");
+
+    let exclude = mihomo_json["tun"]["route-exclude-address"]
+        .as_array()
+        .expect("mihomo route-exclude-address");
+    assert!(exclude.iter().any(|v| v == "192.168.0.0/16"));
+    assert!(exclude.iter().any(|v| v == "10.88.0.0/16"));
+
+    let rules = mihomo_json["rules"].as_array().expect("mihomo rules");
+    assert!(rules
+        .iter()
+        .any(|r| r == "IP-CIDR,10.88.0.0/16,DIRECT,no-resolve"));
+    assert!(rules.iter().any(|r| r == "DOMAIN-SUFFIX,corp.local,DIRECT"));
+
+    let sing_plan = lower_options_to_ir(&opts, Some(&sing_node));
+    let singbox_json = SingBoxCompiler::new()
+        .compile(&sing_plan)
+        .expect("sing-box compile")
+        .as_json_value()
+        .expect("sing-box json");
+    let sb_tun = singbox_json["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .find(|i| i["type"] == "tun")
+        .expect("sing-box tun inbound");
+    let sb_exclude = sb_tun["route_exclude_address"]
+        .as_array()
+        .expect("sing-box route_exclude_address");
+    assert!(sb_exclude.iter().any(|v| v == "192.168.0.0/16"));
+    assert!(sb_exclude.iter().any(|v| v == "10.88.0.0/16"));
+
+    let vp_json = crate::proxy::compiler::VpCoreCompiler::new()
+        .compile(&plan)
+        .expect("vpcore compile")
+        .as_json_value()
+        .expect("vpcore json");
+    let vp_exclude = vp_json["tun"]["route-exclude-address"]
+        .as_array()
+        .expect("vpcore route-exclude-address");
+    assert!(vp_exclude.iter().any(|v| v == "192.168.0.0/16"));
+    assert!(vp_exclude.iter().any(|v| v == "10.88.0.0/16"));
+}

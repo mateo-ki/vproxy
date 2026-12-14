@@ -283,6 +283,13 @@ async fn finish_failed_start_cleanup(
 ) -> Result<()> {
     match stopped {
         Ok(_) => {
+            if let Ok(content) = tokio::fs::read_to_string(work_dir.log_path()).await {
+                let tail = crash_log_tail(&content, 200);
+                if !tail.trim().is_empty() {
+                    runtime.last_kernel_log = Some(strip_ansi(&tail));
+                }
+            }
+            work_dir.preserve_crash_log(&message).await;
             let _ = work_dir.cleanup().await;
             runtime.status.kernel_pid = None;
             mark_failed(runtime, message.clone());
@@ -613,6 +620,8 @@ pub(crate) struct ProxyRuntime {
     recovery_waiting_for_route: bool,
     /// 降级自愈的下次复查时间：节点抖动恢复后自动解除降级，无需手动重启代理。
     pub(crate) outbound_recheck_at: Option<tokio::time::Instant>,
+    /// 最近一次内核运行/启动失败日志尾部快照（停止或失败清理 work_dir 后仍可在日志面板回看）。
+    pub(crate) last_kernel_log: Option<String>,
 }
 
 impl ProxyRuntime {
@@ -1029,6 +1038,7 @@ impl ProxyManager {
                 last_route_available: None,
                 recovery_waiting_for_route: false,
                 outbound_recheck_at: None,
+                last_kernel_log: None,
             })),
             operation: Arc::new(Mutex::new(())),
             request_epoch: Arc::new(AtomicU64::new(0)),
@@ -1182,6 +1192,12 @@ impl ProxyManager {
         };
         if let Some((work_dir, exit_status)) = cleanup {
             // 先尸检再清理：run 目录一删，死因就永远查不到了。
+            if let Ok(content) = tokio::fs::read_to_string(work_dir.log_path()).await {
+                let tail = crash_log_tail(&content, 200);
+                if !tail.trim().is_empty() {
+                    self.runtime.lock().await.last_kernel_log = Some(strip_ansi(&tail));
+                }
+            }
             work_dir.preserve_crash_log(&exit_status).await;
             let _ = work_dir.cleanup().await;
         }
@@ -2169,7 +2185,7 @@ impl ProxyManager {
         let (kernel, fallback_notice) = match select_proxy_kernel_preference_for_node(
             node,
             preference,
-            options.mode.has_system(),
+            !options.mode.has_tun(),
             options.mode.has_tun(),
         ) {
             Ok(res) => res,
@@ -3009,6 +3025,12 @@ impl ProxyManager {
             }
         }
         if let Some(work_dir) = work_dir {
+            if let Ok(content) = tokio::fs::read_to_string(work_dir.log_path()).await {
+                let tail = crash_log_tail(&content, 200);
+                if !tail.trim().is_empty() {
+                    self.runtime.lock().await.last_kernel_log = Some(strip_ansi(&tail));
+                }
+            }
             if let Err(error) = work_dir.cleanup().await {
                 errors.push(format!("清理 {kernel_name} 工作目录失败: {error}"));
             }
@@ -3318,29 +3340,56 @@ impl ProxyManager {
     }
 
     pub async fn recent_log(&self, max_chars: usize) -> Result<String> {
-        let log_path = self
-            .runtime
-            .lock()
-            .await
-            .work_dir
-            .as_ref()
-            .map(ProxyWorkDir::log_path);
-        let Some(log_path) = log_path else {
-            return Ok(String::new());
+        let (log_path, cached_kernel_log) = {
+            let runtime = self.runtime.lock().await;
+            (
+                runtime.work_dir.as_ref().map(ProxyWorkDir::log_path),
+                runtime.last_kernel_log.clone(),
+            )
         };
-        let text = tokio::fs::read_to_string(log_path).await?;
-        let text = strip_ansi(&text);
-        if text.chars().count() <= max_chars {
-            return Ok(text);
-        }
-        Ok(text
-            .chars()
-            .rev()
-            .take(max_chars)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect())
+        let raw_kernel = if let Some(path) = log_path {
+            tokio::fs::read_to_string(path)
+                .await
+                .map(|t| strip_ansi(&t))
+                .unwrap_or_default()
+        } else {
+            cached_kernel_log.unwrap_or_default()
+        };
+        let has_kernel = !raw_kernel.trim().is_empty();
+        let app_budget = if has_kernel {
+            (max_chars / 3).max(200.min(max_chars))
+        } else {
+            max_chars
+        };
+        let app_log = crate::diag::recent_app_logs(app_budget);
+        let has_app = !app_log.trim().is_empty();
+
+        let kernel_budget = if has_app {
+            max_chars.saturating_sub(app_log.chars().count() + 64)
+        } else {
+            max_chars
+        };
+        let kernel_log = if raw_kernel.chars().count() > kernel_budget && kernel_budget > 0 {
+            let skipped: String = raw_kernel
+                .chars()
+                .skip(raw_kernel.chars().count() - kernel_budget)
+                .collect();
+            skipped
+                .split_once('\n')
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or(skipped)
+        } else {
+            raw_kernel
+        };
+
+        Ok(match (has_app, !kernel_log.trim().is_empty()) {
+            (false, false) => String::new(),
+            (true, false) => format!("=== 应用运行日志 ===\n{app_log}"),
+            (false, true) => kernel_log,
+            (true, true) => format!(
+                "=== 应用运行日志（最近事件） ===\n{app_log}\n\n=== 内核输出日志 ===\n{kernel_log}"
+            ),
+        })
     }
 
     async fn set_failed(&self, message: String) {
@@ -4321,6 +4370,7 @@ pub async fn verify_nodes_with_kernel_progress(
 }
 
 pub(crate) fn mark_failed(runtime: &mut ProxyRuntime, message: String) {
+    tracing::error!(error = %message, "代理运行失败");
     if runtime.child.is_none() {
         runtime.restore_configured_controller_port();
     }
@@ -4925,6 +4975,7 @@ fn record_system_proxy_error(runtime: &mut ProxyRuntime, error: &anyhow::Error) 
         }
     }
     let message = format!("{SYSTEM_PROXY_ERROR_PREFIX} {error:#}");
+    tracing::error!(error = %message, "系统代理操作失败");
     runtime.status.state = ProxyState::Degraded;
     runtime.status.system_proxy_enabled = runtime.system_proxy_snapshot.is_some();
     runtime.status.last_error = Some(message.clone());
@@ -4951,12 +5002,14 @@ async fn enable_runtime_system_proxy(
     controller: Arc<dyn SystemProxyControl>,
 ) -> Result<()> {
     let server = format!("127.0.0.1:{}", runtime.options.mixed_port);
+    let bypass = runtime.options.bypass_list.clone();
     if let Some(snapshot) = runtime.system_proxy_snapshot.clone() {
-        let result =
-            tokio::task::spawn_blocking(move || controller.enable_for_snapshot(&server, &snapshot))
-                .await
-                .context("系统代理写回任务执行失败")
-                .and_then(|result| result);
+        let result = tokio::task::spawn_blocking(move || {
+            controller.enable_for_snapshot_with_bypass(&server, &snapshot, &bypass)
+        })
+        .await
+        .context("系统代理写回任务执行失败")
+        .and_then(|result| result);
         if let Err(error) = result {
             record_system_proxy_error(runtime, &error);
             return Err(error);
@@ -4966,7 +5019,7 @@ async fn enable_runtime_system_proxy(
             .options
             .terminal_proxy
             .then_some(runtime.options.mixed_port);
-        match activate_system_proxy(controller, server, terminal_port).await {
+        match activate_system_proxy_with_bypass(controller, server, terminal_port, bypass).await {
             Ok(snapshot) => runtime.system_proxy_snapshot = Some(snapshot),
             Err(error) => {
                 record_system_proxy_error(runtime, &error);
@@ -5056,9 +5109,19 @@ pub async fn activate_system_proxy(
     server: String,
     terminal_proxy_port: Option<u16>,
 ) -> Result<SystemProxySnapshot> {
+    activate_system_proxy_with_bypass(controller, server, terminal_proxy_port, Vec::new()).await
+}
+
+pub async fn activate_system_proxy_with_bypass(
+    controller: Arc<dyn SystemProxyControl>,
+    server: String,
+    terminal_proxy_port: Option<u16>,
+    bypass: Vec<String>,
+) -> Result<SystemProxySnapshot> {
     let snapshot = tokio::task::spawn_blocking(move || {
         let snapshot = sanitize_self_referential(controller.capture()?, &server);
-        if let Err(error) = controller.enable_for_snapshot(&server, &snapshot) {
+        if let Err(error) = controller.enable_for_snapshot_with_bypass(&server, &snapshot, &bypass)
+        {
             if let Err(restore_error) = controller.restore(&snapshot) {
                 return Err(anyhow::Error::new(UnrestoredSystemProxy {
                     snapshot,

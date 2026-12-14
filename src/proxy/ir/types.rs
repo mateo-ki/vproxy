@@ -84,6 +84,8 @@ pub struct InboundPlan {
     pub mode: ProxyMode,
     pub tun: TunConfig,
     pub port_mappings: Vec<PortMapping>,
+    #[serde(default)]
+    pub bypass_list: Vec<String>,
 }
 
 /// 统一出站计划

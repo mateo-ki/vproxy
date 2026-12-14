@@ -2,7 +2,6 @@ use super::{BackendCompiler, CompiledArtifact, CompilerCapabilities};
 use crate::kernel::KernelKind;
 use crate::models::Node;
 use crate::proxy::ir::{IRAction, IRMatcher, RoutingPlan};
-use crate::proxy::ProxyMode;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
 
@@ -42,7 +41,7 @@ impl BackendCompiler for XrayCompiler {
     }
 
     fn compile(&self, plan: &RoutingPlan) -> Result<CompiledArtifact> {
-        if plan.inbounds.mode == ProxyMode::Tun {
+        if plan.inbounds.mode.has_tun() {
             return Err(anyhow!("Xray 暂不支持 TUN 模式"));
         }
 
@@ -348,4 +347,61 @@ fn bool_val(cfg: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
         Value::Number(n) => Some(n.as_i64() == Some(1)),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::ir::lower_options_to_ir;
+    use crate::proxy::{MihomoConfigOptions, ProxyMode};
+
+    #[test]
+    fn xray_compiler_allows_none_and_system_but_rejects_tun_and_both() {
+        let now = chrono::Utc::now();
+        let node = Node {
+            id: "xray-mode-test".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "vless-reality".into(),
+            server: "example.com".into(),
+            port: 443,
+            raw: String::new(),
+            config: json!({
+                "type": "vless",
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "security": "reality",
+                "public-key": "test-pbk",
+                "sni": "www.apple.com"
+            }),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let compiler = XrayCompiler::new();
+        for mode in [ProxyMode::None, ProxyMode::System] {
+            let opts = MihomoConfigOptions {
+                mode,
+                ..Default::default()
+            };
+            let plan = lower_options_to_ir(&opts, Some(&node));
+            assert!(compiler.compile(&plan).is_ok(), "Xray 应支持 {mode:?} 模式");
+        }
+        for mode in [ProxyMode::Tun, ProxyMode::Both] {
+            let opts = MihomoConfigOptions {
+                mode,
+                ..Default::default()
+            };
+            let plan = lower_options_to_ir(&opts, Some(&node));
+            assert!(
+                compiler.compile(&plan).is_err(),
+                "Xray 不支持带 TUN 的 {mode:?} 模式"
+            );
+        }
+    }
 }

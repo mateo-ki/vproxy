@@ -2016,4 +2016,72 @@ Use tags: with_gvisor
         assert_eq!(gcm_res, KernelKind::VpCore);
         assert!(gcm_notice.is_none());
     }
+
+    #[test]
+    fn xray_allowed_when_both_system_and_tun_are_disabled() {
+        let now = chrono::Utc::now();
+        let node = Node {
+            id: "vless-reality".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "my-vless-reality-vision".into(),
+            server: "example.com".into(),
+            port: 443,
+            raw: String::new(),
+            config: serde_json::json!({
+                "type": "vless",
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "security": "reality",
+                "network": "tcp",
+            }),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let available = |k| k == KernelKind::Mihomo || k == KernelKind::Xray;
+
+        // 回归 Issue #20：关闭系统代理 + 关闭 TUN（ProxyMode::None）时，
+        // allow_xray = !mode.has_tun() = true，绝不能把纯端口模式误判成 TUN 而回退 Mihomo。
+        let (kind, notice) = select_proxy_kernel_preference_for_node_with(
+            &node,
+            KernelPreference::Xray,
+            !crate::proxy::ProxyMode::None.has_tun(),
+            crate::proxy::ProxyMode::None.has_tun(),
+            available,
+        )
+        .unwrap();
+        assert_eq!(kind, KernelKind::Xray);
+        assert!(notice.is_none());
+
+        // 若 TUN 开启（Tun 或 Both），才回退到 Mihomo。
+        for mode in [crate::proxy::ProxyMode::Tun, crate::proxy::ProxyMode::Both] {
+            let (kind, notice) = select_proxy_kernel_preference_for_node_with(
+                &node,
+                KernelPreference::Xray,
+                !mode.has_tun(),
+                mode.has_tun(),
+                available,
+            )
+            .unwrap();
+            assert_eq!(kind, KernelKind::Mihomo);
+            assert!(notice.is_some_and(|n| n.contains("TUN")));
+        }
+
+        // 预检也一致：None 模式缺 Xray 时应提示下载 Xray。
+        assert_eq!(
+            missing_kernel_for(
+                "vless",
+                KernelPreference::Xray,
+                !crate::proxy::ProxyMode::None.has_tun(),
+                |k| k == KernelKind::Mihomo
+            ),
+            Some(KernelKind::Xray)
+        );
+    }
 }

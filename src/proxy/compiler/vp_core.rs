@@ -407,6 +407,7 @@ impl BackendCompiler for VpCoreCompiler {
                 // Issue #13: 针对 TUN 模式，IPv6 双栈开启时 MTU 钳制至 1280 防止二层封装突破物理 MTU (1500/1492)；
                 // IPv4 设为业界标准安全尺寸 1400 (Sing-box/WireGuard 推荐)，确保 TCP MSS 正确协商，避免 10040 报错。
                 let tun_mtu = if plan.dns.ipv6 { 1280 } else { 1400 };
+                let exclude_cidrs = crate::proxy::bypass_cidrs(&plan.inbounds.bypass_list);
                 let mut tun_cfg = serde_json::json!({
                     "enable": true,
                     "address": "198.18.0.1",
@@ -416,6 +417,14 @@ impl BackendCompiler for VpCoreCompiler {
                     "auto-route": plan.inbounds.tun.auto_route,
                     "ring-capacity": 4194304,
                 });
+                if !exclude_cidrs.is_empty() {
+                    if let Some(t_obj) = tun_cfg.as_object_mut() {
+                        t_obj.insert(
+                            "route-exclude-address".into(),
+                            serde_json::json!(exclude_cidrs),
+                        );
+                    }
+                }
                 if plan.dns.ipv6 {
                     if let Some(t_obj) = tun_cfg.as_object_mut() {
                         t_obj.insert("ipv6".into(), serde_json::json!(true));

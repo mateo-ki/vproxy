@@ -30,8 +30,21 @@ pub trait SystemProxyControl: Send + Sync {
 
     fn capture(&self) -> Result<SystemProxySnapshot>;
     fn enable(&self, server: &str) -> Result<()>;
+    fn enable_with_bypass(&self, server: &str, bypass: &[String]) -> Result<()> {
+        let _ = bypass;
+        self.enable(server)
+    }
     fn enable_for_snapshot(&self, server: &str, _snapshot: &SystemProxySnapshot) -> Result<()> {
         self.enable(server)
+    }
+    fn enable_for_snapshot_with_bypass(
+        &self,
+        server: &str,
+        snapshot: &SystemProxySnapshot,
+        bypass: &[String],
+    ) -> Result<()> {
+        let _ = bypass;
+        self.enable_for_snapshot(server, snapshot)
     }
     fn restore(&self, snapshot: &SystemProxySnapshot) -> Result<()>;
 }
@@ -69,13 +82,25 @@ impl SystemProxyControl for PlatformSystemProxy {
     }
 
     fn enable(&self, server: &str) -> Result<()> {
+        self.enable_with_bypass(server, &[])
+    }
+
+    fn enable_with_bypass(&self, server: &str, bypass: &[String]) -> Result<()> {
         if crate::diag::enabled() {
             return Err(anyhow!(crate::diag::BLOCKED));
         }
         let _ = delete_reg_value("AutoConfigURL");
         set_reg_string("ProxyServer", server)?;
+        let mut applied_override: Option<String> = None;
+        if !bypass.is_empty() {
+            let override_value = format_windows_proxy_override(bypass);
+            if !override_value.is_empty() {
+                set_reg_string("ProxyOverride", &override_value)?;
+                applied_override = Some(override_value);
+            }
+        }
         set_reg_dword("ProxyEnable", 1)?;
-        let _ = clean_connections_pac_in_registry(Some(server), true);
+        let _ = clean_connections_pac_in_registry(Some(server), applied_override.as_deref(), true);
         notify_proxy_change()
     }
 
@@ -92,7 +117,11 @@ impl SystemProxyControl for PlatformSystemProxy {
             None => delete_reg_value("ProxyOverride")?,
         }
         set_reg_dword("ProxyEnable", u32::from(snapshot.enabled))?;
-        let _ = clean_connections_pac_in_registry(snapshot.server.as_deref(), snapshot.enabled);
+        let _ = clean_connections_pac_in_registry(
+            snapshot.server.as_deref(),
+            snapshot.override_list.as_deref(),
+            snapshot.enabled,
+        );
         notify_proxy_change()
     }
 }
@@ -104,19 +133,37 @@ impl SystemProxyControl for PlatformSystemProxy {
     }
 
     fn enable(&self, server: &str) -> Result<()> {
+        self.enable_with_bypass(server, &[])
+    }
+
+    fn enable_with_bypass(&self, server: &str, bypass: &[String]) -> Result<()> {
         if crate::diag::enabled() {
             return Err(anyhow!(crate::diag::BLOCKED));
         }
         let mut commands = macos_proxy::SystemCommands;
         let service = macos_proxy::primary_service(&mut commands)?;
-        macos_proxy::enable(&mut commands, &service, server)
+        macos_proxy::enable_with_bypass(&mut commands, &service, server, bypass)
     }
 
     fn enable_for_snapshot(&self, server: &str, snapshot: &SystemProxySnapshot) -> Result<()> {
+        self.enable_for_snapshot_with_bypass(server, snapshot, &[])
+    }
+
+    fn enable_for_snapshot_with_bypass(
+        &self,
+        server: &str,
+        snapshot: &SystemProxySnapshot,
+        bypass: &[String],
+    ) -> Result<()> {
         if crate::diag::enabled() {
             return Err(anyhow!(crate::diag::BLOCKED));
         }
-        macos_proxy::enable_for_snapshot(&mut macos_proxy::SystemCommands, server, snapshot)
+        macos_proxy::enable_for_snapshot_with_bypass(
+            &mut macos_proxy::SystemCommands,
+            server,
+            snapshot,
+            bypass,
+        )
     }
 
     fn restore(&self, snapshot: &SystemProxySnapshot) -> Result<()> {
@@ -153,39 +200,26 @@ impl SystemProxyControl for PlatformSystemProxy {
         let mode = mode_raw.trim().trim_matches('\'').to_string();
         let enabled = mode != "none";
 
-        let host_out = Command::new("gsettings")
-            .args(["get", "org.gnome.system.proxy.http", "host"])
+        let ignore_hosts = Command::new("gsettings")
+            .args(["get", "org.gnome.system.proxy", "ignore-hosts"])
             .output()
             .ok()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .trim_matches('\'')
-                    .to_string()
-            })
-            .unwrap_or_default();
-
-        let port_out = Command::new("gsettings")
-            .args(["get", "org.gnome.system.proxy.http", "port"])
-            .output()
-            .ok()
+            .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-
-        let server = if !host_out.is_empty() && port_out != "0" {
-            Some(format!("{host_out}:{port_out}"))
-        } else {
-            None
-        };
+            .filter(|s| s.starts_with('['));
 
         Ok(SystemProxySnapshot {
             enabled,
             server: Some(mode), // 使用 server 字段记录原有的 mode ('none', 'manual', 'auto')
-            override_list: server,
+            override_list: ignore_hosts,
         })
     }
 
     fn enable(&self, server: &str) -> Result<()> {
+        self.enable_with_bypass(server, &[])
+    }
+
+    fn enable_with_bypass(&self, server: &str, bypass: &[String]) -> Result<()> {
         if crate::diag::enabled() {
             return Err(anyhow!(crate::diag::BLOCKED));
         }
@@ -217,6 +251,29 @@ impl SystemProxyControl for PlatformSystemProxy {
         let _ = Command::new("gsettings")
             .args(["set", "org.gnome.system.proxy.socks", "port", &port_arg])
             .output();
+        if !bypass.is_empty() {
+            let quoted: Vec<String> = bypass
+                .iter()
+                .map(|item| format!("'{}'", item.replace('\'', "")))
+                .collect();
+            let list_arg = format!("[{}]", quoted.join(", "));
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "ignore-hosts", &list_arg])
+                .output();
+        }
+
+        if let Some(ref original_ignore) = snapshot.override_list {
+            if original_ignore.trim_start().starts_with('[') {
+                let _ = Command::new("gsettings")
+                    .args([
+                        "set",
+                        "org.gnome.system.proxy",
+                        "ignore-hosts",
+                        original_ignore,
+                    ])
+                    .output();
+            }
+        }
 
         let status = Command::new("gsettings")
             .args(["set", "org.gnome.system.proxy", "mode", "'manual'"])
@@ -241,6 +298,19 @@ impl SystemProxyControl for PlatformSystemProxy {
         let original_mode = snapshot.server.as_deref().unwrap_or("none");
         let mode_arg = format!("'{original_mode}'");
 
+        if let Some(ref original_ignore) = snapshot.override_list {
+            if original_ignore.trim_start().starts_with('[') {
+                let _ = Command::new("gsettings")
+                    .args([
+                        "set",
+                        "org.gnome.system.proxy",
+                        "ignore-hosts",
+                        original_ignore,
+                    ])
+                    .output();
+            }
+        }
+
         let status = Command::new("gsettings")
             .args(["set", "org.gnome.system.proxy", "mode", &mode_arg])
             .status()?;
@@ -254,6 +324,19 @@ impl SystemProxyControl for PlatformSystemProxy {
         tracing::info!(mode = %original_mode, "已成功通过 GSettings 恢复 Linux 桌面系统代理模式");
         Ok(())
     }
+}
+
+#[allow(dead_code)]
+fn format_windows_proxy_override(bypass: &[String]) -> String {
+    let mut parts: Vec<String> = bypass
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.iter().any(|s| s.eq_ignore_ascii_case("<local>")) {
+        parts.push("<local>".into());
+    }
+    parts.join(";")
 }
 
 #[allow(dead_code)]
@@ -295,7 +378,7 @@ mod macos_proxy {
     const NETWORKSETUP: &str = "/usr/sbin/networksetup";
     const ROUTE: &str = "/sbin/route";
 
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Endpoint {
         enabled: bool,
         host: String,
@@ -307,11 +390,17 @@ mod macos_proxy {
         service: String,
         http: Endpoint,
         https: Endpoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bypass_domains: Option<Vec<String>>,
     }
 
     pub(super) trait Commands {
         fn output(&mut self, program: &str, args: &[&str])
             -> std::io::Result<std::process::Output>;
+
+        fn run_privileged_batch(&mut self, _invocations: &[Vec<String>]) -> Result<()> {
+            Err(anyhow!("当前环境不支持通过管理员授权执行 networksetup"))
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -326,6 +415,84 @@ mod macos_proxy {
         ) -> std::io::Result<std::process::Output> {
             Command::new(program).args(args).output()
         }
+
+        fn run_privileged_batch(&mut self, invocations: &[Vec<String>]) -> Result<()> {
+            let script = build_privileged_shell_script(NETWORKSETUP, invocations)?;
+            let apple = format!(
+                "do shell script {} with administrator privileges with prompt {}",
+                apple_quote(&script),
+                apple_quote("VProxy 需要管理员权限以设置或恢复 macOS 系统代理。")
+            );
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-e", &apple])
+                .output()
+                .map_err(|error| anyhow!("调用 osascript 提权设置系统代理失败: {error}"))?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if detail.is_empty() {
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                } else {
+                    detail
+                };
+                return Err(anyhow!("管理员授权修改系统代理失败: {detail}"));
+            }
+            Ok(())
+        }
+    }
+
+    fn shell_quote(arg: &str) -> String {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    }
+
+    fn apple_quote(value: &str) -> String {
+        format!(
+            "\"{}\"",
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', " ")
+        )
+    }
+
+    fn build_privileged_shell_script(program: &str, invocations: &[Vec<String>]) -> Result<String> {
+        if invocations.is_empty() {
+            return Err(anyhow!("没有需要执行的系统代理命令"));
+        }
+        let commands = invocations
+            .iter()
+            .map(|args| {
+                std::iter::once(shell_quote(program))
+                    .chain(args.iter().map(|arg| shell_quote(arg)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        Ok(commands)
+    }
+
+    fn is_admin_privilege_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("requires admin privileges")
+            || lower.contains("exit status: 14")
+            || lower.contains("command requires admin")
+    }
+
+    fn parse_bypass_domains(text: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .to_ascii_lowercase()
+                .starts_with("there aren't any bypass domains")
+        {
+            return Vec::new();
+        }
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     fn checked(commands: &mut impl Commands, program: &str, args: &[&str]) -> Result<String> {
@@ -475,79 +642,154 @@ mod macos_proxy {
             NETWORKSETUP,
             &["-getsecurewebproxy", &service],
         )?)?;
+        let bypass_domains = checked(
+            commands,
+            NETWORKSETUP,
+            &["-getproxybypassdomains", &service],
+        )
+        .ok()
+        .map(|text| parse_bypass_domains(&text));
         encode(&SavedProxy {
             service,
             http,
             https,
+            bypass_domains,
         })
     }
 
+    #[allow(dead_code)]
     pub(super) fn enable(commands: &mut impl Commands, service: &str, server: &str) -> Result<()> {
+        enable_with_bypass(commands, service, server, &[])
+    }
+
+    pub(super) fn enable_with_bypass(
+        commands: &mut impl Commands,
+        service: &str,
+        server: &str,
+        bypass: &[String],
+    ) -> Result<()> {
         let (host, port) = parse_host_port(server)?;
         if host.is_empty() || port == 0 {
             return Err(anyhow!("系统代理地址或端口无效"));
         }
         let port = port.to_string();
-        for option in ["-setwebproxy", "-setsecurewebproxy"] {
-            checked(commands, NETWORKSETUP, &[option, service, &host, &port])?;
+        let mut invocations: Vec<Vec<String>> = vec![
+            vec![
+                "-setwebproxy".into(),
+                service.into(),
+                host.clone(),
+                port.clone(),
+            ],
+            vec!["-setsecurewebproxy".into(), service.into(), host, port],
+            vec!["-setwebproxystate".into(), service.into(), "on".into()],
+            vec![
+                "-setsecurewebproxystate".into(),
+                service.into(),
+                "on".into(),
+            ],
+        ];
+        if !bypass.is_empty() {
+            let mut args = vec!["-setproxybypassdomains".to_string(), service.to_string()];
+            args.extend(
+                bypass
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
+            if args.len() > 2 {
+                invocations.push(args);
+            }
         }
-        for option in ["-setwebproxystate", "-setsecurewebproxystate"] {
-            checked(commands, NETWORKSETUP, &[option, service, "on"])?;
+        for args in &invocations {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(err) = checked(commands, NETWORKSETUP, &refs) {
+                if is_admin_privilege_error(&err.to_string()) {
+                    return commands.run_privileged_batch(&invocations);
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(super) fn enable_for_snapshot(
         commands: &mut impl Commands,
         server: &str,
         snapshot: &SystemProxySnapshot,
     ) -> Result<()> {
-        let saved =
-            decode(snapshot)?.ok_or_else(|| anyhow!("系统代理快照缺少原网络服务，未修改设置"))?;
-        enable(commands, &saved.service, server)
+        enable_for_snapshot_with_bypass(commands, server, snapshot, &[])
     }
 
-    fn restore_endpoint(
+    pub(super) fn enable_for_snapshot_with_bypass(
         commands: &mut impl Commands,
+        server: &str,
+        snapshot: &SystemProxySnapshot,
+        bypass: &[String],
+    ) -> Result<()> {
+        let saved =
+            decode(snapshot)?.ok_or_else(|| anyhow!("系统代理快照缺少原网络服务，未修改设置"))?;
+        enable_with_bypass(commands, &saved.service, server, bypass)
+    }
+
+    fn build_endpoint_restore_invocations(
         service: &str,
         endpoint: &Endpoint,
         set_option: &str,
         state_option: &str,
         restore_address: bool,
-    ) -> Result<()> {
-        let mut errors = Vec::new();
+    ) -> Vec<Vec<String>> {
+        let mut cmds = Vec::new();
         if restore_address && !endpoint.host.is_empty() && endpoint.port > 0 {
-            if let Err(error) = checked(
-                commands,
-                NETWORKSETUP,
-                &[
-                    set_option,
-                    service,
-                    &endpoint.host,
-                    &endpoint.port.to_string(),
-                ],
-            ) {
-                errors.push(error.to_string());
-            }
+            cmds.push(vec![
+                set_option.to_string(),
+                service.to_string(),
+                endpoint.host.clone(),
+                endpoint.port.to_string(),
+            ]);
         }
-        // The address setters enable the proxy themselves. Restore its own switch
-        // even when it was previously disabled, and attempt both protocols on error.
-        if let Err(error) = checked(
+        cmds.push(vec![
+            state_option.to_string(),
+            service.to_string(),
+            if endpoint.enabled { "on" } else { "off" }.to_string(),
+        ]);
+        cmds
+    }
+
+    fn current_matches_saved(commands: &mut impl Commands, saved: &SavedProxy) -> bool {
+        let Ok(http_out) = checked(commands, NETWORKSETUP, &["-getwebproxy", &saved.service])
+        else {
+            return false;
+        };
+        let Ok(http_cur) = endpoint(&http_out) else {
+            return false;
+        };
+        let Ok(https_out) = checked(
             commands,
             NETWORKSETUP,
-            &[
-                state_option,
-                service,
-                if endpoint.enabled { "on" } else { "off" },
-            ],
-        ) {
-            errors.push(error.to_string());
+            &["-getsecurewebproxy", &saved.service],
+        ) else {
+            return false;
+        };
+        let Ok(https_cur) = endpoint(&https_out) else {
+            return false;
+        };
+        if http_cur != saved.http || https_cur != saved.https {
+            return false;
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!(errors.join("；")))
+        if let Some(ref expected_bypass) = saved.bypass_domains {
+            let Ok(bypass_out) = checked(
+                commands,
+                NETWORKSETUP,
+                &["-getproxybypassdomains", &saved.service],
+            ) else {
+                return false;
+            };
+            if &parse_bypass_domains(&bypass_out) != expected_bypass {
+                return false;
+            }
         }
+        true
     }
 
     pub(super) fn restore(
@@ -585,12 +827,13 @@ mod macos_proxy {
                     service: primary_service(commands)?,
                     http: endpoint.clone(),
                     https: endpoint,
+                    bypass_domains: None,
                 },
                 snapshot.enabled,
             )
         };
-        let mut errors = Vec::new();
-        for (endpoint, set, state) in [
+        let mut all_invocations = Vec::new();
+        for (ep, set, state) in [
             (&saved.http, "-setwebproxy", "-setwebproxystate"),
             (
                 &saved.https,
@@ -598,16 +841,43 @@ mod macos_proxy {
                 "-setsecurewebproxystate",
             ),
         ] {
-            if let Err(error) = restore_endpoint(
-                commands,
+            all_invocations.extend(build_endpoint_restore_invocations(
                 &saved.service,
-                endpoint,
+                ep,
                 set,
                 state,
                 restore_address,
-            ) {
-                errors.push(error.to_string());
+            ));
+        }
+        if let Some(ref domains) = saved.bypass_domains {
+            let mut args = vec!["-setproxybypassdomains".to_string(), saved.service.clone()];
+            if domains.is_empty() {
+                args.push("Empty".to_string());
+            } else {
+                args.extend(domains.iter().cloned());
             }
+            all_invocations.push(args);
+        }
+
+        let mut errors = Vec::new();
+        let mut saw_priv_error = false;
+        for args in &all_invocations {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(error) = checked(commands, NETWORKSETUP, &refs) {
+                let msg = error.to_string();
+                if is_admin_privilege_error(&msg) {
+                    saw_priv_error = true;
+                }
+                errors.push(msg);
+            }
+        }
+        if saw_priv_error {
+            // 若权限受阻（如 enable 首步提权取消前尚未写入），只读查询当前是否已与快照一致；
+            // 一致则直接视为已恢复，绝不弹出第二次授权框！
+            if current_matches_saved(commands, &saved) {
+                return Ok(());
+            }
+            return commands.run_privileged_batch(&all_invocations);
         }
         if errors.is_empty() {
             Ok(())
@@ -655,6 +925,8 @@ mod macos_proxy {
         struct MockCommands {
             calls: Vec<(String, Vec<String>)>,
             replies: VecDeque<std::io::Result<std::process::Output>>,
+            privileged_batches: Vec<Vec<Vec<String>>>,
+            privileged_fail: bool,
         }
 
         fn output(code: i32, text: &str) -> std::io::Result<std::process::Output> {
@@ -687,6 +959,15 @@ mod macos_proxy {
                     .pop_front()
                     .expect("unexpected command (no real commands are allowed)")
             }
+
+            fn run_privileged_batch(&mut self, invocations: &[Vec<String>]) -> Result<()> {
+                self.privileged_batches.push(invocations.to_vec());
+                if self.privileged_fail {
+                    Err(anyhow!("mock privileged cancel"))
+                } else {
+                    Ok(())
+                }
+            }
         }
 
         fn saved() -> SavedProxy {
@@ -702,6 +983,7 @@ mod macos_proxy {
                     host: "proxy.example".into(),
                     port: 8443,
                 },
+                bypass_domains: None,
             }
         }
 
@@ -719,6 +1001,7 @@ mod macos_proxy {
                 output(0, "(1) Original Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) Ethernet\n(Hardware Port: Ethernet, Device: en1)\n"),
                 output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n"),
                 output(0, "Enabled: No\nServer: proxy.example\nPort: 8443\nAuthenticated Proxy Enabled: 0\n"),
+                output(0, "*.local\n192.168.0.0/16\n"),
             ].into(), ..MockCommands::default() };
             let snapshot = capture(&mut commands).unwrap();
             assert_eq!(snapshot.server.as_deref(), Some("http=127.0.0.1:7890"));
@@ -727,10 +1010,14 @@ mod macos_proxy {
             assert_eq!(decoded.http.port, 7890);
             assert_eq!(decoded.https.port, 8443);
             assert!(!decoded.https.enabled);
+            assert_eq!(
+                decoded.bypass_domains,
+                Some(vec!["*.local".to_string(), "192.168.0.0/16".to_string()])
+            );
 
             // There are no route replies: changing the primary interface after
             // capture must not cause restore to choose the new service.
-            let mut commands = successful_commands(4);
+            let mut commands = successful_commands(5);
             restore(&mut commands, &snapshot).unwrap();
             assert_eq!(
                 commands
@@ -748,6 +1035,12 @@ mod macos_proxy {
                         "8443"
                     ],
                     vec!["-setsecurewebproxystate", "Original Wi-Fi", "off"],
+                    vec![
+                        "-setproxybypassdomains",
+                        "Original Wi-Fi",
+                        "*.local",
+                        "192.168.0.0/16"
+                    ],
                 ]
             );
         }
@@ -935,6 +1228,104 @@ mod macos_proxy {
                 .to_string()
                 .contains("不支持"));
             assert!(commands.calls.is_empty());
+        }
+
+        #[test]
+        fn enable_escalates_once_when_networksetup_requires_admin_privileges() {
+            let mut commands = MockCommands {
+                replies: [output(14, "** Error: Command requires admin privileges.")].into(),
+                ..MockCommands::default()
+            };
+            let bypass = vec!["localhost".into(), "192.168.0.0/16".into()];
+            enable_with_bypass(&mut commands, "Wi-Fi", "127.0.0.1:9980", &bypass).unwrap();
+            assert_eq!(commands.privileged_batches.len(), 1);
+            assert_eq!(commands.privileged_batches[0].len(), 5);
+            assert_eq!(
+                commands.privileged_batches[0][4],
+                vec![
+                    "-setproxybypassdomains",
+                    "Wi-Fi",
+                    "localhost",
+                    "192.168.0.0/16"
+                ]
+            );
+            let script =
+                build_privileged_shell_script(NETWORKSETUP, &commands.privileged_batches[0])
+                    .unwrap();
+            assert!(script.contains("192.168.0.0/16"));
+            assert!(script.contains("&&"));
+            assert!(apple_quote(&script).starts_with('"'));
+        }
+
+        #[test]
+        fn restore_skips_privileged_prompt_when_settings_were_never_changed() {
+            let original = saved();
+            let snapshot = encode(&original).unwrap();
+            let mut commands = MockCommands {
+                replies: [
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    // 只读 -getwebproxy / -getsecurewebproxy：当前值已等于 saved
+                    output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n"),
+                    output(0, "Enabled: No\nServer: proxy.example\nPort: 8443\n"),
+                ]
+                .into(),
+                ..MockCommands::default()
+            };
+            restore(&mut commands, &snapshot).unwrap();
+            assert!(
+                commands.privileged_batches.is_empty(),
+                "系统代理未改动时回滚不应弹出第二次提权框"
+            );
+        }
+
+        #[test]
+        fn restore_escalates_once_when_settings_actually_differ() {
+            let original = saved();
+            let snapshot = encode(&original).unwrap();
+            let mut commands = MockCommands {
+                replies: [
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
+                    // 只读 -getwebproxy / -getsecurewebproxy：当前仍指着 9980，需提权恢复
+                    output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 9980\n"),
+                    output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 9980\n"),
+                ]
+                .into(),
+                ..MockCommands::default()
+            };
+            restore(&mut commands, &snapshot).unwrap();
+            assert_eq!(commands.privileged_batches.len(), 1);
+            assert_eq!(commands.privileged_batches[0].len(), 4);
+        }
+
+        #[test]
+        fn empty_bypass_domains_captures_and_restores_empty_keyword() {
+            let mut commands = MockCommands {
+                replies: [
+                    output(0, "  interface: en0\n"),
+                    output(0, "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n"),
+                    output(0, "Enabled: No\nServer: \nPort: 0\n"),
+                    output(0, "Enabled: No\nServer: \nPort: 0\n"),
+                    output(0, "There aren't any bypass domains set on Wi-Fi.\n"),
+                ]
+                .into(),
+                ..MockCommands::default()
+            };
+            let snapshot = capture(&mut commands).unwrap();
+            let decoded = decode(&snapshot).unwrap().unwrap();
+            assert_eq!(decoded.bypass_domains, Some(Vec::new()));
+
+            let mut restore_cmds = successful_commands(3);
+            restore(&mut restore_cmds, &snapshot).unwrap();
+            assert_eq!(
+                restore_cmds.calls[2].1,
+                vec!["-setproxybypassdomains", "Wi-Fi", "Empty"]
+            );
         }
     }
 }
@@ -1198,7 +1589,11 @@ fn notify_proxy_change() -> Result<()> {
 /// 净化 Windows WinINet Connections 下的 DefaultConnectionSettings 与 SavedLegacySettings 二进制块。
 /// 彻底清除历史残留的死 PAC 脚本地址（如 v2rayN 历史遗留的 127.0.0.1:10811/pac），防止外部触发时自动将系统代理打回 0。
 #[cfg(windows)]
-fn clean_connections_pac_in_registry(server: Option<&str>, enabled: bool) -> Result<()> {
+fn clean_connections_pac_in_registry(
+    server: Option<&str>,
+    override_list: Option<&str>,
+    enabled: bool,
+) -> Result<()> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY,
     };
@@ -1313,8 +1708,9 @@ fn clean_connections_pac_in_registry(server: Option<&str>, enabled: bool) -> Res
     blob.extend_from_slice(&(server_bytes.len() as u32).to_le_bytes());
     blob.extend_from_slice(server_bytes);
 
-    // Bypass length 0
-    blob.extend_from_slice(&0u32.to_le_bytes());
+    let bypass_bytes = override_list.unwrap_or("").as_bytes();
+    blob.extend_from_slice(&(bypass_bytes.len() as u32).to_le_bytes());
+    blob.extend_from_slice(bypass_bytes);
 
     // PAC URL length 0 (彻底清理死 PAC 脚本地址)
     blob.extend_from_slice(&0u32.to_le_bytes());

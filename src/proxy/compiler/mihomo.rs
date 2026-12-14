@@ -1469,7 +1469,8 @@ impl BackendCompiler for MihomoCompiler {
                 dns_hijack.push("tcp://[::]:53".into());
                 dns_hijack.push("udp://[::]:53".into());
             }
-            config["tun"] = json!({
+            let exclude_cidrs = crate::proxy::bypass_cidrs(&plan.inbounds.bypass_list);
+            let mut tun_obj = json!({
                 "enable": true,
                 "stack": plan.inbounds.tun.stack.as_mihomo_value(),
                 "dns-hijack": dns_hijack,
@@ -1478,6 +1479,10 @@ impl BackendCompiler for MihomoCompiler {
                 "strict-route": true,
                 "endpoint-independent-nat": true
             });
+            if !exclude_cidrs.is_empty() {
+                tun_obj["route-exclude-address"] = json!(exclude_cidrs);
+            }
+            config["tun"] = tun_obj;
         }
 
         if !port_listeners.is_empty() {

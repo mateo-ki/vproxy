@@ -464,6 +464,35 @@ fn main() -> Result<()> {
     static LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
         std::sync::OnceLock::new();
     LOG_GUARD.set(log_guard).ok();
+    struct RingLogWriter(Vec<u8>);
+    impl std::io::Write for RingLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.0.is_empty() {
+                vproxy::diag::push_app_log_chunk(&self.0);
+                self.0.clear();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for RingLogWriter {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                vproxy::diag::push_app_log_chunk(&self.0);
+            }
+        }
+    }
+    struct RingLogMakeWriter;
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RingLogMakeWriter {
+        type Writer = RingLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            RingLogWriter(Vec::with_capacity(256))
+        }
+    }
+
     let log_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(log_filter)
@@ -472,6 +501,11 @@ fn main() -> Result<()> {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(file_writer),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(RingLogMakeWriter),
         )
         .init();
 

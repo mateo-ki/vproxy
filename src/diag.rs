@@ -163,9 +163,73 @@ pub fn startup_log(msg: &str) {
     }
 }
 
+const APP_LOG_RING_CAPACITY: usize = 400;
+
+fn app_log_ring() -> &'static std::sync::Mutex<std::collections::VecDeque<String>> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+    static RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(APP_LOG_RING_CAPACITY)))
+}
+
+/// 将实时 tracing 格式化文本追加到内存环形日志缓冲区（按行切片），供运行日志抽屉实时同步读取。
+pub fn push_app_log_chunk(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut guard = match app_log_ring().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if guard.len() >= APP_LOG_RING_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(trimmed.to_string());
+    }
+}
+
+/// 读取内存环形缓冲区中最近的应用运行日志（按字符上限从尾部截取）。
+pub fn recent_app_logs(max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let lines: Vec<String> = {
+        let guard = match app_log_ring().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().cloned().collect()
+    };
+    if lines.is_empty() {
+        return String::new();
+    }
+    let joined = lines.join("\n");
+    let count = joined.chars().count();
+    if count <= max_chars {
+        return joined;
+    }
+    joined.chars().skip(count - max_chars).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_log_ring_preserves_recent_lines_within_budget() {
+        push_app_log_chunk(b"line-one\nline-two\n");
+        let recent = recent_app_logs(4000);
+        assert!(recent.contains("line-one"));
+        assert!(recent.contains("line-two"));
+        let tail = recent_app_logs(8);
+        assert_eq!(tail, "line-two");
+    }
 
     #[test]
     fn only_one_and_true_turn_the_shell_on() {

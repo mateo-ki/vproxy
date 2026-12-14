@@ -475,34 +475,35 @@ mod tests {
     #[tokio::test]
     async fn traffic_hourly_accumulates_aggregates_and_prunes() {
         let (_path, db) = temp_db("traffic-hourly").await;
-        db.record_traffic_hour("2026-11-14 10:00", 100, 200)
-            .await
-            .unwrap();
-        db.record_traffic_hour("2026-11-14 10:00", 50, 60)
-            .await
-            .unwrap();
-        db.record_traffic_hour("2026-11-13 09:00", 7, 8)
-            .await
-            .unwrap();
-        db.record_traffic_hour("2026-10-05 08:00", 9, 9)
-            .await
-            .unwrap();
+        let now = Local::now();
+        let d0 = now.format("%Y-%m-%d").to_string();
+        let d1 = (now - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let d_old = (now - chrono::Duration::days(40))
+            .format("%Y-%m-%d")
+            .to_string();
+        let h0 = format!("{d0} 10:00");
+        let h1 = format!("{d1} 09:00");
+        let h_old = format!("{d_old} 08:00");
+
+        db.record_traffic_hour(&h0, 100, 200).await.unwrap();
+        db.record_traffic_hour(&h0, 50, 60).await.unwrap();
+        db.record_traffic_hour(&h1, 7, 8).await.unwrap();
+        db.record_traffic_hour(&h_old, 9, 9).await.unwrap();
 
         let days = db.traffic_daily(30).await.unwrap();
         assert_eq!(days.len(), 2, "30 天窗口外的日期不该出现: {days:?}");
-        let day_1114 = days.iter().find(|d| d.day == "2026-11-14").unwrap();
-        assert_eq!(day_1114.upload, 150, "同小时多批增量应累加");
-        assert_eq!(day_1114.download, 260);
-        let day_1113 = days.iter().find(|d| d.day == "2026-11-13").unwrap();
-        assert_eq!((day_1113.upload, day_1113.download), (7, 8));
-        assert_eq!(days[0].day, "2026-11-14", "按日期倒序");
+        let day_0 = days.iter().find(|d| d.day == d0).unwrap();
+        assert_eq!(day_0.upload, 150, "同小时多批增量应累加");
+        assert_eq!(day_0.download, 260);
+        let day_1 = days.iter().find(|d| d.day == d1).unwrap();
+        assert_eq!((day_1.upload, day_1.download), (7, 8));
+        assert_eq!(days[0].day, d0, "按日期倒序");
 
         db.prune_telemetry().await.unwrap();
         let days = db.traffic_daily(30).await.unwrap();
-        assert!(
-            days.iter().all(|d| d.day != "2026-10-05"),
-            "40 天前的桶应被裁剪"
-        );
+        assert!(days.iter().all(|d| d.day != d_old), "40 天前的桶应被裁剪");
         assert_eq!(days.len(), 2, "保留期内数据不受裁剪影响");
     }
 
