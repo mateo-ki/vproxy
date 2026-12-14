@@ -262,19 +262,6 @@ impl SystemProxyControl for PlatformSystemProxy {
                 .output();
         }
 
-        if let Some(ref original_ignore) = snapshot.override_list {
-            if original_ignore.trim_start().starts_with('[') {
-                let _ = Command::new("gsettings")
-                    .args([
-                        "set",
-                        "org.gnome.system.proxy",
-                        "ignore-hosts",
-                        original_ignore,
-                    ])
-                    .output();
-            }
-        }
-
         let status = Command::new("gsettings")
             .args(["set", "org.gnome.system.proxy", "mode", "'manual'"])
             .status()?;
