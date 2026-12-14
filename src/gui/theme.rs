@@ -489,6 +489,9 @@ pub fn apply(ctx: &egui::Context, id: &str, dark: bool) {
     };
     visuals.popup_shadow = shadow;
     visuals.window_shadow = shadow;
+    visuals.slider_trailing_fill = true;
+    style.animation_time = 0.12;
+    style.interaction.tooltip_delay = 0.30;
     style.spacing.item_spacing = Vec2::new(10.0, 9.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
     style.spacing.interact_size.y = 27.0;

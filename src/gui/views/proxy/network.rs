@@ -29,7 +29,7 @@ impl VpnApp {
                         });
                         ui.add_space(6.0);
 
-                        // 两种接管方式合成一枚单行胶囊分段选择器（与出站模式胶囊同构）：
+                        // 三种接管方式合成一枚单行胶囊分段选择器（与出站模式胶囊同构）：
                         // 选中项填充强调色，点选即改 mode，统一走底部「保存网络配置」持久化。
                         let seg_w = ui.available_width();
                         Frame::NONE
@@ -40,12 +40,15 @@ impl VpnApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    let bw = ((seg_w - 14.0) / 2.0).floor();
+                                    let bw = ((seg_w - 18.0) / 3.0).floor();
                                     let is_sys = self.proxy_config.mode == ProxyMode::System;
                                     let is_tun = self.proxy_config.mode == ProxyMode::Tun;
-                                    for (name, active) in
-                                        [("系统代理", is_sys), ("TUN 模式", is_tun)]
-                                    {
+                                    let is_none = self.proxy_config.mode == ProxyMode::None;
+                                    for (name, target_mode, active) in [
+                                        ("系统代理", ProxyMode::System, is_sys),
+                                        ("TUN 模式", ProxyMode::Tun, is_tun),
+                                        ("纯端口模式", ProxyMode::None, is_none),
+                                    ] {
                                         let (fill, text_color) = if active {
                                             (theme::accent(), Color32::WHITE)
                                         } else {
@@ -64,11 +67,7 @@ impl VpnApp {
                                         .corner_radius(CornerRadius::same(8))
                                         .min_size(Vec2::new(bw, 26.0));
                                         if ui.add(btn).clicked() && !active {
-                                            self.proxy_config.mode = if name == "系统代理" {
-                                                ProxyMode::System
-                                            } else {
-                                                ProxyMode::Tun
-                                            };
+                                            self.proxy_config.mode = target_mode;
                                         }
                                     }
                                 });
@@ -87,7 +86,7 @@ impl VpnApp {
 
                         #[cfg(target_os = "linux")]
                         {
-                            if self.proxy_config.mode == ProxyMode::System {
+                            if self.proxy_config.mode.has_system() {
                                 let has_gsettings =
                                     crate::system_proxy::system_proxy_supported_on_this_platform();
                                 if has_gsettings {
@@ -96,7 +95,7 @@ impl VpnApp {
                                     ui.label(RichText::new("ℹ️ 非 GNOME 环境 (无 gsettings 全局代理)").small().color(Color32::from_rgb(234, 179, 8)));
                                 }
                             }
-                            if self.proxy_config.mode == ProxyMode::Tun {
+                            if self.proxy_config.mode.has_tun() {
                                 let kernel_path = crate::kernel::managed_kernel_path(crate::kernel::KernelKind::Mihomo);
                                 if crate::platform::kernel_has_tun_capability(&kernel_path) {
                                     ui.label(RichText::new("✓ Linux CAP_NET_ADMIN 权限就绪").small().color(theme::accent_strong()));
@@ -256,7 +255,7 @@ impl VpnApp {
                             }
                         });
 
-                        if self.proxy_config.mode == ProxyMode::Tun {
+                        if self.proxy_config.mode.has_tun() {
                             ui.add_space(14.0);
                             ui.strong("TUN 参数");
                             ui.horizontal_wrapped(|ui| {
@@ -348,6 +347,36 @@ impl VpnApp {
                                 crate::gui::widgets::note_text_field(ui, &ns_field);
                             });
                         }
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.strong("排除列表 / 绕过地址 (Bypass)");
+                            if ui
+                                .button(RichText::new("恢复默认内网排除").small())
+                                .on_hover_text("重置为 localhost, 127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, *.local")
+                                .clicked()
+                            {
+                                self.bypass_list_text = crate::proxy::format_bypass_entries(
+                                    &crate::proxy::default_bypass_list(),
+                                );
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "支持网段与域名（如 192.168.0.0/16, 10.0.0.0/8, *.local），逗号或换行分隔；将同步应用到系统代理绕过、TUN 路由排除（route-exclude-address）与内核直连规则。",
+                            )
+                            .small()
+                            .color(theme::muted()),
+                        );
+                        ui.add_space(4.0);
+                        let bypass_w = ui.available_width().clamp(240.0, 560.0);
+                        let bypass_field = ui.add_sized(
+                            [bypass_w, 58.0],
+                            egui::TextEdit::multiline(&mut self.bypass_list_text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(2)
+                                .hint_text("localhost, 127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, *.local"),
+                        );
+                        crate::gui::widgets::note_text_field(ui, &bypass_field);
                         ui.add_space(12.0);
                         save_clicked = ui.add(primary_btn("保存网络配置")).clicked();
                     });
@@ -928,9 +957,14 @@ impl VpnApp {
             .unwrap_or("代理内核");
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("{kernel_name} 最近输出"))
+                RichText::new(format!("{kernel_name} · 应用与内核实时日志"))
                     .small()
                     .color(theme::muted()),
+            );
+            ui.label(
+                RichText::new("● 实时同步 (1s)")
+                    .small()
+                    .color(theme::accent_strong()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("刷新日志").clicked() {
@@ -944,6 +978,14 @@ impl VpnApp {
                     #[cfg(windows)]
                     {
                         let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("open").arg(&dir).spawn();
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
                     }
                 }
                 if !self.proxy_log.is_empty() {

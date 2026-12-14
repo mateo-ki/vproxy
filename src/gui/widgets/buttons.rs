@@ -3,6 +3,20 @@ use crate::gui::theme;
 use crate::gui::types::Tab;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
+/// 读取上一帧记录的悬停态并用 120ms 平滑曲线插值，避免多处组件重复手写 temp memory 模板代码。
+pub(crate) fn animated_hover(ui: &Ui, id: egui::Id, active: bool) -> f32 {
+    let prev = ui
+        .ctx()
+        .memory(|m| m.data.get_temp::<bool>(id).unwrap_or(false));
+    ui.ctx()
+        .animate_bool_with_time(id.with("anim"), prev && active, 0.12)
+}
+
+/// 写入本帧真实控件响应的悬停态，供下一帧 `animated_hover` 渐入渐出。
+pub(crate) fn record_hover(ui: &Ui, id: egui::Id, hovered: bool) {
+    ui.ctx().memory_mut(|m| m.data.insert_temp(id, hovered));
+}
+
 pub fn card_frame() -> Frame {
     Frame::NONE
         .fill(theme::panel())
@@ -70,6 +84,12 @@ pub fn nav_item_icon_only(
     }
 
     let selected = *current == tab;
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("nav_hover"), resp.hovered(), 0.12);
+    let select_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("nav_sel"), selected, 0.14);
     let (fill, stroke, icon_color) = if selected {
         (
             theme::accent_bg(),
@@ -85,8 +105,8 @@ pub fn nav_item_icon_only(
     let is_hovered = resp.hovered();
     let bg_fill = if selected {
         fill
-    } else if is_hovered {
-        theme::panel().gamma_multiply(0.7)
+    } else if hover_t > 0.01 {
+        theme::panel().gamma_multiply(0.75 * hover_t)
     } else {
         fill
     };
@@ -103,13 +123,18 @@ pub fn nav_item_icon_only(
         );
     }
 
-    // 左侧选中小指示条 (macOS 风格)
-    if selected {
+    // 左侧选中小指示条 (macOS / Linear 风格微动效)
+    if select_t > 0.02 {
+        let half_h = 8.0 * select_t;
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 2.0, rect.center().y - 8.0),
-            egui::vec2(3.0, 16.0),
+            egui::pos2(rect.min.x + 2.0, rect.center().y - half_h),
+            egui::vec2(3.0, half_h * 2.0),
         );
-        painter.rect_filled(bar, CornerRadius::same(2), theme::accent());
+        painter.rect_filled(
+            bar,
+            CornerRadius::same(2),
+            theme::accent().gamma_multiply(select_t),
+        );
     }
 
     // 居中绘制矢量图标 (加大至 22px，更加饱满清晰)；展开态改画在左侧，右边留给文字
@@ -222,13 +247,26 @@ pub fn panel_tab<T: PartialEq + Copy>(
     label: &str,
 ) {
     let selected = *current == panel;
+    let tab_id = ui.id().with(("panel_tab", label));
+    let hover_t = animated_hover(ui, tab_id, !selected);
     let (fill, text_color, icon_color) = if selected {
         (theme::accent_bg(), theme::accent_strong(), theme::accent())
+    } else if hover_t > 0.05 {
+        (
+            theme::panel_hover().gamma_multiply(0.45 + 0.55 * hover_t),
+            theme::text_primary(),
+            theme::text_secondary(),
+        )
     } else {
         (theme::panel(), theme::text_secondary(), theme::muted())
     };
     let stroke = if selected {
         Stroke::new(1.0_f32, theme::accent())
+    } else if hover_t > 0.05 {
+        Stroke::new(
+            1.0_f32,
+            theme::border().gamma_multiply(0.45 + 0.55 * hover_t),
+        )
     } else {
         Stroke::new(1.0_f32, theme::border_subtle())
     };
@@ -247,6 +285,7 @@ pub fn panel_tab<T: PartialEq + Copy>(
         .response
         .interact(Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    record_hover(ui, tab_id, resp.hovered());
     if resp.clicked() {
         *current = panel;
     }
@@ -271,6 +310,8 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
             ui.spacing_mut().item_spacing.y = 2.0;
             for &(panel, icon, label) in tabs {
                 let selected = *current == panel;
+                let pill_id = ui.id().with(("seg_tab", label));
+                let hover_t = animated_hover(ui, pill_id, !selected);
                 let (fill, stroke, text_color, icon_color) = if selected {
                     if theme::is_light() {
                         (
@@ -287,6 +328,13 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
                             theme::accent(),
                         )
                     }
+                } else if hover_t > 0.02 {
+                    (
+                        theme::panel_hover().gamma_multiply(0.75 * hover_t),
+                        Stroke::NONE,
+                        theme::text_primary(),
+                        theme::text_secondary(),
+                    )
                 } else {
                     (
                         Color32::TRANSPARENT,
@@ -312,6 +360,7 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
                     .interact(Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+                record_hover(ui, pill_id, resp.hovered());
                 if resp.clicked() {
                     *current = panel;
                 }

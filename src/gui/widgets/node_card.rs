@@ -19,6 +19,13 @@ pub fn compact_node_card(
         // 卡片内部标签禁用独立文本选择，避免鼠标点击/双击被内部 Label 吞噬
         ui.style_mut().interaction.selectable_labels = false;
 
+        let card_hover_id = ui.id().with("node_card_hover");
+        let hover_t = crate::gui::widgets::animated_hover(
+            ui,
+            card_hover_id,
+            !is_active && !is_focused && !is_switching,
+        );
+
         let (fill, stroke) = if is_switching {
             (theme::warning_bg(), Stroke::new(1.5_f32, theme::warning()))
         } else if is_active {
@@ -27,6 +34,11 @@ pub fn compact_node_card(
             (
                 theme::panel_hover(),
                 Stroke::new(1.5_f32, theme::accent().gamma_multiply(0.85)),
+            )
+        } else if hover_t > 0.02 {
+            (
+                theme::panel_hover().gamma_multiply(0.35 + 0.65 * hover_t),
+                Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.45 * hover_t)),
             )
         } else {
             (theme::panel(), Stroke::new(1.0_f32, theme::border_subtle()))
@@ -51,6 +63,13 @@ pub fn compact_node_card(
                 blur: 8,
                 spread: 0,
                 color: theme::accent().gamma_multiply(0.12),
+            });
+        } else if hover_t > 0.05 {
+            frame = frame.shadow(egui::epaint::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: theme::accent().gamma_multiply(0.08 * hover_t),
             });
         }
 
@@ -167,6 +186,7 @@ pub fn compact_node_card(
             .response
             .interact(Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::gui::widgets::record_hover(ui, card_hover_id, response.hovered());
 
         if response.is_pointer_button_down_on() {
             ui.painter().rect_stroke(

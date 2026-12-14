@@ -307,21 +307,11 @@ impl VpnApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for hit in &hits_snapshot {
-                        let group_ok = match group_filter.as_str() {
-                            "all" => true,
-                            "MATCH" => {
-                                hit.rule.to_ascii_uppercase().starts_with("MATCH")
-                                    || hit.rule.to_ascii_uppercase().starts_with("FINAL")
-                            }
-                            other => hit.target.eq_ignore_ascii_case(other),
-                        };
-                        if !group_ok {
-                            continue;
-                        }
-                        if !kw_lower.is_empty()
-                            && !hit.rule.to_ascii_lowercase().contains(&kw_lower)
-                            && !hit.target.to_ascii_lowercase().contains(&kw_lower)
-                        {
+                        if !crate::gui::view_models::rule_hits_vm::rule_hit_matches_filter(
+                            hit,
+                            &group_filter,
+                            &kw_lower,
+                        ) {
                             continue;
                         }
 
@@ -391,11 +381,11 @@ impl VpnApp {
                                 ui.label(RichText::new(&hit.rule).color(theme::accent()).monospace());
                                 ui.label(RichText::new(format!("→ {}", hit.target)));
                                 if detail_count > 0 {
-                                    let badge = if session_hits > detail_count as u32 {
-                                        format!("(本轮 {detail_count} 个目标 · 共 {session_hits} 次)")
-                                    } else {
-                                        format!("(本轮 {detail_count} 条明细)")
-                                    };
+                                    let badge =
+                                        crate::gui::view_models::rule_hits_vm::format_rule_hit_badge(
+                                            detail_count,
+                                            session_hits,
+                                        );
                                     ui.label(
                                         RichText::new(badge)
                                             .small()
@@ -872,7 +862,7 @@ impl VpnApp {
                         let hint = if is_sub {
                             "订阅分流规则（可在此追加自定义例外）："
                         } else {
-                            "高优先级自定义例外规则（每行一条，支持 - 前缀与 # 注释）："
+                            "高优先级自定义例外规则（每行一条，支持 - 前缀与 # 注释；192.168.0.0/16 等内网已默认直连，也可在「网络设置 → 排除列表」统一配置全局绕过）："
                         };
                         ui.label(
                             RichText::new(hint)

@@ -1432,7 +1432,7 @@ impl VpnApp {
 
                                     let now_str =
                                         chrono::Local::now().format("%H:%M:%S").to_string();
-                                    record_rule_hit_detail(
+                                    crate::gui::view_models::rule_hits_vm::record_rule_hit_detail(
                                         &mut self.recent_rule_hit_details,
                                         key,
                                         crate::gui::types::RuleHitDetail {
@@ -1843,39 +1843,6 @@ impl VpnApp {
     }
 }
 
-fn record_rule_hit_detail(
-    details: &mut std::collections::HashMap<
-        (String, String),
-        std::collections::VecDeque<crate::gui::types::RuleHitDetail>,
-    >,
-    key: (String, String),
-    mut detail: crate::gui::types::RuleHitDetail,
-) {
-    if details.len() >= 300 && !details.contains_key(&key) {
-        return;
-    }
-    let added_hits = detail.hits.max(1);
-    let bucket = details.entry(key).or_default();
-    if let Some(pos) = bucket.iter().position(|d| {
-        d.host == detail.host
-            && d.destination == detail.destination
-            && d.process == detail.process
-            && d.network == detail.network
-    }) {
-        if let Some(mut existing) = bucket.remove(pos) {
-            existing.time_str = detail.time_str;
-            existing.hits = existing.hits.max(1).saturating_add(added_hits);
-            bucket.push_front(existing);
-        }
-        return;
-    }
-    if bucket.len() >= 25 {
-        bucket.pop_back();
-    }
-    detail.hits = added_hits;
-    bucket.push_front(detail);
-}
-
 #[cfg(test)]
 mod system_proxy_callback_tests {
     use super::*;
@@ -1919,39 +1886,5 @@ mod system_proxy_callback_tests {
         assert!(app.selected_proxy_node_id.is_none());
         assert!(runtime.child.is_none());
         drop(runtime);
-    }
-
-    #[test]
-    fn repeated_rule_hits_merge_count_and_bubble_latest_timestamp() {
-        let mut details = std::collections::HashMap::new();
-        let key = (
-            "DOMAIN-KEYWORD(google,PROXY)".to_string(),
-            "PROXY > 韩国-19".to_string(),
-        );
-        let mk = |time: &str, host: &str| crate::gui::types::RuleHitDetail {
-            time_str: time.into(),
-            host: host.into(),
-            destination: format!("{host}:443"),
-            process: String::new(),
-            network: "TCP".into(),
-            hits: 1,
-        };
-
-        record_rule_hit_detail(&mut details, key.clone(), mk("05:54:15", "www.google.com"));
-        record_rule_hit_detail(
-            &mut details,
-            key.clone(),
-            mk("05:54:38", "aicode.googleapis.com"),
-        );
-        record_rule_hit_detail(&mut details, key.clone(), mk("05:55:44", "www.google.com"));
-        record_rule_hit_detail(&mut details, key.clone(), mk("05:56:01", "www.google.com"));
-
-        let bucket = details.get(&key).unwrap();
-        assert_eq!(bucket.len(), 2);
-        assert_eq!(bucket[0].host, "www.google.com");
-        assert_eq!(bucket[0].time_str, "05:56:01");
-        assert_eq!(bucket[0].hits, 3);
-        assert_eq!(bucket[1].host, "aicode.googleapis.com");
-        assert_eq!(bucket[1].hits, 1);
     }
 }

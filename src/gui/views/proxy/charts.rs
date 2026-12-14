@@ -558,44 +558,9 @@ fn history_series(history: &VecDeque<(f32, f32)>, want_up: bool, take: usize) ->
         .collect()
 }
 
-/// 徽章的输入：这一轮有没有查到结果、查失败过、还是正在查。
-#[derive(Debug, Default)]
-pub(crate) struct EgressRiskView<'a> {
-    pub(crate) risk: Option<&'a crate::ip_risk::IpRisk>,
-    #[allow(dead_code)]
-    pub(crate) failed: bool,
-    pub(crate) checking: bool,
-}
-
-/// 徽章该显示哪一份结果。规则：出口结果优先，但**只有它真的存在**才算它 ——
-/// 出口查询失败时 `egress_owner` 也会被写成这颗节点（错误也要归位），以前这里就
-/// 直接返回 None 并短路，把已经查到的服务器归属挡在后面，徽章永远显示未检测。
-#[allow(dead_code)]
-pub(crate) fn display_risk<'a>(
-    node_id: Option<&str>,
-    egress_owner: Option<&str>,
-    egress: Option<&'a crate::ip_risk::IpRisk>,
-    front_owner: Option<&str>,
-    front: Option<&'a crate::ip_risk::IpRisk>,
-) -> Option<&'a crate::ip_risk::IpRisk> {
-    let id = node_id?;
-    let egress = if egress_owner == Some(id) {
-        egress
-    } else {
-        None
-    };
-    let front = if front_owner == Some(id) { front } else { None };
-    egress.or(front)
-}
-
-/// 那份「服务器归属」结果是不是属于这颗节点：自动跟随记在 `auto_for`，手动点的那次记在 `target`。
-pub(crate) fn front_risk_belongs_to(
-    node_id: &str,
-    auto_for: Option<&str>,
-    target: Option<&str>,
-) -> bool {
-    auto_for == Some(node_id) || target == Some(node_id)
-}
+pub(crate) use crate::gui::view_models::ip_risk_vm::EgressRiskView;
+#[allow(unused_imports)]
+pub(crate) use crate::gui::view_models::ip_risk_vm::{display_risk, front_risk_belongs_to};
 
 /// 节点出口 IP 的归属，画在汇总卡片第一张的那颗徽章上。
 #[allow(dead_code)]
@@ -2045,7 +2010,7 @@ impl VpnApp {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("点击查看运行日志（右侧滑出抽屉）");
                     if status_lbl_resp.clicked() {
-                        self.dashboard_drawer = Some(DashboardDrawer::Logs);
+                        self.open_logs_drawer();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // 状态指示圆点放到状态卡片右上角
