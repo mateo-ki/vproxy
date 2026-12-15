@@ -6,7 +6,25 @@ name: CI
 on:
   push:
     branches: [master, main, dev]
+    paths-ignore:
+      - '**.md'
+      - '**.txt'
+      - 'LICENSE'
+      - 'vproxy.json'
+      - 'scoop/**'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - '**.txt'
+      - 'LICENSE'
+      - 'vproxy.json'
+      - 'scoop/**'
+      - 'docs/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
