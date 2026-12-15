@@ -6,7 +6,7 @@ use crate::gui::view_models::nodes_vm::NodeCardAction;
 use crate::gui::widgets::{format_bytes, format_speed};
 use crate::gui::VpnApp;
 use crate::kernel::KernelPreference;
-use crate::proxy::{ProxyMode, ProxyState, RoutingMode};
+use crate::proxy::{ProxyMode, ProxyState};
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
@@ -109,25 +109,6 @@ fn dash_card_at(ui: &mut Ui, rect: Rect) {
         Stroke::new(1.0_f32, apple_stroke()),
         egui::StrokeKind::Inside,
     );
-}
-
-/// 卡片标题（设计稿的 c-label）：小号半粗、次级色，右侧可挂 peak 文本。
-fn dash_label(ui: &mut Ui, title: &str, peak: Option<String>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(12.5)
-                .strong()
-                .color(theme::text_secondary()),
-        );
-        if let Some(peak) = peak {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(peak).small().color(theme::muted())).truncate(),
-                );
-            });
-        }
-    });
 }
 
 /// 速率卡片右上角的统计图表小按钮：迷你柱状图，点击呼出流量统计抽屉
@@ -383,10 +364,12 @@ fn dash_bottom_proxy_item(
     icon_color: Color32,
     title: &str,
     sub: &str,
-    can_open_drawer: bool,
+    icon_tooltip: Option<&str>,
+    right_reserve: f32,
     widget: impl FnOnce(&mut Ui),
 ) -> Option<egui::Response> {
     let mut icon_clicked_resp = None;
+    let can_open_drawer = icon_tooltip.is_some();
     // 画框式精确外框：外框宽严格 = w + 28（内容不再撑宽卡片）
     let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 28.0, h + 20.0));
     dash_card_at(ui, outer);
@@ -396,18 +379,21 @@ fn dash_bottom_proxy_item(
     ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(band));
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            // 内部横向间距清零（宽度预算按 icon 34 + 显式 8 + 文字 + 右侧 52 精确计算，
+            // 内部横向间距清零（宽度预算按 icon + gap + 文字 + 右侧控件精确计算，
             // 默认 10px 间距会让每张卡实际渲染比预算宽 30px，把整行顶出屏幕）
             ui.spacing_mut().item_spacing.x = 0.0;
-            // 图标圆角方块（窄卡自动隐藏，给标题腾位置）
-            let show_icon = w >= 150.0;
+            // 所有底栏代理卡片统一显示圆角图标（极窄窗口自动隐藏，保障文字与开关不重叠）
+            let show_icon = w >= 110.0;
+            let icon_size = if w >= 148.0 { 32.0 } else { 26.0 };
+            let icon_gap = if w >= 148.0 { 8.0 } else { 6.0 };
+            let icon_pad = if w >= 148.0 { 8.0 } else { 6.5 };
             if show_icon {
                 let sense = if can_open_drawer {
                     Sense::click()
                 } else {
                     Sense::hover()
                 };
-                let (icon_rect, icon_resp) = ui.allocate_exact_size(Vec2::splat(32.0), sense);
+                let (icon_rect, icon_resp) = ui.allocate_exact_size(Vec2::splat(icon_size), sense);
                 let is_hovered = can_open_drawer && icon_resp.hovered();
                 let icon_bg = if theme::is_light() {
                     if is_hovered {
@@ -421,35 +407,42 @@ fn dash_bottom_proxy_item(
                     theme::sidebar()
                 };
                 ui.painter()
-                    .rect_filled(icon_rect, CornerRadius::same(9), icon_bg);
-                draw_icon(ui.painter(), icon_rect.shrink(8.0), icon, icon_color);
-                if can_open_drawer {
+                    .rect_filled(icon_rect, CornerRadius::same(8), icon_bg);
+                draw_icon(ui.painter(), icon_rect.shrink(icon_pad), icon, icon_color);
+                if let Some(tip) = icon_tooltip {
                     let icon_resp = icon_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("点击打开网络设置抽屉（DNS 协议与 TUN 虚拟网卡配置）");
+                        .on_hover_text(tip);
                     if is_hovered {
                         ui.painter().rect_stroke(
                             icon_rect,
-                            CornerRadius::same(9),
+                            CornerRadius::same(8),
                             Stroke::new(1.2_f32, icon_color),
                             egui::StrokeKind::Inside,
                         );
                     }
                     icon_clicked_resp = Some(icon_resp);
                 }
-                ui.add_space(8.0);
+                ui.add_space(icon_gap);
             }
 
-            // 文字列（宽度受控并截断）：整块文字用 painter 精确垂直居中绘制
+            // 文字列（宽度严格扣减右侧控件预留与间隙，并加裁剪框防重叠）
             let painter = ui.painter().clone();
             let text_w = if show_icon {
-                (w - 32.0 - 8.0 - 52.0).max(40.0)
+                (w - icon_size - icon_gap - right_reserve).max(8.0)
             } else {
-                (w - 44.0).max(40.0)
+                (w - right_reserve).max(8.0)
             };
             let (text_rect, text_resp) =
                 ui.allocate_exact_size(Vec2::new(text_w, h), Sense::hover());
-            let title_font = egui::FontId::proportional(if show_icon { 12.5 } else { 10.5 });
+            let title_size = if !show_icon {
+                10.5
+            } else if text_w < 64.0 {
+                11.5
+            } else {
+                12.5
+            };
+            let title_font = egui::FontId::proportional(title_size);
             let sub_font = egui::FontId::proportional(10.5);
             let title_text = svc_truncate(&painter, title, title_font.clone(), text_w);
             let sub_text = svc_truncate(&painter, sub, sub_font.clone(), text_w);
@@ -460,13 +453,14 @@ fn dash_bottom_proxy_item(
             let line_gap = 2.0_f32;
             let block_h = title_galley.rect.height() + line_gap + sub_galley.rect.height();
             let block_top = text_rect.center().y - block_h / 2.0;
-            // 单次清晰绘制标题，彻底杜绝双次偏移叠加造成的文字重影与字符覆盖
-            painter.galley(
+            let text_painter = painter.with_clip_rect(ui.clip_rect().intersect(text_rect));
+            // 单次清晰绘制标题，彻底杜绝双次偏移叠加与右侧开关遮挡
+            text_painter.galley(
                 egui::pos2(text_rect.left(), block_top),
                 title_galley,
                 theme::text_primary(),
             );
-            painter.galley(
+            text_painter.galley(
                 egui::pos2(text_rect.left(), block_top + 16.0 + line_gap),
                 sub_galley,
                 theme::muted(),
@@ -738,9 +732,6 @@ impl VpnApp {
         let region2 = (total_w - col_w * 2.0 - cm2 * 4.0 - gap * 3.0).max(60.0);
         let mode_w = (rate_w + cm - cm2).max(60.0);
         let perf_w = (region2 - mode_w).max(30.0);
-        // 实时连接与状态卡外框对齐；策略组与出站模式同列
-        let conns_w = status_w + 12.0;
-        let groups_w = (total_w - conns_w - cm2 * 2.0 - gap).max(60.0);
 
         // ===== 绝对列网格 =====
         // 外框宽度（内容宽 + 各自边距）
@@ -815,38 +806,21 @@ impl VpnApp {
                 ] {
                     let origin = egui::pos2(row_top.x + x, row_top.y);
                     let card_rect = Rect::from_min_size(origin, egui::vec2(w + 28.0, row_h2));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
-                        match kind {
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(card_rect),
+                        |ui| match kind {
                             0 => self.dash_services_card(ui, w, row2_h),
                             1 => self.dash_rules_card(ui, w, row2_h),
-                            2 => {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                let card_gap = 8.0_f32;
-                                let card1_h = 82.0_f32;
-                                let card2_h = row_h2 - card_gap - card1_h;
-
-                                // 采用绝对几何定位渲染两张子卡片，彻底免疫内部 scope_builder 光标收缩造成的两卡重叠
-                                let rect1 =
-                                    Rect::from_min_size(origin, egui::vec2(w + 28.0, card1_h));
-                                let origin2 = egui::pos2(origin.x, origin.y + card1_h + card_gap);
-                                let rect2 =
-                                    Rect::from_min_size(origin2, egui::vec2(w + 28.0, card2_h));
-
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect1), |ui| {
-                                    self.dash_mode_card(ui, w, card1_h);
-                                });
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
-                                    self.dash_chain_card(ui, w, card2_h);
-                                });
-                            }
+                            2 => self.dash_chain_card(ui, w, row2_h),
                             _ => self.dash_groups_card(ui, w, row2_h),
-                        }
-                    });
+                        },
+                    );
                 }
             });
 
-            // --- 第 3 行（底部代理控制栏）：三卡对齐状态卡宽度，系统代理/TUN 平分剩余 ---
-            self.render_bottom_proxy_bar(ui, total_w, gap, 3, Some((conns_w, groups_w, perf_w)));
+            // --- 第 3 行（底部代理控制栏）：前 3 卡对齐「服务状态+分流规则」，后 2 卡对齐「链式代理+策略组」 ---
+            let left_span = out_col * 2.0 + gap;
+            self.render_bottom_proxy_bar(ui, total_w, gap, 3, left_span, x_mode);
 
             // 底部预留舒适呼吸内边距，消除滚动到底部时的边界摩擦与振荡
             ui.add_space(14.0);
@@ -1736,6 +1710,7 @@ impl VpnApp {
             DashboardDrawer::Groups => (screen.width() * 0.70).clamp(580.0, 1400.0),
             DashboardDrawer::Logs => (screen.width() * 0.50).clamp(500.0, 800.0),
             DashboardDrawer::Network => (screen.width() * 0.50).clamp(540.0, 780.0),
+            DashboardDrawer::PortMappings => (screen.width() * 0.60).clamp(600.0, 1040.0),
             DashboardDrawer::Kernels => (screen.width() * 0.52).clamp(520.0, 780.0),
         }
         .min(screen.width() - 40.0);
@@ -1787,6 +1762,9 @@ impl VpnApp {
 
         let (title, subtitle) = match drawer {
             DashboardDrawer::Network => ("网络设置", "DNS 协议与 TUN 虚拟网卡配置"),
+            DashboardDrawer::PortMappings => {
+                ("活动节点列表", "一节点一端口独立转发 · 外部程序直连入口")
+            }
             DashboardDrawer::Logs => ("运行日志", "内核进程与代理网络运行日志"),
             DashboardDrawer::Rules => ("分流规则", "规则命中统计与自定义路由策略"),
             DashboardDrawer::Kernels => ("内核管理", "代理内核版本、偏好与运行状态"),
@@ -1939,6 +1917,7 @@ impl VpnApp {
                     ui.set_height(body_rect.height());
                     match drawer {
                         DashboardDrawer::Network => self.ui_proxy_network(ui),
+                        DashboardDrawer::PortMappings => self.ui_proxy_port_mappings(ui),
                         DashboardDrawer::Logs => self.ui_proxy_logs(ui),
                         DashboardDrawer::Rules => self.ui_proxy_rules(ui),
                         DashboardDrawer::Kernels => self.ui_proxy_kernels(ui),
@@ -2527,15 +2506,15 @@ impl VpnApp {
         });
     }
 
-    /// 仪表盘底部核心代理控制底栏：前三卡对齐状态卡宽度，系统代理/TUN 平分剩余。
-    #[allow(clippy::too_many_arguments)]
+    /// 仪表盘底部核心代理控制底栏：前 3 卡合占「服务状态+分流规则」总宽，后 2 卡合占「链式代理+策略组」总宽。
     fn render_bottom_proxy_bar(
         &mut self,
         ui: &mut Ui,
         total_w: f32,
         gap: f32,
         cols: usize,
-        align: Option<(f32, f32, f32)>,
+        left_span: f32,
+        right_start: f32,
     ) {
         let card_h = 44.0_f32;
         let terminal_on = self.proxy_config.terminal_proxy;
@@ -2626,7 +2605,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
-                        false,
+                        None,
+                        52.0,
                         |ui| {
                             let resp = dash_switch(ui, terminal_on);
                             if resp.clicked() {
@@ -2651,7 +2631,7 @@ impl VpnApp {
                 }
                 ProxyItemKind::Port => {
                     let port_sub = format!("{} · {}", sub, self.proxy_status.mixed_port);
-                    dash_bottom_proxy_item(
+                    let card_resp = dash_bottom_proxy_item(
                         ui,
                         item_w,
                         card_h,
@@ -2659,7 +2639,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         &port_sub,
-                        false,
+                        Some("点击打开活动节点列表（独立端口映射）"),
+                        24.0,
                         |ui| {
                             dash_dot(
                                 ui,
@@ -2671,6 +2652,9 @@ impl VpnApp {
                             );
                         },
                     );
+                    if card_resp.is_some_and(|r| r.clicked()) {
+                        self.dashboard_drawer = Some(DashboardDrawer::PortMappings);
+                    }
                 }
                 ProxyItemKind::Lan => {
                     dash_bottom_proxy_item(
@@ -2681,7 +2665,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
-                        false,
+                        None,
+                        52.0,
                         |ui| {
                             let resp = dash_switch(ui, lan_on);
                             if resp.clicked() {
@@ -2701,7 +2686,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         &sys_sub,
-                        true,
+                        Some("点击打开网络设置抽屉（DNS 协议与 TUN 虚拟网卡配置）"),
+                        52.0,
                         |ui| {
                             let resp = dash_switch(ui, sys_on);
                             if resp.clicked() && !self.proxy_busy {
@@ -2744,7 +2730,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
-                        true,
+                        Some("点击打开网络设置抽屉（DNS 协议与 TUN 虚拟网卡配置）"),
+                        52.0,
                         |ui| {
                             let resp = dash_switch(ui, tun_on);
                             if resp.clicked() && !self.proxy_busy {
@@ -2781,45 +2768,29 @@ impl VpnApp {
         };
 
         let cm3 = 28.0_f32;
-        let cm_status = 28.0_f32;
-        // 底栏卡之间的间距：与行距一致的 8px
-        let inner_gap = 8.0_f32; // 与行内 gap 一致
-        let (w3, w_sys, w_tun) = match align {
-            Some((conns_w, _, _)) => {
-                // 前三卡平分实时连接外框宽：3*(w3+28) + 2*inner_gap = conns_w + 28
-                let w3 = ((conns_w + cm_status - cm3 * 3.0 - inner_gap * 2.0) / 3.0).max(30.0);
-                let three_outer = 3.0 * (w3 + cm3) + inner_gap * 2.0;
-                let w2 = ((total_w - three_outer - gap - cm3 * 2.0 - gap) / 2.0).max(30.0);
-                (w3, w2, w2)
-            }
-            None => {
-                let item_w = 172.0_f32;
-                (item_w, item_w, item_w)
-            }
-        };
+        let inner_gap = gap.max(8.0);
+        let right_span = (total_w - right_start).max(60.0);
+        let w_left = ((left_span - cm3 * 3.0 - inner_gap * 2.0) / 3.0).max(30.0);
+        let w_right = ((right_span - cm3 * 2.0 - inner_gap) / 2.0).max(30.0);
 
         if cols == 1 {
             for idx in 0..5 {
                 render_item(ui, idx, total_w - 28.0);
             }
         } else {
-            // 绝对坐标绘制五张卡：间距硬编码 8px，与行内其它卡片互不干扰。
-            // 前三卡：x = 0, w3+28+8, 2*(w3+28+8)（合计 = 实时连接外框宽）
-            // 后两卡：从 x_mode 列起平分剩余。
+            // 绝对坐标对齐第 2 行列网格：
+            // [终端代理 | 端口代理 | 局域网代理] == [服务状态 | 分流规则]
+            // [系统代理 | TUN 模式] == [链式代理 | 策略组]
             let bar_top = ui.cursor().min;
             let bar_h = card_h + 20.0;
-            let step3 = w3 + cm3 + inner_gap;
-            let three_end = 3.0 * (w3 + cm3) + 2.0 * inner_gap; // = 实时连接外框宽
-            let rest = total_w - three_end - gap; // 前三卡与后两卡之间留行距级间隙
-            let step2 = w_sys + cm3 + inner_gap;
-            let x_sys = three_end + inner_gap;
+            let step_left = w_left + cm3 + inner_gap;
+            let step_right = w_right + cm3 + inner_gap;
             ui.allocate_ui(egui::vec2(total_w, bar_h), |ui| {
-                let positions = [0.0, step3, step3 * 2.0, x_sys, x_sys + step2];
-                for (idx, x) in positions.iter().enumerate() {
-                    let item_w = match idx {
-                        3 => w_sys,
-                        4 => w_tun,
-                        _ => w3,
+                for idx in 0..5 {
+                    let (x, item_w) = if idx < 3 {
+                        (step_left * idx as f32, w_left)
+                    } else {
+                        (right_start + step_right * (idx - 3) as f32, w_right)
                     };
                     let origin = egui::pos2(bar_top.x + x, bar_top.y);
                     let item_rect = Rect::from_min_size(origin, egui::vec2(item_w + cm3, bar_h));
@@ -2827,7 +2798,6 @@ impl VpnApp {
                         render_item(ui, idx, item_w);
                     });
                 }
-                let _ = rest;
             });
         }
     }
@@ -3140,91 +3110,6 @@ impl VpnApp {
         }
     }
 
-    /// 出站模式（独立卡片）：三段式胶囊切换器（规则 / 全局 / 直连）
-    fn dash_mode_card(&mut self, ui: &mut Ui, w: f32, h: f32) {
-        let mode_label = |mode: RoutingMode| -> &'static str {
-            match mode {
-                RoutingMode::Rule
-                | RoutingMode::ChinaDirect
-                | RoutingMode::GfwList
-                | RoutingMode::Subscription => "规则",
-                RoutingMode::Global => "全局",
-                RoutingMode::Direct => "直连",
-                RoutingMode::Chain => "规则",
-            }
-        };
-        let current = if self.proxy_status.local_proxy_active() {
-            self.proxy_status.routing_mode
-        } else {
-            self.proxy_config.routing_mode
-        };
-        let is_busy = self.proxy_busy;
-
-        let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 28.0, h));
-        dash_card_at(ui, outer);
-        ui.advance_cursor_after_rect(outer);
-        let inner = outer.shrink2(Vec2::new(14.0, 5.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(inner));
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let sub_label = match current {
-                    RoutingMode::Global => Some("全局代理".to_string()),
-                    RoutingMode::Direct => Some("全部直连".to_string()),
-                    _ => None,
-                };
-
-                // 顶栏：标题始终保持在卡片顶部，与其他卡片标题等高平齐
-                dash_label(ui, "出站模式", sub_label);
-
-                let slack = ((inner.height() - 18.0 - 24.0) * 0.5).max(2.0);
-                ui.add_space(slack - 8.0);
-
-                let seg_w = ui.available_width();
-
-                // 三段式胶囊切换器（规则 / 全局 / 直连）
-                Frame::NONE
-                    .fill(apple_sub_bg())
-                    .stroke(Stroke::new(1.0_f32, apple_stroke2()))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::symmetric(2, 2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let bw = ((seg_w - 12.0) / 3.0).floor();
-                            for (mode, name) in [
-                                (RoutingMode::Rule, "规则"),
-                                (RoutingMode::Global, "全局"),
-                                (RoutingMode::Direct, "直连"),
-                            ] {
-                                let active = mode_label(current) == name;
-                                let (fill, stroke, text_color) = if active {
-                                    (apple_blue(), Stroke::NONE, Color32::WHITE)
-                                } else {
-                                    (Color32::TRANSPARENT, Stroke::NONE, theme::text_secondary())
-                                };
-                                let btn = egui::Button::new(
-                                    RichText::new(name).size(11.0).strong().color(text_color),
-                                )
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(bw, 20.0));
-                                if ui.add(btn).clicked() && !active && !is_busy {
-                                    if self.proxy_status.local_proxy_active() {
-                                        self.hot_switch_routing_mode(mode);
-                                    } else {
-                                        self.proxy_config.routing_mode = mode;
-                                        self.save_proxy_config_quiet();
-                                    }
-                                }
-                            }
-                        });
-                    });
-            });
-        });
-    }
-
     /// 链式代理（独立卡片）：启停开关（右上角） + 前置代理 ➔ 后置代理
     fn dash_chain_card(&mut self, ui: &mut Ui, w: f32, h: f32) {
         let is_busy = self.proxy_busy;
@@ -3233,10 +3118,10 @@ impl VpnApp {
         let kernel_name = active_kernel.display_name();
         let chain_on = self.proxy_config.chain_proxy_enabled && supports_chain;
 
-        let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 28.0, h));
+        let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 28.0, h + 20.0));
         dash_card_at(ui, outer);
         ui.advance_cursor_after_rect(outer);
-        let inner = outer.shrink2(Vec2::new(14.0, 5.0));
+        let inner = outer.shrink2(Vec2::new(14.0, 6.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(inner));
             ui.vertical(|ui| {
@@ -3303,8 +3188,7 @@ impl VpnApp {
                     });
                 });
 
-                // 前置行上间距 +5px (原 -5.0 + 5.0 = 0.0)
-                ui.add_space(0.0);
+                ui.add_space(26.0);
 
                 // 下栏：两行展示（前置: 节点 [清理] / 后置: 节点 [清理]）
                 let can_interact = supports_chain && !is_busy;
@@ -3356,11 +3240,11 @@ impl VpnApp {
                                 .on_hover_text(format!("当前内核（{kernel_name}）不支持链式代理"));
                         }
 
-                        let clear_btn_w = 20.0;
+                        let clear_btn_w = 24.0;
                         let btn_w = (ui.available_width() - clear_btn_w - ui.spacing().item_spacing.x).max(20.0);
                         let entry_btn = egui::Button::new(
                             RichText::new(clean_entry)
-                                .size(10.5)
+                                .size(11.0)
                                 .color(if !supports_chain {
                                     theme::muted().gamma_multiply(0.6)
                                 } else if chain_on {
@@ -3386,11 +3270,11 @@ impl VpnApp {
                                 apple_stroke2()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(5))
+                        .corner_radius(CornerRadius::same(6))
                         .truncate()
-                        .min_size(Vec2::new(btn_w, 20.0));
+                        .min_size(Vec2::new(btn_w, 26.0));
 
-                        let mut resp = ui.add_sized([btn_w, 20.0], entry_btn);
+                        let mut resp = ui.add_sized([btn_w, 26.0], entry_btn);
                         if can_interact {
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!("前置代理（中继节点）: {entry_display}\n点击选择前置代理节点"));
@@ -3406,7 +3290,7 @@ impl VpnApp {
 
                         // 清理图标按钮（一键清空选中的前置节点）
                         let (clr_rect, clr_resp) = ui.allocate_exact_size(
-                            Vec2::new(clear_btn_w, 20.0),
+                            Vec2::new(clear_btn_w, 26.0),
                             if can_interact { Sense::click() } else { Sense::hover() },
                         );
                         let clr_hovered = can_interact && clr_resp.hovered();
@@ -3455,7 +3339,7 @@ impl VpnApp {
                         }
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(18.0);
 
                     // 第二行：后置: 节点 [清理图标]
                     ui.horizontal(|ui| {
@@ -3483,11 +3367,11 @@ impl VpnApp {
                                 .on_hover_text(format!("当前内核（{kernel_name}）不支持链式代理"));
                         }
 
-                        let clear_btn_w = 20.0;
+                        let clear_btn_w = 24.0;
                         let btn_w = (ui.available_width() - clear_btn_w - ui.spacing().item_spacing.x).max(20.0);
                         let exit_btn = egui::Button::new(
                             RichText::new(clean_exit)
-                                .size(10.5)
+                                .size(11.0)
                                 .color(if !supports_chain {
                                     theme::muted().gamma_multiply(0.6)
                                 } else if chain_on {
@@ -3513,11 +3397,11 @@ impl VpnApp {
                                 apple_stroke2()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(5))
+                        .corner_radius(CornerRadius::same(6))
                         .truncate()
-                        .min_size(Vec2::new(btn_w, 20.0));
+                        .min_size(Vec2::new(btn_w, 26.0));
 
-                        let mut resp = ui.add_sized([btn_w, 20.0], exit_btn);
+                        let mut resp = ui.add_sized([btn_w, 26.0], exit_btn);
                         if can_interact {
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!("后置代理（落地出口）: {exit_display}\n点击选择后置落地节点"));
@@ -3533,7 +3417,7 @@ impl VpnApp {
 
                         // 清理图标按钮（一键清空选中的后置节点）
                         let (clr_rect, clr_resp) = ui.allocate_exact_size(
-                            Vec2::new(clear_btn_w, 20.0),
+                            Vec2::new(clear_btn_w, 26.0),
                             if can_interact { Sense::click() } else { Sense::hover() },
                         );
                         let clr_hovered = can_interact && clr_resp.hovered();

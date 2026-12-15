@@ -118,10 +118,11 @@ impl VpnApp {
                 proxy_bytes += total_traffic;
             }
 
-            let proc_name = if c.process.is_empty() {
+            let proc_trim = c.process.trim();
+            let proc_name = if proc_trim.is_empty() || proc_trim == "-" {
                 "未知进程"
             } else {
-                c.process.as_str()
+                proc_trim
             };
             let entry = process_map.entry(proc_name).or_insert((0, 0, 0, 0, 0));
             entry.0 += c.upload;

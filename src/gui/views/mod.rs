@@ -1,5 +1,4 @@
 pub(crate) mod about;
-pub(crate) mod extensions;
 pub(crate) mod nodes;
 pub(crate) mod plugin_store;
 pub(crate) mod proxy;

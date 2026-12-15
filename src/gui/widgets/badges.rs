@@ -234,9 +234,12 @@ pub fn protocol_stat_chip(
         let (bg, stroke) = if is_active {
             (theme::accent_bg(), Stroke::new(1.2_f32, theme::accent()))
         } else if response.hovered() {
-            (theme::panel_hover(), Stroke::new(1.0_f32, theme::border()))
+            (
+                theme::panel_hover(),
+                Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.5)),
+            )
         } else {
-            (theme::panel(), Stroke::new(1.0_f32, theme::border_subtle()))
+            (theme::page_bg(), Stroke::new(1.0_f32, theme::border()))
         };
 
         painter.rect(

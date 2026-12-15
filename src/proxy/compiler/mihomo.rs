@@ -1419,6 +1419,8 @@ impl BackendCompiler for MihomoCompiler {
             "log-level": "info",
             "ipv6": plan.dns.ipv6,
             "unified-delay": true,
+            // 始终为活跃连接匹配本机进程名，供软件流量统计与进程连接审计使用。
+            "find-process-mode": "always",
             // Keep Fake-IP mappings across core restarts. TCP sniffing also lets
             // Mihomo recover a domain from a browser's older Fake-IP cache.
             "profile": { "store-fake-ip": true },
@@ -1564,7 +1566,7 @@ impl BackendCompiler for MihomoCompiler {
 /// 嵌套 WireGuard / MASQUE 链式代理适配：
 /// 若内外两层同为 WireGuard/MASQUE 隧道，避让冲突的隧道内网 IPv4（如双端同为 172.16.0.2），
 /// 并按外层 MTU 下调内层 MTU，防止二次封装后分片丢包导致握手成功但流量卡死。
-fn adjust_nested_tunnel_chain(entry: &Value, exit: &mut Value) {
+pub(crate) fn adjust_nested_tunnel_chain(entry: &Value, exit: &mut Value) {
     let is_udp_tunnel = |v: &Value| {
         matches!(
             v.get("type").and_then(Value::as_str),

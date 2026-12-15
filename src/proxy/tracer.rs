@@ -457,7 +457,7 @@ pub fn analyze_route_trace_dns(
     if parsed_ip.is_some() {
         return TraceDnsAnalysis {
             triggered_local_dns: false,
-            trigger_reason: "目标已是纯 IP 地址，连接过程无需发起域名 DNS 查询".into(),
+            trigger_reason: "纯 IP 直达（无需 DNS）".into(),
             resolver_summary: "无需 DNS 解析".into(),
             dns_mode_label: "IP 直达".into(),
             risk: TraceDnsRisk::Safe,
@@ -468,8 +468,7 @@ pub fn analyze_route_trace_dns(
     if hit_action == RuleAction::Reject {
         return TraceDnsAnalysis {
             triggered_local_dns: false,
-            trigger_reason: "命中阻断规则（REJECT），连接被直接丢弃，未发起本地或远端 DNS 解析"
-                .into(),
+            trigger_reason: "拦截规则，未解析 DNS".into(),
             resolver_summary: "已阻断 (无查询)".into(),
             dns_mode_label: "拦截阻断".into(),
             risk: TraceDnsRisk::Safe,
@@ -519,9 +518,7 @@ pub fn analyze_route_trace_dns(
     if let Some(ip_rule) = premature_ip_rule {
         return TraceDnsAnalysis {
             triggered_local_dns: true,
-            trigger_reason: format!(
-                "列表前方的 IP 规则「{ip_rule}」未加 no-resolve，域名需先查一次本地 DNS 才能继续匹配"
-            ),
+            trigger_reason: format!("前置 IP 规则「{ip_rule}」触发本地 DNS"),
             resolver_summary: if options.dns.enabled {
                 resolver_label
             } else {
@@ -534,9 +531,9 @@ pub fn analyze_route_trace_dns(
                 TraceDnsRisk::Notice
             },
             advice: Some(if has_plaintext_ns {
-                "当前使用明文 DNS 且前置 IP 规则会触发查询；建议改用纯加密 DoH，并将该 IP 规则移到域名规则之后或末尾加上 `,no-resolve`。".into()
+                "当前为明文 DNS，建议改用 DoH 并为 IP 规则加 `,no-resolve`。".into()
             } else {
-                "当前已走加密 DoH，安全性正常；若想连这 1 次本地查询也省掉，可将该 IP 规则移到域名规则之后，或末尾加上 `,no-resolve`。".into()
+                "已走加密 DoH；域名规则前置或加 `,no-resolve` 可省去本地查询。".into()
             }),
         };
     }
@@ -549,10 +546,10 @@ pub fn analyze_route_trace_dns(
                     .filter(|s| !s.is_empty());
                 let ip_brief = vpcore_dns.filter(|d| !d.resolved_ips.is_empty()).map(|d| {
                     if d.resolved_ips.len() == 1 {
-                        format!("解析出 {}，{}ms", d.resolved_ips[0], d.duration_ms)
+                        format!("{}，{}ms", d.resolved_ips[0], d.duration_ms)
                     } else {
                         format!(
-                            "解析出 {} 等 {} 个 IP，{}ms",
+                            "{} 等 {} 个，{}ms",
                             d.resolved_ips[0],
                             d.resolved_ips.len(),
                             d.duration_ms
@@ -560,19 +557,17 @@ pub fn analyze_route_trace_dns(
                     }
                 });
                 let detail_suffix = match (trigger_rule_label, ip_brief) {
-                    (Some(rule), Some(ips)) => format!("（前置规则 {rule} · {ips}）"),
-                    (Some(rule), None) => format!("（前置规则 {rule}）"),
+                    (Some(rule), Some(ips)) => format!("（{rule} · {ips}）"),
+                    (Some(rule), None) => format!("（{rule}）"),
                     (None, Some(ips)) => format!("（{ips}）"),
                     (None, None) => String::new(),
                 };
                 return TraceDnsAnalysis {
                     triggered_local_dns: true,
                     trigger_reason: if has_plaintext_ns {
-                        format!(
-                            "匹配前方 IP 规则时触发了明文 DNS 查询{detail_suffix}，存在域名泄露风险"
-                        )
+                        format!("明文 DNS 解析{detail_suffix}（存在泄露风险）")
                     } else {
-                        format!("已通过加密 DoH 先查询 IP{detail_suffix}，无明文泄露")
+                        format!("DoH 加密解析{detail_suffix}")
                     },
                     resolver_summary: if options.dns.enabled {
                         resolver_label
@@ -586,9 +581,9 @@ pub fn analyze_route_trace_dns(
                         TraceDnsRisk::Notice
                     },
                     advice: if has_plaintext_ns {
-                        Some("当前仍包含明文 DNS，建议改用纯加密 DoH，并把域名规则放在 IP 规则前面。".into())
+                        Some("当前包含明文 DNS，建议改用纯 DoH 并将域名规则前置。".into())
                     } else {
-                        Some("当前已加密且可正常使用；如果想省去这次本地查询，可将域名规则放到 IP 规则之前，或为 IP 规则加上 `no-resolve`。".into())
+                        Some("已加密；域名规则前置或加 `,no-resolve` 可免本地查询。".into())
                     },
                 };
             }
@@ -596,7 +591,7 @@ pub fn analyze_route_trace_dns(
             if is_tun && uses_fake_ip {
                 return TraceDnsAnalysis {
                     triggered_local_dns: false,
-                    trigger_reason: "TUN + Fake-IP 直接返回虚拟 IP（198.18.x.x），域名交由远端代理节点解析，零本地公网 DNS 查询".into(),
+                    trigger_reason: "TUN Fake-IP（198.18.x.x），远端解析".into(),
                     resolver_summary: "Fake-IP 合成 + 远端代理节点解析".into(),
                     dns_mode_label,
                     risk: TraceDnsRisk::Safe,
@@ -606,8 +601,7 @@ pub fn analyze_route_trace_dns(
 
             TraceDnsAnalysis {
                 triggered_local_dns: false,
-                trigger_reason:
-                    "命中域名代理规则，域名直接交给远端代理节点解析，零本地公网 DNS 查询".into(),
+                trigger_reason: "远端代理节点解析（无本地 DNS 查询）".into(),
                 resolver_summary: "远端代理节点解析（零本地查询）".into(),
                 dns_mode_label,
                 risk: TraceDnsRisk::Safe,
@@ -616,9 +610,7 @@ pub fn analyze_route_trace_dns(
         }
         RuleAction::Direct => TraceDnsAnalysis {
             triggered_local_dns: true,
-            trigger_reason:
-                "目标命中直连（DIRECT），需要由本地配置 DNS 解析出真实国内/直连 IP 后直接建连"
-                    .into(),
+            trigger_reason: "本地 DNS 解析直连 IP".into(),
             resolver_summary: if options.dns.enabled {
                 format!("{resolver_label}（优先匹配 nameserver-policy）")
             } else {
@@ -1652,7 +1644,7 @@ impl VpCoreRouteTrace {
             };
             let reason = if self.rule_match.evaluated_count > 0 {
                 format!(
-                    "内核逐级比对 {}/{} 项规则 (内核耗时: {:.2}ms)",
+                    "比对 {}/{} 条，{:.2}ms",
                     self.rule_match.evaluated_count,
                     self.rule_match.total_rules,
                     self.rule_match.elapsed_us as f64 / 1000.0

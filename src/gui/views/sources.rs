@@ -79,218 +79,224 @@ impl VpnApp {
             return;
         }
 
-        // 第 1 行：新建 拉取全部 代理拉取全部 导入订阅 导出订阅 清空全部
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::primary_icon_btn(Icon::Plus, self.tr("新建")),
-                )
-                .on_hover_text("新增订阅源配置")
-                .clicked()
-            {
-                self.open_create_form();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(Icon::Sync, self.tr("拉取全部"), theme::text_primary()),
-                )
-                .on_hover_text("后台拉取全部已启用的订阅源")
-                .clicked()
-            {
-                self.fetch_all();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(
-                        Icon::Shield,
-                        self.tr("代理拉取全部"),
-                        theme::text_primary(),
-                    ),
-                )
-                .on_hover_text("通过当前运行中的本地代理拉取全部启用源")
-                .clicked()
-            {
-                self.fetch_all_via_proxy();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(
-                        Icon::Clipboard,
-                        self.tr("导入订阅"),
-                        theme::text_primary(),
-                    ),
-                )
-                .on_hover_text("从剪贴板导入 JSON 格式订阅源，自动跳过重复项")
-                .clicked()
-            {
-                self.import_sources_from_clipboard();
-            }
-            if ui
-                .add(icons::button_with_icon(
-                    Icon::Export,
-                    self.tr("导出订阅"),
-                    theme::text_primary(),
-                ))
-                .on_hover_text("导出全部订阅源至剪贴板")
-                .clicked()
-            {
-                self.export_sources_to_clipboard();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy && !self.sources.is_empty(),
-                    icons::danger_icon_btn(Icon::Trash, self.tr("清空全部")),
-                )
-                .on_hover_text("清空全部订阅源及关联节点")
-                .clicked()
-            {
-                self.show_clear_sources_confirm = true;
-            }
-        });
+        // 顶部整合卡片：将操作按钮与搜索筛选条件统一包裹在一个圆角卡片内（与节点池风格一致）
+        Frame::NONE
+            .fill(theme::panel())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // 第 1 行（聚焦主操作，次要工具收进下拉菜单）：新建 / 拉取全部 / 代理拉取全部 + 扩展获取 ▼ + 批量管理 ▼
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            icons::primary_icon_btn(Icon::Plus, self.tr("新建")),
+                        )
+                        .on_hover_text("新增订阅源配置")
+                        .clicked()
+                    {
+                        self.open_create_form();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            icons::button_with_icon(
+                                Icon::Sync,
+                                self.tr("拉取全部"),
+                                theme::text_primary(),
+                            ),
+                        )
+                        .on_hover_text("后台拉取全部已启用的订阅源")
+                        .clicked()
+                    {
+                        self.fetch_all();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            icons::button_with_icon(
+                                Icon::Shield,
+                                self.tr("代理拉取全部"),
+                                theme::text_primary(),
+                            ),
+                        )
+                        .on_hover_text("通过当前运行中的本地代理拉取全部启用源")
+                        .clicked()
+                    {
+                        self.fetch_all_via_proxy();
+                    }
 
-        ui.add_space(6.0);
-
-        // 第 2 行：接入openRung节点 原生注册warp节点 反向剔除同质化源
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(
-                        Icon::Globe,
-                        self.tr("接入 OpenRung 节点"),
-                        theme::text_primary(),
-                    ),
-                )
-                .on_hover_text("接入 OpenRung 公开 VLESS-REALITY 节点服务")
-                .clicked()
-            {
-                self.add_openrung_source();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(
-                        Icon::Lightning,
-                        self.tr("原生注册 WARP 节点"),
-                        theme::text_primary(),
-                    ),
-                )
-                .on_hover_text("向 Cloudflare 注册并获取 WARP MASQUE 节点")
-                .clicked()
-            {
-                self.fetch_warp_masque_native();
-            }
-
-            if self.is_plugin_installed("gist") {
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        icons::button_with_icon(
-                            Icon::Search,
-                            self.tr("Gist 发现"),
+                    let tools_btn = ui
+                        .add(icons::button_with_icon(
+                            Icon::Lightning,
+                            "扩展获取 ▼",
                             theme::text_primary(),
-                        ),
-                    )
-                    .on_hover_text("扫描 GitHub Gist 发现公开节点与订阅")
-                    .clicked()
-                {
-                    self.discover_gists();
-                }
-                if ui
-                    .add(icons::button_with_icon(
-                        Icon::Gear,
-                        self.tr("Gist 配置"),
-                        theme::text_primary(),
-                    ))
-                    .on_hover_text("配置 Gist 发现协议与翻页深度")
-                    .clicked()
-                {
-                    self.show_gist_config_modal = true;
-                }
-            }
+                        ))
+                        .on_hover_text("OpenRung / WARP / Gist 发现与同质化源清理");
+                    egui::Popup::menu(&tools_btn)
+                        .id(ui.make_persistent_id("sources_tools_menu"))
+                        .gap(4.0)
+                        .width(176.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                        .show(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(self.tr("接入 OpenRung 节点")),
+                                )
+                                .on_hover_text("接入 OpenRung 公开 VLESS-REALITY 节点服务")
+                                .clicked()
+                            {
+                                self.add_openrung_source();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(self.tr("原生注册 WARP 节点")),
+                                )
+                                .on_hover_text("向 Cloudflare 注册并获取 WARP MASQUE 节点")
+                                .clicked()
+                            {
+                                self.fetch_warp_masque_native();
+                            }
+                            if self.is_plugin_installed("gist") {
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(self.tr("Gist 发现")),
+                                    )
+                                    .on_hover_text("扫描 GitHub Gist 发现公开节点与订阅")
+                                    .clicked()
+                                {
+                                    self.discover_gists();
+                                }
+                                if ui
+                                    .button(self.tr("Gist 配置"))
+                                    .on_hover_text("配置 Gist 发现协议与翻页深度")
+                                    .clicked()
+                                {
+                                    self.show_gist_config_modal = true;
+                                }
+                            }
+                            ui.separator();
+                            let prune_enabled = !self.busy && !self.homogeneity_busy;
+                            let prune_label = if self.homogeneity_busy {
+                                "同质化源分析中..."
+                            } else {
+                                "反向剔除同质化源"
+                            };
+                            if ui
+                                .add_enabled(prune_enabled, egui::Button::new(prune_label))
+                                .on_hover_text("分析重合率并批量禁用或删除无独有可用节点的同质化源")
+                                .clicked()
+                            {
+                                self.analyze_source_homogeneity();
+                            }
+                        });
 
-            let prune_enabled = !self.busy && !self.homogeneity_busy;
-            let prune_clicked = if self.homogeneity_busy {
-                ui.add_enabled(
-                    false,
-                    icons::button_with_icon(Icon::Search, "分析中...", theme::muted()),
-                )
-                .clicked()
-            } else {
-                ui.add_enabled(
-                    prune_enabled,
-                    icons::button_with_icon(
-                        Icon::Lightning,
-                        "反向剔除同质化源",
-                        theme::text_primary(),
-                    ),
-                )
-                .on_hover_text("分析重合率并批量禁用或删除无独有可用节点的同质化源")
-                .clicked()
-            };
-            if prune_clicked {
-                self.analyze_source_homogeneity();
-            }
-        });
+                    let more_btn = ui
+                        .add(icons::button_with_icon(
+                            Icon::Gear,
+                            "批量管理 ▼",
+                            theme::text_primary(),
+                        ))
+                        .on_hover_text("导入、导出、刷新与清空订阅源");
+                    egui::Popup::menu(&more_btn)
+                        .id(ui.make_persistent_id("sources_more_menu"))
+                        .gap(4.0)
+                        .width(168.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                        .show(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(self.tr("导入订阅（剪贴板）")),
+                                )
+                                .on_hover_text("从剪贴板导入 JSON 格式订阅源，自动跳过重复项")
+                                .clicked()
+                            {
+                                self.import_sources_from_clipboard();
+                            }
+                            if ui
+                                .button(self.tr("导出订阅（剪贴板）"))
+                                .on_hover_text("导出全部订阅源至剪贴板")
+                                .clicked()
+                            {
+                                self.export_sources_to_clipboard();
+                            }
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new(self.tr("刷新列表")))
+                                .on_hover_text("重新加载订阅源与节点状态")
+                                .clicked()
+                            {
+                                self.reload_all();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !self.busy && !self.sources.is_empty(),
+                                    egui::Button::new(
+                                        RichText::new(self.tr("清空全部")).color(theme::danger()),
+                                    ),
+                                )
+                                .on_hover_text("清空全部订阅源及关联节点")
+                                .clicked()
+                            {
+                                self.show_clear_sources_confirm = true;
+                            }
+                        });
+                });
 
-        ui.add_space(6.0);
+                ui.add_space(6.0);
 
-        // 第 3 行：名称 + 状态过滤。「刷新」从页签那一行挪到这里，跟在状态筛选后面。
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            icon_label(ui, Icon::Search, 13.0, theme::muted());
-            let name_hint = self.tr("按名称过滤");
-            let name_field = ui.add(
-                egui::TextEdit::singleline(&mut self.source_name_filter)
-                    .desired_width(180.0)
-                    .min_size(egui::vec2(0.0, 27.0))
-                    .vertical_align(egui::Align::Center)
-                    .hint_text(name_hint),
-            );
-            crate::gui::widgets::note_text_field(ui, &name_field);
-            for filter in SourceStatusFilter::ALL {
-                let label = match filter {
-                    SourceStatusFilter::All => self.tr("全部"),
-                    SourceStatusFilter::Enabled => self.tr("启用"),
-                    SourceStatusFilter::Disabled => self.tr("停用"),
-                    SourceStatusFilter::Failed => self.tr("拉取失败"),
-                    SourceStatusFilter::NoNodes => self.tr("无节点"),
-                };
-                let (accent_color, accent_bg) = match filter {
-                    SourceStatusFilter::All => (theme::accent_strong(), theme::accent_bg()),
-                    SourceStatusFilter::Enabled => (theme::success(), theme::success_bg()),
-                    SourceStatusFilter::Disabled => (theme::muted(), theme::panel_hover()),
-                    SourceStatusFilter::Failed => (theme::danger(), theme::danger_bg()),
-                    SourceStatusFilter::NoNodes => (theme::warning(), theme::warning_bg()),
-                };
-                if render_source_status_chip(
-                    ui,
-                    self.source_status_filter == filter,
-                    label,
-                    accent_color,
-                    accent_bg,
-                )
-                .clicked()
-                {
-                    self.source_status_filter = filter;
-                }
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    icons::button_with_icon(Icon::Sync, self.tr("刷新"), theme::text_primary()),
-                )
-                .clicked()
-            {
-                self.reload_all();
-            }
-        });
+                // 第 2 行：名称搜索 + 状态过滤
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    icon_label(ui, Icon::Search, 13.0, theme::muted());
+                    let name_hint = self.tr("按名称过滤");
+                    let name_field = ui.add(
+                        egui::TextEdit::singleline(&mut self.source_name_filter)
+                            .desired_width(180.0)
+                            .min_size(egui::vec2(0.0, 27.0))
+                            .vertical_align(egui::Align::Center)
+                            .hint_text(name_hint),
+                    );
+                    crate::gui::widgets::note_text_field(ui, &name_field);
+                    for filter in SourceStatusFilter::ALL {
+                        let label = match filter {
+                            SourceStatusFilter::All => self.tr("全部"),
+                            SourceStatusFilter::Enabled => self.tr("启用"),
+                            SourceStatusFilter::Disabled => self.tr("停用"),
+                            SourceStatusFilter::Failed => self.tr("拉取失败"),
+                            SourceStatusFilter::NoNodes => self.tr("无节点"),
+                        };
+                        let (accent_color, accent_bg) = match filter {
+                            SourceStatusFilter::All => (theme::accent_strong(), theme::accent_bg()),
+                            SourceStatusFilter::Enabled => (theme::success(), theme::success_bg()),
+                            SourceStatusFilter::Disabled => (theme::muted(), theme::panel_hover()),
+                            SourceStatusFilter::Failed => (theme::danger(), theme::danger_bg()),
+                            SourceStatusFilter::NoNodes => (theme::warning(), theme::warning_bg()),
+                        };
+                        if render_source_status_chip(
+                            ui,
+                            self.source_status_filter == filter,
+                            label,
+                            accent_color,
+                            accent_bg,
+                        )
+                        .clicked()
+                        {
+                            self.source_status_filter = filter;
+                        }
+                    }
+                });
+            });
         ui.add_space(8.0);
 
         // 过滤只作用于这张表：底下那行会说"没有匹配"，不会去动库里的源。

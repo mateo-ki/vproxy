@@ -227,10 +227,10 @@ pub fn routing_mode_detail(mode: RoutingMode) -> &'static str {
         }
         RoutingMode::ChinaDirect => "自动启用广告、GeoSite CN 与 GeoIP CN 规则。",
         RoutingMode::GfwList => "仅 GFW 规则集命中的站点走代理，其余直连。",
-        RoutingMode::Global => "忽略分流规则，所有可代理流量走当前节点。",
+        RoutingMode::Global => "忽略分流规则，所有可代理流量走当前节点（若主界面开启「链式代理」开关，则全部走 前置 ➔ 后置 双跳）。",
         RoutingMode::Direct => "忽略分流规则，内核保持运行但流量全部直连。",
         RoutingMode::Subscription => "复用所选订阅的分流规则与策略组，支持自定义例外规则。",
-        RoutingMode::Chain => "全流量模式：忽略分流规则，全部流量经前置中继转发至后置落地（若只需代理流量走双跳并保留规则直连，请开启主界面的「链式代理」开关）。",
+        RoutingMode::Chain => "全局链式模式（等同「全局代理」+ 主界面「链式代理」开关）。",
     }
 }
 
@@ -266,22 +266,28 @@ pub fn rule_action_label(action: RuleAction) -> &'static str {
     }
 }
 
+/// 拆出匹配类型标签与匹配负载，供分流规则表格分列渲染与详情拼接共用。
+pub fn rule_matcher_parts(matcher: &RuleMatcher) -> (&'static str, &str) {
+    match matcher {
+        RuleMatcher::Domain(value) => ("DOMAIN", value.as_str()),
+        RuleMatcher::DomainSuffix(value) => ("DOMAIN-SUFFIX", value.as_str()),
+        RuleMatcher::DomainKeyword(value) => ("DOMAIN-KEYWORD", value.as_str()),
+        RuleMatcher::GeoSite(value) => ("GEOSITE", value.as_str()),
+        RuleMatcher::GeoIp(value) => ("GEOIP", value.as_str()),
+        RuleMatcher::IpCidr(value) => ("IP-CIDR", value.as_str()),
+        RuleMatcher::DestinationPort(value) => ("DST-PORT", value.as_str()),
+        RuleMatcher::ProcessName(value) => ("PROCESS-NAME", value.as_str()),
+        RuleMatcher::RuleSet(value) => ("RULE-SET", value.as_str()),
+        RuleMatcher::Network(NetworkProtocol::Tcp) => ("NETWORK", "tcp"),
+        RuleMatcher::Network(NetworkProtocol::Udp) => ("NETWORK", "udp"),
+        RuleMatcher::Quic => ("QUIC", "udp/443"),
+    }
+}
+
 #[allow(dead_code)]
 pub fn rule_matcher_label(matcher: &RuleMatcher) -> String {
-    match matcher {
-        RuleMatcher::Domain(value) => format!("DOMAIN · {value}"),
-        RuleMatcher::DomainSuffix(value) => format!("DOMAIN-SUFFIX · {value}"),
-        RuleMatcher::DomainKeyword(value) => format!("DOMAIN-KEYWORD · {value}"),
-        RuleMatcher::GeoSite(value) => format!("GEOSITE · {value}"),
-        RuleMatcher::GeoIp(value) => format!("GEOIP · {value}"),
-        RuleMatcher::IpCidr(value) => format!("IP-CIDR · {value}"),
-        RuleMatcher::DestinationPort(value) => format!("DST-PORT · {value}"),
-        RuleMatcher::ProcessName(value) => format!("PROCESS-NAME · {value}"),
-        RuleMatcher::RuleSet(value) => format!("RULE-SET · {value}"),
-        RuleMatcher::Network(NetworkProtocol::Tcp) => "NETWORK · tcp".into(),
-        RuleMatcher::Network(NetworkProtocol::Udp) => "NETWORK · udp".into(),
-        RuleMatcher::Quic => "QUIC · udp/443".into(),
-    }
+    let (kind, value) = rule_matcher_parts(matcher);
+    format!("{kind} · {value}")
 }
 
 pub fn sort_label(v: &str) -> &'static str {
@@ -497,4 +503,67 @@ pub fn format_connection_target(chains: &[String], payload: Option<&str>) -> Str
         }
     }
     "-".into()
+}
+
+/// 从连接元数据 `process` / `processPath` 提取干净的可执行文件名（如 `chrome.exe`）。
+///
+/// 忽略空字符串、`-` 占位符，以及路径末尾分隔符后的文件名提取。
+pub(crate) fn extract_connection_process_name(
+    process: Option<&str>,
+    process_path: Option<&str>,
+) -> Option<String> {
+    let pick = |raw: Option<&str>| -> Option<String> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() || trimmed == "-" {
+            return None;
+        }
+        let leaf = trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if leaf.is_empty() || leaf == "-" {
+            None
+        } else {
+            Some(leaf.to_string())
+        }
+    };
+    pick(process).or_else(|| pick(process_path))
+}
+
+/// 从内核 `/connections` 元数据解析本机源 `(is_udp, local_port)`，供系统 socket 表反查进程名。
+pub(crate) fn parse_local_source_socket(
+    m: &crate::gui::types::MihomoMetadata,
+    network: &str,
+) -> Option<(bool, u16)> {
+    let is_udp = network.eq_ignore_ascii_case("udp");
+    let is_local_host = |host: &str| -> bool {
+        let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        clean.is_empty()
+            || clean == "127.0.0.1"
+            || clean == "::1"
+            || clean == "0.0.0.0"
+            || clean.eq_ignore_ascii_case("localhost")
+    };
+
+    if let Some(port_str) = m.source_port.as_deref() {
+        if let Ok(port) = port_str.trim().parse::<u16>() {
+            let host = m.source_ip.as_deref().unwrap_or("");
+            if port > 0 && is_local_host(host) {
+                return Some((is_udp, port));
+            }
+        }
+    }
+
+    if let Some(src) = m.source.as_deref() {
+        if let Some((host, port_str)) = src.trim().rsplit_once(':') {
+            if let Ok(port) = port_str.trim().parse::<u16>() {
+                if port > 0 && is_local_host(host) {
+                    return Some((is_udp, port));
+                }
+            }
+        }
+    }
+
+    None
 }

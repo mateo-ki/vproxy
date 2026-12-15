@@ -49,6 +49,30 @@ pub trait KernelAdapter: Send + Sync {
         batch_size: usize,
         conditional_isolation: bool,
         test_url: Option<String>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
+        self.verify_nodes_with_chain(
+            nodes,
+            timeout,
+            progress,
+            network_limit,
+            batch_size,
+            conditional_isolation,
+            test_url,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_nodes_with_chain<'a>(
+        &'a self,
+        nodes: Vec<Node>,
+        timeout: Duration,
+        progress: Option<&'a (dyn Fn(ProxyProbeProgress) + Send + Sync)>,
+        network_limit: Arc<Semaphore>,
+        batch_size: usize,
+        conditional_isolation: bool,
+        test_url: Option<String>,
+        chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>>;
 }
 
@@ -124,7 +148,7 @@ impl KernelAdapter for MihomoAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_nodes<'a>(
+    fn verify_nodes_with_chain<'a>(
         &'a self,
         nodes: Vec<Node>,
         timeout: Duration,
@@ -133,9 +157,10 @@ impl KernelAdapter for MihomoAdapter {
         batch_size: usize,
         conditional_isolation: bool,
         test_url: Option<String>,
+        chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
         Box::pin(async move {
-            crate::proxy_probe::verify_nodes_with_mihomo_progress_limited(
+            crate::proxy_probe::verify_nodes_with_mihomo_progress_limited_with_chain(
                 nodes,
                 timeout,
                 progress.map(|callback| move |state| callback(state)),
@@ -143,6 +168,7 @@ impl KernelAdapter for MihomoAdapter {
                 batch_size,
                 conditional_isolation,
                 test_url,
+                chain_entry,
             )
             .await
         })
@@ -205,7 +231,7 @@ impl KernelAdapter for MeowAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_nodes<'a>(
+    fn verify_nodes_with_chain<'a>(
         &'a self,
         nodes: Vec<Node>,
         timeout: Duration,
@@ -214,9 +240,10 @@ impl KernelAdapter for MeowAdapter {
         batch_size: usize,
         conditional_isolation: bool,
         test_url: Option<String>,
+        chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
         Box::pin(async move {
-            crate::proxy_probe::verify_nodes_with_mihomo_progress_limited(
+            crate::proxy_probe::verify_nodes_with_mihomo_progress_limited_with_chain(
                 nodes,
                 timeout,
                 progress.map(|callback| move |state| callback(state)),
@@ -224,6 +251,7 @@ impl KernelAdapter for MeowAdapter {
                 batch_size,
                 conditional_isolation,
                 test_url,
+                chain_entry,
             )
             .await
         })
@@ -279,7 +307,7 @@ impl KernelAdapter for SingBoxAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_nodes<'a>(
+    fn verify_nodes_with_chain<'a>(
         &'a self,
         nodes: Vec<Node>,
         timeout: Duration,
@@ -288,6 +316,7 @@ impl KernelAdapter for SingBoxAdapter {
         _batch_size: usize,
         _conditional_isolation: bool,
         test_url: Option<String>,
+        _chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
         Box::pin(async move {
             crate::proxy::sing_box::verify_nodes_with_sing_box_progress_limited(
@@ -359,7 +388,7 @@ impl KernelAdapter for XrayAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_nodes<'a>(
+    fn verify_nodes_with_chain<'a>(
         &'a self,
         nodes: Vec<Node>,
         timeout: Duration,
@@ -368,6 +397,7 @@ impl KernelAdapter for XrayAdapter {
         _batch_size: usize,
         _conditional_isolation: bool,
         test_url: Option<String>,
+        _chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
         Box::pin(async move {
             crate::proxy::xray::verify_nodes_with_xray_progress_limited(
@@ -443,7 +473,7 @@ impl KernelAdapter for VpCoreAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_nodes<'a>(
+    fn verify_nodes_with_chain<'a>(
         &'a self,
         nodes: Vec<Node>,
         timeout: Duration,
@@ -452,9 +482,10 @@ impl KernelAdapter for VpCoreAdapter {
         batch_size: usize,
         conditional_isolation: bool,
         test_url: Option<String>,
+        chain_entry: Option<Node>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ProxyProbeResult>>> + Send + 'a>> {
         Box::pin(async move {
-            crate::proxy_probe::verify_nodes_with_vpcore_progress_limited(
+            crate::proxy_probe::verify_nodes_with_vpcore_progress_limited_with_chain(
                 nodes,
                 timeout,
                 progress.map(|callback| move |state| callback(state)),
@@ -462,6 +493,7 @@ impl KernelAdapter for VpCoreAdapter {
                 batch_size,
                 conditional_isolation,
                 test_url,
+                chain_entry,
             )
             .await
         })

@@ -173,6 +173,41 @@ const DATACENTER_HINTS: &[&str] = &[
     "choopa",
 ];
 
+/// 判断 ASN/组织名是否属于 Anycast CDN / 优选 IP 提供商（其 WHOIS 注册国家常为 `US`，
+/// 不可作为代理真实落地出口国家，否则会把日本/香港/新加坡优选 IP 节点误标成美国）。
+pub fn is_anycast_cdn_org(org: &str) -> bool {
+    let lower = org.to_ascii_lowercase();
+    [
+        "cloudflare",
+        "fastly",
+        "cloudfront",
+        "akamai",
+        "incapsula",
+        "sucuri",
+        "imperva",
+        "gcore",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
+/// 从 Cloudflare `/cdn-cgi/trace` 文本响应中提取真实的边缘节点国家代码 (`loc=JP`)。
+fn parse_cf_trace_country(trace_body: &str) -> Option<String> {
+    for line in trace_body.lines() {
+        if let Some(val) = line.strip_prefix("loc=") {
+            let code = val.trim().to_ascii_uppercase();
+            if code.len() == 2
+                && code.bytes().all(|b| b.is_ascii_alphabetic())
+                && code != "XX"
+                && code != "T1"
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 fn classify(info: &IpInfo, api: Option<&IpApi>) -> bool {
     let kind_is_hosting = info
         .priv_type
@@ -585,10 +620,27 @@ pub async fn lookup_egress(direct: &reqwest::Client, proxy_url: &str) -> Result<
     };
 
     // 优先直连解析出口 IP 归属；若直连受阻则经由代理继续查询
-    match classify_ip(direct, "出口 IP", address).await {
-        Ok(risk) => Ok(risk),
-        Err(_) => classify_ip(&proxied, "出口 IP", address).await,
+    let mut risk = match classify_ip(direct, "出口 IP", address).await {
+        Ok(risk) => risk,
+        Err(_) => classify_ip(&proxied, "出口 IP", address).await?,
+    };
+    // 若出口 IP 属于 Cloudflare 等 Anycast CDN（如 CF Workers 隧道出口），ipinfo 常将其段标成 US，
+    // 补充通过代理向 CF `/cdn-cgi/trace` 查询当前真正命中的边缘机房国家 (`loc=JP` 等)，与 Google 识别对齐。
+    if risk.country.is_empty() || is_anycast_cdn_org(&risk.org) {
+        if let Ok(resp) = proxied
+            .get("https://www.cloudflare.com/cdn-cgi/trace")
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if let Some(loc) = parse_cf_trace_country(&body) {
+                    risk.country = loc;
+                }
+            }
+        }
     }
+    Ok(risk)
 }
 
 #[cfg(test)]
@@ -692,5 +744,18 @@ mod tests {
         let risk = parse("1.1.1.1", "1.1.1.1", body, Some("<html>429</html>")).unwrap();
         assert!(!risk.datacenter);
         assert!(!risk.public_proxy);
+    }
+
+    #[test]
+    fn detects_anycast_cdn_orgs_and_parses_cf_trace_loc() {
+        assert!(is_anycast_cdn_org("AS13335 Cloudflare, Inc."));
+        assert!(is_anycast_cdn_org("AS54113 Fastly, Inc."));
+        assert!(!is_anycast_cdn_org(
+            "AS2527 Sony Network Communications Inc."
+        ));
+
+        let trace = "fl=108f2\nh=www.cloudflare.com\nip=1.2.3.4\ncolo=NRT\nloc=JP\n";
+        assert_eq!(parse_cf_trace_country(trace).as_deref(), Some("JP"));
+        assert_eq!(parse_cf_trace_country("loc=XX\n"), None);
     }
 }

@@ -1,7 +1,7 @@
 use crate::gui::icons::{icon_label, Icon};
 use crate::gui::theme;
 use crate::gui::types::Tab;
-use crate::gui::widgets::{primary_btn, section_title};
+use crate::gui::widgets::primary_btn;
 use crate::gui::VpnApp;
 use crate::plugin::{PluginMeta, PLUGIN_CATALOG};
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
@@ -17,67 +17,56 @@ enum PluginCardAction {
 
 impl VpnApp {
     pub(crate) fn ui_plugin_store(&mut self, ui: &mut Ui) {
-        section_title(ui, self.tr("插件商店"), "功能扩展 · 节点采集 · 自动化订阅");
+        ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("plugin_store_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(4.0);
+        let available_width = ui.available_width();
+        let target_width = 380.0;
+        let cols = ((available_width / target_width).floor() as usize).clamp(1, 3);
 
-                let available_width = ui.available_width();
-                let target_width = 380.0;
-                let cols = ((available_width / target_width).floor() as usize).clamp(1, 3);
+        let catalog = PLUGIN_CATALOG;
+        let rows = catalog.len().div_ceil(cols);
+        let mut pending_action: Option<PluginCardAction> = None;
 
-                let catalog = PLUGIN_CATALOG;
-                let rows = catalog.len().div_ceil(cols);
-                let mut pending_action: Option<PluginCardAction> = None;
+        for row in 0..rows {
+            let start = row * cols;
+            let end = (start + cols).min(catalog.len());
+            let row_items = &catalog[start..end];
 
-                for row in 0..rows {
-                    let start = row * cols;
-                    let end = (start + cols).min(catalog.len());
-                    let row_items = &catalog[start..end];
-
-                    if cols == 1 {
-                        for plugin in row_items {
+            if cols == 1 {
+                for plugin in row_items {
+                    let is_installed = self.is_plugin_installed(plugin.id);
+                    if let Some(act) = Self::render_plugin_card(ui, plugin, is_installed, self.busy)
+                    {
+                        pending_action = Some(act);
+                    }
+                    ui.add_space(8.0);
+                }
+            } else {
+                ui.columns(cols, |column_uis| {
+                    for (col_idx, col_ui) in column_uis.iter_mut().enumerate() {
+                        if let Some(plugin) = row_items.get(col_idx) {
                             let is_installed = self.is_plugin_installed(plugin.id);
                             if let Some(act) =
-                                Self::render_plugin_card(ui, plugin, is_installed, self.busy)
+                                Self::render_plugin_card(col_ui, plugin, is_installed, self.busy)
                             {
                                 pending_action = Some(act);
                             }
-                            ui.add_space(8.0);
                         }
-                    } else {
-                        ui.columns(cols, |column_uis| {
-                            for (col_idx, col_ui) in column_uis.iter_mut().enumerate() {
-                                if let Some(plugin) = row_items.get(col_idx) {
-                                    let is_installed = self.is_plugin_installed(plugin.id);
-                                    if let Some(act) = Self::render_plugin_card(
-                                        col_ui,
-                                        plugin,
-                                        is_installed,
-                                        self.busy,
-                                    ) {
-                                        pending_action = Some(act);
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
                     }
-                }
+                });
+                ui.add_space(8.0);
+            }
+        }
 
-                if let Some(action) = pending_action {
-                    match action {
-                        PluginCardAction::Install(id) => self.install_plugin(id),
-                        PluginCardAction::Uninstall(id) => self.uninstall_plugin(id),
-                        PluginCardAction::DiscoverGists => self.discover_gists(),
-                        PluginCardAction::ViewSources => self.tab = Tab::Sources,
-                        PluginCardAction::ConfigGist => self.show_gist_config_modal = true,
-                    }
-                }
-            });
+        if let Some(action) = pending_action {
+            match action {
+                PluginCardAction::Install(id) => self.install_plugin(id),
+                PluginCardAction::Uninstall(id) => self.uninstall_plugin(id),
+                PluginCardAction::DiscoverGists => self.discover_gists(),
+                PluginCardAction::ViewSources => self.tab = Tab::Sources,
+                PluginCardAction::ConfigGist => self.show_gist_config_modal = true,
+            }
+        }
     }
 
     fn render_plugin_card(

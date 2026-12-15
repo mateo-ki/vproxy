@@ -53,6 +53,33 @@ struct PreparedProxy {
 
 /// 「常驻内核」打开时一批装下的节点数：一个内核实例装下整轮候选，只付一次冷启动。
 pub const PERSISTENT_MIHOMO_BATCH_SIZE: usize = 8192;
+const CHAIN_ENTRY_PROXY_NAME: &str = "__vproxy_chain_entry__";
+
+fn prepare_chain_entry_and_wire(
+    entry: &Node,
+    prepared: &mut [PreparedProxy],
+) -> Result<Option<Value>> {
+    if prepared.iter().all(|proxy| proxy.id == entry.id) {
+        return Ok(None);
+    }
+    let mut entry_cfg = nodes_to_clash_proxies(std::slice::from_ref(entry))
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("链式测速前置节点暂不支持转换为代理配置: {}", entry.protocol))?;
+    if let Some(obj) = entry_cfg.as_object_mut() {
+        obj.insert("name".into(), json!(CHAIN_ENTRY_PROXY_NAME));
+    }
+    for proxy in prepared.iter_mut() {
+        if proxy.id == entry.id {
+            continue;
+        }
+        if let Some(obj) = proxy.config.as_object_mut() {
+            obj.insert("dialer-proxy".into(), json!(CHAIN_ENTRY_PROXY_NAME));
+        }
+        crate::proxy::compiler::mihomo::adjust_nested_tunnel_chain(&entry_cfg, &mut proxy.config);
+    }
+    Ok(Some(entry_cfg))
+}
 
 pub async fn verify_nodes_with_mihomo_progress_limited(
     nodes: Vec<Node>,
@@ -62,6 +89,30 @@ pub async fn verify_nodes_with_mihomo_progress_limited(
     batch_size: usize,
     conditional_isolation: bool,
     test_url: Option<String>,
+) -> Result<Vec<ProxyProbeResult>> {
+    verify_nodes_with_mihomo_progress_limited_with_chain(
+        nodes,
+        timeout,
+        progress,
+        network_limit,
+        batch_size,
+        conditional_isolation,
+        test_url,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_nodes_with_mihomo_progress_limited_with_chain(
+    nodes: Vec<Node>,
+    timeout: Duration,
+    progress: Option<impl Fn(ProxyProbeProgress) + Send + Sync>,
+    network_limit: Arc<Semaphore>,
+    batch_size: usize,
+    conditional_isolation: bool,
+    test_url: Option<String>,
+    chain_entry: Option<Node>,
 ) -> Result<Vec<ProxyProbeResult>> {
     if nodes.is_empty() {
         return Ok(Vec::new());
@@ -92,6 +143,7 @@ pub async fn verify_nodes_with_mihomo_progress_limited(
             let mihomo = mihomo.clone();
             let network_limit = network_limit.clone();
             let test_url = test_url.clone();
+            let chain_entry = chain_entry.clone();
             tasks.spawn(async move {
                 let outcome = verify_nodes_with_mihomo_path(
                     batch,
@@ -101,6 +153,7 @@ pub async fn verify_nodes_with_mihomo_progress_limited(
                     network_limit,
                     conditional_isolation,
                     test_url,
+                    chain_entry.as_ref(),
                 )
                 .await;
                 (ids, outcome)
@@ -145,6 +198,30 @@ pub async fn verify_nodes_with_vpcore_progress_limited(
     conditional_isolation: bool,
     test_url: Option<String>,
 ) -> Result<Vec<ProxyProbeResult>> {
+    verify_nodes_with_vpcore_progress_limited_with_chain(
+        nodes,
+        timeout,
+        progress,
+        network_limit,
+        batch_size,
+        conditional_isolation,
+        test_url,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_nodes_with_vpcore_progress_limited_with_chain(
+    nodes: Vec<Node>,
+    timeout: Duration,
+    progress: Option<impl Fn(ProxyProbeProgress) + Send + Sync>,
+    network_limit: Arc<Semaphore>,
+    batch_size: usize,
+    conditional_isolation: bool,
+    test_url: Option<String>,
+    chain_entry: Option<Node>,
+) -> Result<Vec<ProxyProbeResult>> {
     if nodes.is_empty() {
         return Ok(Vec::new());
     }
@@ -180,6 +257,7 @@ pub async fn verify_nodes_with_vpcore_progress_limited(
             let vpcore = vpcore.clone();
             let network_limit = network_limit.clone();
             let test_url = test_url.clone();
+            let chain_entry = chain_entry.clone();
             tasks.spawn(async move {
                 let outcome = verify_nodes_with_vpcore_path(
                     batch,
@@ -189,6 +267,7 @@ pub async fn verify_nodes_with_vpcore_progress_limited(
                     network_limit,
                     conditional_isolation,
                     test_url,
+                    chain_entry.as_ref(),
                 )
                 .await;
                 (ids, outcome)
@@ -232,6 +311,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_nodes_with_vpcore_path(
     nodes: Vec<Node>,
     timeout: Duration,
@@ -240,21 +320,31 @@ async fn verify_nodes_with_vpcore_path(
     _network_limit: Arc<Semaphore>,
     _conditional_isolation: bool,
     test_url: Option<String>,
+    chain_entry: Option<&Node>,
 ) -> Result<Vec<ProxyProbeResult>> {
     let total = nodes.len();
     let started = tokio::time::Instant::now();
-    let (prepared, mut results) = prepare_proxies(&nodes);
+    let (mut prepared, mut results) = prepare_proxies(&nodes);
     report_proxy_progress(&progress, &results, total, started.elapsed());
     if prepared.is_empty() {
         return Ok(results.into_iter().flatten().collect());
     }
+
+    let chain_entry_cfg = if let Some(entry) = chain_entry {
+        prepare_chain_entry_and_wire(entry, &mut prepared)?
+    } else {
+        None
+    };
 
     let work_dir = std::env::temp_dir().join(format!("vproxy-vpcore-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&work_dir).await?;
     let _dir_guard = TempDirGuard(work_dir.clone());
 
     let member_names: Vec<String> = prepared.iter().map(|p| p.name.clone()).collect();
-    let proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
+    let mut proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
+    if let Some(entry_cfg) = chain_entry_cfg {
+        proxies_val.push(entry_cfg);
+    }
     let group = json!({
         "name": "PROBE_ALL",
         "type": "select",
@@ -377,6 +467,7 @@ async fn verify_nodes_with_vpcore_path(
     Ok(results.into_iter().flatten().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_nodes_with_mihomo_path(
     nodes: Vec<Node>,
     timeout: Duration,
@@ -385,23 +476,37 @@ async fn verify_nodes_with_mihomo_path(
     network_limit: Arc<Semaphore>,
     conditional_isolation: bool,
     test_url: Option<String>,
+    chain_entry: Option<&Node>,
 ) -> Result<Vec<ProxyProbeResult>> {
     let total = nodes.len();
     let started = tokio::time::Instant::now();
-    let (prepared, mut results) = prepare_proxies(&nodes);
+    let (mut prepared, mut results) = prepare_proxies(&nodes);
     report_proxy_progress(&progress, &results, total, started.elapsed());
     if prepared.is_empty() {
         return Ok(results.into_iter().flatten().collect());
     }
 
+    let chain_entry_cfg = if let Some(entry) = chain_entry {
+        prepare_chain_entry_and_wire(entry, &mut prepared)?
+    } else {
+        None
+    };
+
     let work_dir = std::env::temp_dir().join(format!("vproxy-mihomo-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&work_dir).await?;
+    // 若配置了链式前置节点，先校验前置节点自身是否合法，避免批次因前置错误而误判每个候选节点
+    if let Some(ref entry_cfg) = chain_entry_cfg {
+        if let Some(reason) = validate_chain_entry_batch(entry_cfg, mihomo, &work_dir).await? {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(anyhow!("链式测速前置节点配置不被支持: {reason}"));
+        }
+    }
     // 默认先对整批配置做 `mihomo -t` 二分隔离；开启「条件隔离」后先直接测，
     // 只把失败的节点送去二分隔离，省掉一整轮配置验证。
     let (prepared, rejected) = if conditional_isolation {
         (prepared, Vec::new())
     } else {
-        isolate_invalid_proxies(prepared, mihomo, &work_dir).await?
+        isolate_invalid_proxies(prepared, chain_entry_cfg.as_ref(), mihomo, &work_dir).await?
     };
     for (proxy, reason) in rejected {
         results[proxy.index] = Some(ProxyProbeResult {
@@ -429,7 +534,7 @@ async fn verify_nodes_with_mihomo_path(
         .filter(|slot| slot.as_ref().is_some_and(|result| result.ok))
         .count();
 
-    let config = build_mihomo_config(&prepared, controller_port);
+    let config = build_mihomo_config(&prepared, chain_entry_cfg.as_ref(), controller_port);
     let config_path = work_dir.join("config.yaml");
     tokio::fs::write(&config_path, serde_yaml::to_string(&config)?).await?;
     let startup_log = work_dir.join("startup.log");
@@ -648,7 +753,9 @@ async fn verify_nodes_with_mihomo_path(
             .cloned()
             .collect();
         if !failed.is_empty() {
-            let (_, rejected) = isolate_invalid_proxies(failed, mihomo, &work_dir).await?;
+            let (_, rejected) =
+                isolate_invalid_proxies(failed, chain_entry_cfg.as_ref(), mihomo, &work_dir)
+                    .await?;
             for (proxy, reason) in rejected {
                 results[proxy.index] = Some(ProxyProbeResult {
                     id: proxy.id,
@@ -928,8 +1035,15 @@ fn report_proxy_progress(
     }
 }
 
-fn build_mihomo_config(prepared: &[PreparedProxy], controller_port: u16) -> Value {
-    let proxy_configs: Vec<_> = prepared.iter().map(|proxy| proxy.config.clone()).collect();
+fn build_mihomo_config(
+    prepared: &[PreparedProxy],
+    chain_entry: Option<&Value>,
+    controller_port: u16,
+) -> Value {
+    let mut proxy_configs: Vec<_> = prepared.iter().map(|proxy| proxy.config.clone()).collect();
+    if let Some(entry_cfg) = chain_entry {
+        proxy_configs.push(entry_cfg.clone());
+    }
     let proxy_names: Vec<_> = prepared.iter().map(|proxy| proxy.name.clone()).collect();
     json!({
         "external-controller": format!("127.0.0.1:{controller_port}"),
@@ -950,8 +1064,23 @@ fn build_mihomo_config(prepared: &[PreparedProxy], controller_port: u16) -> Valu
     })
 }
 
+async fn validate_chain_entry_batch(
+    entry_cfg: &Value,
+    mihomo: &Path,
+    work_dir: &Path,
+) -> Result<Option<String>> {
+    let dummy = PreparedProxy {
+        index: 0,
+        id: String::new(),
+        name: CHAIN_ENTRY_PROXY_NAME.to_string(),
+        config: entry_cfg.clone(),
+    };
+    validate_proxy_batch(&[dummy], None, mihomo, work_dir).await
+}
+
 async fn isolate_invalid_proxies(
     prepared: Vec<PreparedProxy>,
+    chain_entry: Option<&Value>,
     mihomo: &Path,
     work_dir: &Path,
 ) -> Result<(Vec<PreparedProxy>, Vec<(PreparedProxy, String)>)> {
@@ -973,8 +1102,11 @@ async fn isolate_invalid_proxies(
                 };
                 let mihomo = mihomo.to_path_buf();
                 let work_dir = work_dir.to_path_buf();
+                let chain_entry = chain_entry.cloned();
                 tasks.spawn(async move {
-                    let outcome = validate_proxy_batch(&batch, &mihomo, &work_dir).await;
+                    let outcome =
+                        validate_proxy_batch(&batch, chain_entry.as_ref(), &mihomo, &work_dir)
+                            .await;
                     (batch, outcome)
                 });
             }
@@ -1005,11 +1137,12 @@ async fn isolate_invalid_proxies(
 
 async fn validate_proxy_batch(
     batch: &[PreparedProxy],
+    chain_entry: Option<&Value>,
     mihomo: &Path,
     work_dir: &Path,
 ) -> Result<Option<String>> {
     let path = work_dir.join(format!("validate-{}.yaml", Uuid::new_v4()));
-    let config = build_mihomo_config(batch, 0);
+    let config = build_mihomo_config(batch, chain_entry, 0);
     tokio::fs::write(&path, serde_yaml::to_string(&config)?).await?;
     let mut command = Command::new(mihomo);
     command
@@ -1160,6 +1293,13 @@ impl Drop for SingleNodeProbeProxy {
 }
 
 pub async fn spawn_single_node_probe_proxy(node: &Node) -> Result<SingleNodeProbeProxy> {
+    spawn_single_node_probe_proxy_with_chain(node, None).await
+}
+
+pub async fn spawn_single_node_probe_proxy_with_chain(
+    node: &Node,
+    chain_entry: Option<&Node>,
+) -> Result<SingleNodeProbeProxy> {
     let mihomo = find_mihomo_executable().ok_or_else(|| anyhow!("未找到 Mihomo 内核"))?;
     let clash_proxies = nodes_to_clash_proxies(std::slice::from_ref(node));
     let mut clash_proxy = clash_proxies
@@ -1171,6 +1311,24 @@ pub async fn spawn_single_node_probe_proxy(node: &Node) -> Result<SingleNodeProb
     if let Some(map) = clash_proxy.as_object_mut() {
         map.insert("name".into(), json!(proxy_name));
     }
+
+    let mut proxies_list = Vec::with_capacity(2);
+    if let Some(entry) = chain_entry.filter(|e| e.id != node.id) {
+        let mut entry_clash = nodes_to_clash_proxies(std::slice::from_ref(entry))
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("链式前置节点无法转换为 Mihomo 配置: {}", entry.protocol))?;
+        let entry_name = "speedtest-entry";
+        if let Some(map) = entry_clash.as_object_mut() {
+            map.insert("name".into(), json!(entry_name));
+        }
+        if let Some(map) = clash_proxy.as_object_mut() {
+            map.insert("dialer-proxy".into(), json!(entry_name));
+        }
+        crate::proxy::compiler::mihomo::adjust_nested_tunnel_chain(&entry_clash, &mut clash_proxy);
+        proxies_list.push(entry_clash);
+    }
+    proxies_list.push(clash_proxy);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let mixed_port = listener.local_addr()?.port();
@@ -1188,7 +1346,7 @@ pub async fn spawn_single_node_probe_proxy(node: &Node) -> Result<SingleNodeProb
         "ipv6": false,
         "mode": "rule",
         "log-level": "silent",
-        "proxies": [clash_proxy],
+        "proxies": proxies_list,
         "proxy-groups": [{
             "name": "PROXY",
             "type": "select",
@@ -1298,7 +1456,7 @@ mod tests {
             name: "node-1".into(),
             config: json!({"name":"node-1","type":"http","server":"example.com","port":80}),
         }];
-        let config = build_mihomo_config(&proxies, 19090);
+        let config = build_mihomo_config(&proxies, None, 19090);
         assert_eq!(config.get("unified-delay"), Some(&json!(true)));
     }
 
@@ -1440,7 +1598,7 @@ mod tests {
             },
         ];
 
-        let (valid, rejected) = isolate_invalid_proxies(proxies, &mihomo, &work_dir)
+        let (valid, rejected) = isolate_invalid_proxies(proxies, None, &mihomo, &work_dir)
             .await
             .unwrap();
 
@@ -1506,11 +1664,45 @@ mod tests {
             network_limit,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "http-id");
         assert!(!results[0].ok);
+    }
+
+    #[test]
+    fn chain_entry_wires_dialer_proxy_for_other_nodes_without_self_loop() {
+        let mut entry = node(
+            "ss",
+            json!({"server":"1.1.1.1","port":8388,"password":"p","cipher":"aes-128-gcm"}),
+        );
+        entry.id = "entry-id".into();
+        let mut target = node(
+            "ss",
+            json!({"server":"2.2.2.2","port":8388,"password":"p","cipher":"aes-128-gcm"}),
+        );
+        target.id = "exit-id".into();
+
+        let (mut prepared, results) = prepare_proxies(&[entry.clone(), target.clone()]);
+        assert!(results.iter().all(Option::is_none));
+        let entry_cfg = prepare_chain_entry_and_wire(&entry, &mut prepared)
+            .unwrap()
+            .expect("should produce chain entry proxy");
+
+        assert!(prepared[0].config.get("dialer-proxy").is_none());
+        assert_eq!(
+            prepared[1].config["dialer-proxy"].as_str(),
+            Some(CHAIN_ENTRY_PROXY_NAME)
+        );
+
+        let built = build_mihomo_config(&prepared, Some(&entry_cfg), 9090);
+        let proxies = built["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 3);
+        assert_eq!(proxies[2]["name"].as_str(), Some(CHAIN_ENTRY_PROXY_NAME));
+        let group_proxies = built["proxy-groups"][0]["proxies"].as_array().unwrap();
+        assert_eq!(group_proxies.len(), 2);
     }
 }

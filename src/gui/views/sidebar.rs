@@ -79,15 +79,6 @@ impl VpnApp {
         nav_item_icon_only(
             ui,
             target_tab,
-            Tab::Extensions,
-            Icon::Package,
-            self.tr("扩展功能"),
-            None,
-            if expanded { Some("扩展功能") } else { None },
-        );
-        nav_item_icon_only(
-            ui,
-            target_tab,
             Tab::Settings,
             Icon::Gear,
             self.tr("系统设置"),
@@ -526,19 +517,19 @@ mod update_marker_probe_tests {
         );
     }
 
-    /// 真名最长的"扩展功能"（四个字）必须整个画得下 —— 展开宽度是按它算的，
-    /// 哪天把宽度调窄了这条会红，而不是悄悄把名字截成"扩展功…"。
+    /// 真名最长的"系统设置"（四个字）必须整个画得下 —— 展开宽度是按它算的，
+    /// 哪天把宽度调窄了这条会红，而不是悄悄把名字截成"系统设…"。
     #[test]
     fn the_longest_real_label_still_fits_the_expanded_width() {
-        let probe = nav_probe(crate::gui::SIDEBAR_EXPANDED_WIDTH, Some("扩展功能"));
+        let probe = nav_probe(crate::gui::SIDEBAR_EXPANDED_WIDTH, Some("系统设置"));
         assert!(
-            probe.painted.contains("扩展功能"),
-            "展开宽度下「扩展功能」没整个画出来：{probe:?}"
+            probe.painted.contains("系统设置"),
+            "展开宽度下「系统设置」没整个画出来：{probe:?}"
         );
         let row_w = probe.row_right - probe.row_left;
         assert!(
             probe.text_right <= probe.row_left + row_w - 10.0,
-            "「扩展功能」越出行右界：{probe:?}"
+            "「系统设置」越出行右界：{probe:?}"
         );
     }
 
@@ -546,7 +537,7 @@ mod update_marker_probe_tests {
     #[test]
     fn a_long_nav_label_is_cut_off_inside_the_row() {
         let width = crate::gui::SIDEBAR_EXPANDED_WIDTH;
-        let long = nav_probe(width, Some("扩展功能 / 分流规则 / 端口映射"));
+        let long = nav_probe(width, Some("系统设置 / 分流规则 / 端口映射"));
         assert!(
             !long.painted.is_empty(),
             "长名字一个像素都没画出来：{long:?}"

@@ -2804,3 +2804,244 @@ mod startup_sync_e2e {
         assert!(read_value().is_none(), "关闭后 Run 键里不应再有 VProxy 值");
     }
 }
+
+/// 根据本机出站源 `(is_udp, local_port)` 批量反查对应的进程可执行文件名（如 `chrome.exe`）。
+///
+/// 供无法原生填报 `metadata.process` 的内核（例如 VP-Core）做本地补充识别，每次轮询仅拍一次快照。
+#[cfg(windows)]
+pub fn lookup_local_socket_processes(
+    queries: &[(bool, u16)],
+) -> std::collections::HashMap<(bool, u16), String> {
+    use std::collections::{HashMap, HashSet};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, INVALID_HANDLE_VALUE, NO_ERROR,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut out = HashMap::new();
+    if queries.is_empty() {
+        return out;
+    }
+
+    let want_tcp: HashSet<u16> = queries
+        .iter()
+        .filter(|(is_udp, _)| !*is_udp)
+        .map(|(_, port)| *port)
+        .collect();
+    let want_udp: HashSet<u16> = queries
+        .iter()
+        .filter(|(is_udp, _)| *is_udp)
+        .map(|(_, port)| *port)
+        .collect();
+
+    let mut pid_ports: Vec<(bool, u16, u32)> = Vec::new();
+
+    unsafe fn collect_tcp_ports(af: u16, want: &HashSet<u16>, out: &mut Vec<(bool, u16, u32)>) {
+        if want.is_empty() {
+            return;
+        }
+        let mut size = 0u32;
+        let ret = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            af as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if ret != NO_ERROR {
+            return;
+        }
+        if af == AF_INET {
+            if buf.len() < std::mem::size_of::<u32>() {
+                return;
+            }
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<
+                    windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID,
+                >();
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_fit));
+            for row in rows {
+                let port = u16::from_be(row.dwLocalPort as u16);
+                if want.contains(&port) && row.dwOwningPid > 0 {
+                    out.push((false, port, row.dwOwningPid));
+                }
+            }
+        } else if af == AF_INET6 {
+            if buf.len() < std::mem::size_of::<u32>() {
+                return;
+            }
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<
+                    windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID,
+                >();
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_fit));
+            for row in rows {
+                let port = u16::from_be(row.dwLocalPort as u16);
+                if want.contains(&port) && row.dwOwningPid > 0 {
+                    out.push((false, port, row.dwOwningPid));
+                }
+            }
+        }
+    }
+
+    unsafe fn collect_udp_ports(af: u16, want: &HashSet<u16>, out: &mut Vec<(bool, u16, u32)>) {
+        if want.is_empty() {
+            return;
+        }
+        let mut size = 0u32;
+        let ret = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if ret != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = GetExtendedUdpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            af as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if ret != NO_ERROR {
+            return;
+        }
+        if af == AF_INET {
+            if buf.len() < std::mem::size_of::<u32>() {
+                return;
+            }
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<
+                    windows_sys::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID,
+                >();
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_fit));
+            for row in rows {
+                let port = u16::from_be(row.dwLocalPort as u16);
+                if want.contains(&port) && row.dwOwningPid > 0 {
+                    out.push((true, port, row.dwOwningPid));
+                }
+            }
+        } else if af == AF_INET6 {
+            if buf.len() < std::mem::size_of::<u32>() {
+                return;
+            }
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<
+                    windows_sys::Win32::NetworkManagement::IpHelper::MIB_UDP6ROW_OWNER_PID,
+                >();
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_fit));
+            for row in rows {
+                let port = u16::from_be(row.dwLocalPort as u16);
+                if want.contains(&port) && row.dwOwningPid > 0 {
+                    out.push((true, port, row.dwOwningPid));
+                }
+            }
+        }
+    }
+
+    unsafe {
+        collect_tcp_ports(AF_INET, &want_tcp, &mut pid_ports);
+        collect_tcp_ports(AF_INET6, &want_tcp, &mut pid_ports);
+        collect_udp_ports(AF_INET, &want_udp, &mut pid_ports);
+        collect_udp_ports(AF_INET6, &want_udp, &mut pid_ports);
+    }
+
+    if pid_ports.is_empty() {
+        return out;
+    }
+
+    let wanted_pids: HashSet<u32> = pid_ports.iter().map(|(_, _, pid)| *pid).collect();
+    let mut pid_names: HashMap<u32, String> = HashMap::with_capacity(wanted_pids.len());
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot != INVALID_HANDLE_VALUE {
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snapshot, &mut entry) } != FALSE {
+            loop {
+                if wanted_pids.contains(&entry.th32ProcessID) {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if !name.is_empty() {
+                        pid_names.insert(entry.th32ProcessID, name);
+                    }
+                }
+                if unsafe { Process32NextW(snapshot, &mut entry) } == FALSE {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snapshot) };
+    }
+
+    for (is_udp, port, pid) in pid_ports {
+        if let Some(name) = pid_names.get(&pid) {
+            out.entry((is_udp, port)).or_insert_with(|| name.clone());
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn lookup_local_socket_processes(
+    _queries: &[(bool, u16)],
+) -> std::collections::HashMap<(bool, u16), String> {
+    std::collections::HashMap::new()
+}
+
+#[cfg(all(test, windows))]
+mod socket_lookup_tests {
+    #[test]
+    fn lookup_local_socket_processes_resolves_bound_tcp_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolved = super::lookup_local_socket_processes(&[(false, port)]);
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        assert_eq!(
+            resolved.get(&(false, port)).map(|s| s.to_ascii_lowercase()),
+            Some(exe_name.to_ascii_lowercase())
+        );
+    }
+}

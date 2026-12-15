@@ -68,22 +68,12 @@ pub enum Tab {
     Sources,
     Nodes,
     Proxy,
-    Extensions,
     Settings,
     Api,
     About,
 }
 
-/// 扩展功能页的分区标签：隐私安全、活动节点列表、插件商店。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ExtensionsTab {
-    #[default]
-    Security,
-    PortMappings,
-    PluginStore,
-}
-
-/// 系统设置页的分区标签：通用设置、界面外观、订阅与测速、自愈网络、外部接口、系统清理。
+/// 系统设置页的分区标签：通用设置、界面外观、订阅与测速、代理守护、隐私安全、插件商店、外部接口、系统清理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -91,6 +81,8 @@ pub enum SettingsTab {
     Appearance,
     Automation,
     Network,
+    Security,
+    PluginStore,
     Api,
     Cleanup,
 }
@@ -260,13 +252,14 @@ pub use crate::gui::view_models::settings_vm::SettingsEditState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashboardDrawer {
-    Network,     // DNS / TUN
-    Logs,        // 运行日志
-    Rules,       // 分流规则
-    Kernels,     // 内核管理
-    Groups,      // 分流策略组
-    Connections, // 活跃连接
-    Traffic,     // 节点流量统计
+    Network,      // DNS / TUN
+    PortMappings, // 活动节点列表（独立端口映射）
+    Logs,         // 运行日志
+    Rules,        // 分流规则
+    Kernels,      // 内核管理
+    Groups,       // 分流策略组
+    Connections,  // 活跃连接
+    Traffic,      // 节点流量统计
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,6 +652,7 @@ pub enum BgMsg {
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
     Goto(Tab),
+    GotoSettings(SettingsTab),
     GotoProxyPanel(ProxyPanel),
     ToggleProxy,
     ToggleMode,
@@ -775,6 +769,12 @@ pub(crate) struct MihomoMetadata {
     pub(crate) destination_ip: Option<String>,
     #[serde(rename = "destinationPort", default)]
     pub(crate) destination_port: Option<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(rename = "sourceIP", default)]
+    pub(crate) source_ip: Option<String>,
+    #[serde(rename = "sourcePort", default)]
+    pub(crate) source_port: Option<String>,
     #[serde(default)]
     pub(crate) process: Option<String>,
     #[serde(rename = "processPath", default)]

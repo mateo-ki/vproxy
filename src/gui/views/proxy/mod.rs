@@ -118,14 +118,76 @@ impl VpnApp {
             }
         }
 
-        if ui
-            .add(status_btn("网络检测"))
-            .on_hover_text(
-                "全面体检：检测软件、内核与系统网络状态，支持一键修复死回环DNS/死代理/端口冲突",
-            )
-            .clicked()
+        // 出站模式上拉选择器（位于「测速全部」左侧，仅显示当前选中模式）
         {
-            self.open_network_doctor();
+            use crate::proxy::RoutingMode;
+            let current_mode = if self.proxy_status.local_proxy_active() {
+                self.proxy_status.routing_mode
+            } else {
+                self.proxy_config.routing_mode
+            };
+            let mode_label = |mode: RoutingMode| -> &'static str {
+                match mode {
+                    RoutingMode::Global | RoutingMode::Chain => "全局代理",
+                    RoutingMode::Direct => "全部直连",
+                    _ => "规则代理",
+                }
+            };
+            let mode_is_active = |target: RoutingMode| -> bool {
+                match target {
+                    RoutingMode::Global => {
+                        matches!(current_mode, RoutingMode::Global | RoutingMode::Chain)
+                    }
+                    RoutingMode::Direct => matches!(current_mode, RoutingMode::Direct),
+                    _ => !matches!(
+                        current_mode,
+                        RoutingMode::Global | RoutingMode::Chain | RoutingMode::Direct
+                    ),
+                }
+            };
+            let mode_hint = match current_mode {
+                RoutingMode::Rule => "按智能分流规则自动路由",
+                RoutingMode::ChinaDirect => "当前规则策略：中国大陆直连",
+                RoutingMode::GfwList => "当前规则策略：GFW 列表代理",
+                RoutingMode::Subscription => "当前规则策略：订阅规则",
+                RoutingMode::Global | RoutingMode::Chain => "所有流量均经代理节点转发",
+                RoutingMode::Direct => "所有流量直连，不经过代理节点",
+            };
+
+            let btn_text = format!("{} ▲", mode_label(current_mode));
+            let mode_btn = ui
+                .add_enabled(!self.proxy_busy, status_btn(&btn_text))
+                .on_hover_text(format!(
+                    "出站模式：{}\n{}\n点击向上切换出站模式",
+                    mode_label(current_mode),
+                    mode_hint
+                ));
+            let mode_popup_id = ui.make_persistent_id("status_bar_routing_mode_popup");
+            egui::Popup::menu(&mode_btn)
+                .id(mode_popup_id)
+                .align(egui::RectAlign::TOP_START)
+                .gap(6.0)
+                .width(104.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                .show(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    for (mode, label, desc) in [
+                        (RoutingMode::Rule, "规则代理", "按分流规则智能路由"),
+                        (RoutingMode::Global, "全局代理", "全部流量走代理"),
+                        (RoutingMode::Direct, "全部直连", "全部流量直连"),
+                    ] {
+                        let selected = mode_is_active(mode);
+                        let item_text = if selected {
+                            egui::RichText::new(label).strong()
+                        } else {
+                            egui::RichText::new(label)
+                        };
+                        let resp = ui.selectable_label(selected, item_text).on_hover_text(desc);
+                        if resp.clicked() && !selected && !self.proxy_busy {
+                            self.hot_switch_routing_mode(mode);
+                        }
+                    }
+                });
         }
     }
 }

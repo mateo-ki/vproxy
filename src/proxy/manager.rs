@@ -4356,8 +4356,34 @@ pub async fn verify_nodes_with_kernel_progress(
     conditional_isolation: bool,
     test_url: Option<String>,
 ) -> Result<Vec<ProxyProbeResult>> {
+    verify_nodes_with_kernel_progress_with_chain(
+        kernel,
+        nodes,
+        timeout,
+        progress,
+        network_limit,
+        batch_size,
+        conditional_isolation,
+        test_url,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_nodes_with_kernel_progress_with_chain(
+    kernel: KernelKind,
+    nodes: Vec<Node>,
+    timeout: Duration,
+    progress: Option<&(dyn Fn(ProxyProbeProgress) + Send + Sync)>,
+    network_limit: Arc<Semaphore>,
+    batch_size: usize,
+    conditional_isolation: bool,
+    test_url: Option<String>,
+    chain_entry: Option<Node>,
+) -> Result<Vec<ProxyProbeResult>> {
     kernel_adapter(kernel)
-        .verify_nodes(
+        .verify_nodes_with_chain(
             nodes,
             timeout,
             progress,
@@ -4365,6 +4391,7 @@ pub async fn verify_nodes_with_kernel_progress(
             batch_size,
             conditional_isolation,
             test_url,
+            chain_entry,
         )
         .await
 }

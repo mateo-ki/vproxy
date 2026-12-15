@@ -779,6 +779,104 @@ impl VpnApp {
         }
     }
 
+    /// 维度排行行通用外框：采用绝对分栏矩形固定左右边界，防止左侧长连接/速率文字把右侧进度条挤出视图。
+    #[allow(clippy::too_many_arguments)]
+    fn traffic_row_shell(
+        ui: &mut Ui,
+        card_bg: Color32,
+        border_stroke: Stroke,
+        rank: usize,
+        has_traffic: bool,
+        icon: &str,
+        title: &str,
+        active_conns: usize,
+        down_rate: u64,
+        up_rate: u64,
+        down_bytes: u64,
+        up_bytes: u64,
+        ratio: f32,
+        metric: u64,
+        max_bytes: u64,
+        total: u64,
+    ) {
+        egui::Frame::NONE
+            .fill(card_bg)
+            .stroke(border_stroke)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                let total_w = ui.available_width();
+                let right_w = 216.0_f32.min((total_w * 0.48).max(120.0));
+                let gap = 8.0_f32;
+                let left_w = (total_w - right_w - gap).max(60.0);
+
+                let row_h = 44.0_f32;
+                let (row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+                let left_rect = Rect::from_min_size(row_rect.min, Vec2::new(left_w, row_h));
+                let right_rect = Rect::from_min_size(
+                    egui::pos2(row_rect.max.x - right_w, row_rect.min.y),
+                    Vec2::new(right_w, row_h),
+                );
+
+                // 左半部：仅做横向边界裁剪，保证超长文字自动省略截断、绝不挤占右侧，同时避免纵向文字被切边
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    let cur_clip = ui.clip_rect();
+                    let left_h_clip = Rect::from_min_max(
+                        egui::pos2(left_rect.min.x, cur_clip.min.y),
+                        egui::pos2(left_rect.max.x, cur_clip.max.y),
+                    );
+                    ui.set_clip_rect(cur_clip.intersect(left_h_clip));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        render_rank_badge(ui, rank);
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(icon).size(15.0));
+                        ui.add_space(2.0);
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let name_color = if has_traffic {
+                                theme::text_primary()
+                            } else {
+                                theme::text_secondary()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title).strong().size(12.5).color(name_color),
+                                )
+                                .truncate(),
+                            );
+
+                            ui.horizontal(|ui| {
+                                Self::render_row_live_line(ui, active_conns, down_rate, up_rate);
+                                let bytes_summary = format!(
+                                    "↓下行: {}  ·  ↑上行: {}",
+                                    format_bytes(down_bytes),
+                                    format_bytes(up_bytes)
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(bytes_summary)
+                                            .size(10.5)
+                                            .color(theme::muted()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                });
+
+                // 右半部：严格贴齐卡片右缘
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Self::render_row_right(ui, rank, ratio, metric, max_bytes, total);
+                    });
+                });
+            });
+    }
+
     /// 维度行卡片外框（排名徽标 + 图标 + 标题 + 实时行 | 进度条区）
     #[allow(clippy::too_many_arguments)]
     fn traffic_simple_row(
@@ -802,84 +900,30 @@ impl VpnApp {
         } else {
             Stroke::new(1.0_f32, theme::border_subtle().gamma_multiply(0.6))
         };
+        let ratio = if max_bytes > 0 && total > 0 {
+            (metric as f32 / max_bytes as f32).clamp(0.02, 1.0)
+        } else {
+            0.0
+        };
 
-        egui::Frame::NONE
-            .fill(theme::panel())
-            .stroke(border_stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-
-                let total_w = ui.available_width();
-                let right_w = 210.0_f32;
-                let left_w = (total_w - right_w - 6.0).max(120.0);
-                let ratio = if max_bytes > 0 && total > 0 {
-                    (metric as f32 / max_bytes as f32).clamp(0.02, 1.0)
-                } else {
-                    0.0
-                };
-
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 40.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_max_width(left_w);
-
-                            render_rank_badge(ui, rank);
-                            ui.add_space(3.0);
-                            ui.label(RichText::new(icon).size(15.0));
-                            ui.add_space(2.0);
-
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    let name_color = if has_traffic {
-                                        theme::text_primary()
-                                    } else {
-                                        theme::text_secondary()
-                                    };
-                                    let name_label = egui::Label::new(
-                                        RichText::new(title).strong().size(12.5).color(name_color),
-                                    )
-                                    .truncate();
-                                    ui.add(name_label);
-                                });
-
-                                ui.add_space(2.0);
-
-                                ui.horizontal(|ui| {
-                                    Self::render_row_live_line(
-                                        ui,
-                                        active_conns,
-                                        down_rate,
-                                        up_rate,
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "↓下行: {}  ·  ↑上行: {}",
-                                            format_bytes(down_bytes),
-                                            format_bytes(up_bytes)
-                                        ))
-                                        .size(10.5)
-                                        .color(theme::muted()),
-                                    );
-                                });
-                            });
-                        },
-                    );
-
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(right_w, 40.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(right_w);
-                            ui.set_max_width(right_w);
-                            Self::render_row_right(ui, rank, ratio, metric, max_bytes, total);
-                        },
-                    );
-                });
-            });
+        Self::traffic_row_shell(
+            ui,
+            theme::panel(),
+            border_stroke,
+            rank,
+            has_traffic,
+            icon,
+            title,
+            active_conns,
+            down_rate,
+            up_rate,
+            down_bytes,
+            up_bytes,
+            ratio,
+            metric,
+            max_bytes,
+            total,
+        );
     }
 
     /// 节点流量统计 tab（原节点排行完整保留）
@@ -1012,99 +1056,30 @@ impl VpnApp {
                         Stroke::new(1.0_f32, theme::border_subtle())
                     };
 
-                    egui::Frame::NONE
-                        .fill(card_bg)
-                        .stroke(border_stroke)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            // 强制充满整行卡片宽度
-                            ui.set_width(ui.available_width());
+                    let flag = item
+                        .country
+                        .as_deref()
+                        .map(|c| country_flag_and_name(c).0)
+                        .unwrap_or("🌐");
 
-                            let total_w = ui.available_width();
-                            let right_w = 210.0_f32;
-                            let left_w = (total_w - right_w - 6.0).max(120.0);
-
-                            ui.horizontal(|ui| {
-                                // 左半部：排名 + 旗帜 + 节点名(带截断) + 协议 + 下行/上行
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 40.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(left_w);
-
-                                        render_rank_badge(ui, rank);
-                                        ui.add_space(3.0);
-
-                                        let flag = item
-                                            .country
-                                            .as_deref()
-                                            .map(|c| country_flag_and_name(c).0)
-                                            .unwrap_or("🌐");
-                                        ui.label(RichText::new(flag).size(15.0));
-                                        ui.add_space(2.0);
-
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                let name_color = if total > 0 {
-                                                    theme::text_primary()
-                                                } else {
-                                                    theme::text_secondary()
-                                                };
-                                                let name_label = egui::Label::new(
-                                                    RichText::new(&item.node_name)
-                                                        .strong()
-                                                        .size(12.5)
-                                                        .color(name_color),
-                                                )
-                                                .truncate();
-                                                ui.add(name_label);
-                                            });
-
-                                            ui.add_space(2.0);
-
-                                            ui.horizontal(|ui| {
-                                                Self::render_row_live_line(
-                                                    ui,
-                                                    item.active_conns,
-                                                    item.download_rate,
-                                                    item.upload_rate,
-                                                );
-
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "↓下行: {}  ·  ↑上行: {}",
-                                                        format_bytes(item.download_bytes),
-                                                        format_bytes(item.upload_bytes)
-                                                    ))
-                                                    .size(10.5)
-                                                    .color(theme::muted()),
-                                                );
-                                            });
-                                        });
-                                    },
-                                );
-
-                                // 右半部：完全贴齐卡片右侧边缘的进度条与总流量
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(right_w, 40.0),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(right_w);
-                                        ui.set_max_width(right_w);
-
-                                        Self::render_row_right(
-                                            ui,
-                                            rank,
-                                            ratio,
-                                            item_metric,
-                                            max_bytes,
-                                            total,
-                                        );
-                                    },
-                                );
-                            });
-                        });
+                    Self::traffic_row_shell(
+                        ui,
+                        card_bg,
+                        border_stroke,
+                        rank,
+                        total > 0,
+                        flag,
+                        &item.node_name,
+                        item.active_conns,
+                        item.download_rate,
+                        item.upload_rate,
+                        item.download_bytes,
+                        item.upload_bytes,
+                        ratio,
+                        item_metric,
+                        max_bytes,
+                        total,
+                    );
                 }
                 ui.add_space(16.0);
             });

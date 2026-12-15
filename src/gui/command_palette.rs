@@ -1,5 +1,5 @@
 use super::{theme, VpnApp};
-use crate::gui::types::{ProxyPanel, Tab};
+use crate::gui::types::{DashboardDrawer, ProxyPanel, SettingsTab, Tab};
 use crate::proxy::{ProxyMode, ProxyState};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Vec2};
 
@@ -39,9 +39,19 @@ impl VpnApp {
                 action: PaletteAction::Goto(Tab::Sources),
             },
             PaletteItem {
-                title: "跳到 · 扩展功能".into(),
-                hint: "隐私安全与活动节点列表".into(),
-                action: PaletteAction::Goto(Tab::Extensions),
+                title: "跳到 · 活动节点列表".into(),
+                hint: "独立端口映射直连".into(),
+                action: PaletteAction::GotoProxyPanel(ProxyPanel::PortMappings),
+            },
+            PaletteItem {
+                title: "跳到 · 隐私安全".into(),
+                hint: "uTLS 指纹与 WebRTC 防泄漏".into(),
+                action: PaletteAction::GotoSettings(SettingsTab::Security),
+            },
+            PaletteItem {
+                title: "跳到 · 插件商店".into(),
+                hint: "内置扩展与能力管理".into(),
+                action: PaletteAction::GotoSettings(SettingsTab::PluginStore),
             },
             PaletteItem {
                 title: "跳到 · 系统设置".into(),
@@ -246,9 +256,17 @@ impl VpnApp {
                     self.tab = tab;
                 }
             }
+            PaletteAction::GotoSettings(settings_tab) => {
+                self.tab = Tab::Settings;
+                self.settings_tab = settings_tab;
+            }
             PaletteAction::GotoProxyPanel(panel) => {
                 self.tab = Tab::Proxy;
-                self.proxy_panel = panel;
+                if panel == ProxyPanel::PortMappings {
+                    self.dashboard_drawer = Some(DashboardDrawer::PortMappings);
+                } else {
+                    self.proxy_panel = panel;
+                }
             }
             PaletteAction::ToggleProxy => {
                 if matches!(

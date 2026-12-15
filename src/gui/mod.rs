@@ -117,7 +117,6 @@ pub struct VpnApp {
     pub(crate) publisher_seeded: bool,
 
     pub(crate) tab: Tab,
-    pub(crate) extensions_tab: ExtensionsTab,
     pub(crate) sources_panel: SourcesPanel,
     /// 订阅列表的过滤条件：名称子串 + 状态（都是"当场过滤表格"，不落库）。
     pub(crate) source_name_filter: String,
@@ -226,12 +225,14 @@ pub struct VpnApp {
     pub(crate) proxy_sort_by: ProxySortBy,
     pub(crate) proxy_search: String,
     pub(crate) proxy_region_filter: String,
-    #[allow(dead_code)]
     pub(crate) new_rule_kind: RuleDraftKind,
-    #[allow(dead_code)]
     pub(crate) new_rule_value: String,
-    #[allow(dead_code)]
     pub(crate) new_rule_action: RuleAction,
+    /// 自定义例外规则筛选关键词与动作过滤
+    pub(crate) rules_filter_query: String,
+    pub(crate) rules_filter_action: Option<RuleAction>,
+    /// 自定义例外规则展示模式：false = 表格视图（默认），true = 文本框编辑
+    pub(crate) rules_raw_editor: bool,
     /// 自定义例外规则多行文本编辑器中的内容
     pub(crate) custom_rules_text: String,
     /// 网络设置中的全局排除列表编辑框文本（支持 IP/CIDR/域名）
@@ -416,6 +417,8 @@ pub struct VpnApp {
         std::collections::HashMap<String, crate::gui::types::ProcessTrafficRecord>,
     /// 连接上一拍记录的流量：conn_id -> (node_name, prev_upload, prev_download)
     pub(crate) conn_prev_traffic: std::collections::HashMap<String, (String, u64, u64)>,
+    /// 连接 ID 到已识别进程名的缓存（避免短连接关闭瞬间回退为未知）
+    pub(crate) conn_process_cache: std::collections::HashMap<String, String>,
     /// 节点流量抽屉的排序模式
     pub(crate) node_traffic_sort: crate::gui::types::NodeTrafficSort,
     /// 节点流量抽屉搜索过滤词
@@ -672,7 +675,11 @@ impl VpnApp {
         let _rt_guard = rt.enter();
         let (tx, rx) = mpsc::channel();
         let api_addr = api_controller.listen_addr().to_string();
-        let initial_proxy_config = rt.block_on(proxy_manager.config());
+        let mut initial_proxy_config = rt.block_on(proxy_manager.config());
+        let initial_supports_chain = initial_proxy_config
+            .kernel_preference
+            .supports_chain_proxy();
+        Self::normalize_legacy_chain_mode(&mut initial_proxy_config, initial_supports_chain);
         let initial_selected_snapshot = initial_proxy_config
             .selected_node_snapshot
             .as_ref()
@@ -699,7 +706,6 @@ impl VpnApp {
             remote_api_status: "未检查".into(),
             publisher_seeded: false,
             tab: Tab::Proxy,
-            extensions_tab: ExtensionsTab::default(),
             sources_panel: SourcesPanel::List,
             source_name_filter: String::new(),
             source_status_filter: SourceStatusFilter::All,
@@ -823,6 +829,9 @@ impl VpnApp {
             new_rule_kind: RuleDraftKind::DomainSuffix,
             new_rule_value: String::new(),
             new_rule_action: RuleAction::Proxy,
+            rules_filter_query: String::new(),
+            rules_filter_action: None,
+            rules_raw_editor: false,
             custom_rules_text: initial_custom_rules,
             bypass_list_text: initial_bypass_list,
             show_recommended_rules_confirm: false,
@@ -918,6 +927,7 @@ impl VpnApp {
             domain_traffic_records: std::collections::HashMap::new(),
             process_traffic_records: std::collections::HashMap::new(),
             conn_prev_traffic: std::collections::HashMap::new(),
+            conn_process_cache: std::collections::HashMap::new(),
             node_traffic_sort: crate::gui::types::NodeTrafficSort::default(),
             node_traffic_search: String::new(),
             traffic_stat_tab: crate::gui::types::TrafficStatTab::default(),
@@ -1091,8 +1101,7 @@ impl VpnApp {
                 "sources" => Tab::Sources,
                 "nodes" => Tab::Nodes,
                 "proxy" => Tab::Proxy,
-                "extensions" => Tab::Extensions,
-                "settings" => Tab::Settings,
+                "extensions" | "settings" => Tab::Settings,
                 "api" => Tab::Api,
                 "about" => Tab::About,
                 other => {
@@ -1211,6 +1220,13 @@ impl VpnApp {
             tcp_ping_only: self.settings.speedtest_tcp_ping_only,
             speedtest_url: Some(self.settings.speedtest_url.clone()),
             kernel_preference: self.proxy_config.speedtest_kernel_preference,
+            chain_entry_node_id: if self.proxy_config.chain_proxy_enabled
+                && self.supports_chain_proxy()
+            {
+                self.proxy_config.chain_entry_node_id.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -2024,9 +2040,25 @@ impl VpnApp {
         self.status = "正在测速... 阶段 1/3: 握手延迟与抖动探测".into();
         self.speedtest_target_node_id = Some(id.clone());
 
-        // 判定测速目标是否恰为当前运行中主代理的活动节点
-        let is_current_active = self.selected_proxy_node_id.as_deref() == Some(&id)
-            && self.proxy_status.local_proxy_active();
+        // 判定测速目标是否恰为当前运行中主代理的活动出口
+        // 若开启了链式代理：主代理出口实际为 `chain_entry -> chain_exit`，仅当目标为 chain_exit 且与前置不同才直复主端口；
+        // 其他节点拉起带前置中继的临时测速内核，保证与运行时链式路径完全一致。
+        let chain_entry_id = if self.proxy_config.chain_proxy_enabled && self.supports_chain_proxy()
+        {
+            self.proxy_config
+                .chain_entry_node_id
+                .clone()
+                .filter(|eid| eid != &id)
+        } else {
+            None
+        };
+        let is_current_active = if chain_entry_id.is_some() {
+            self.proxy_config.chain_exit_node_id.as_deref() == Some(&id)
+                && self.proxy_status.local_proxy_active()
+        } else {
+            self.selected_proxy_node_id.as_deref() == Some(&id)
+                && self.proxy_status.local_proxy_active()
+        };
         let main_proxy_port = if is_current_active {
             Some(self.proxy_status.mixed_port)
         } else {
@@ -2055,8 +2087,37 @@ impl VpnApp {
                 None
             };
 
+            let chain_entry_node = if let Some(ref eid) = chain_entry_id {
+                if !is_current_active {
+                    match db.get_node(eid).await {
+                        Ok(Some(entry)) => Some(entry),
+                        Ok(None) => {
+                            let _ = tx.send(BgMsg::SpeedDone(Err(format!(
+                                "链式测速失败: 未找到前置节点 {eid}"
+                            ))));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMsg::SpeedDone(Err(format!(
+                                "读取链式前置节点失败: {e}"
+                            ))));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let _temp_runner = if let Some(ref node) = target_node {
-                match crate::proxy_probe::spawn_single_node_probe_proxy(node).await {
+                match crate::proxy_probe::spawn_single_node_probe_proxy_with_chain(
+                    node,
+                    chain_entry_node.as_ref(),
+                )
+                .await
+                {
                     Ok(runner) => Some(runner),
                     Err(e) => {
                         let _ = tx.send(BgMsg::SpeedDone(Err(format!("启动临时测速代理失败: {e}"))));
@@ -2289,7 +2350,7 @@ impl VpnApp {
             let mut peak_ul_mbps = 0.0_f32;
             let mut recent_ul_rates = std::collections::VecDeque::new();
 
-            for _tick in 1..=40 {
+            for _tick in 1..=48 {
                 if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
                     ul_done.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = tx.send(BgMsg::SpeedDone(Err("测速已手动停止".into())));
@@ -2332,7 +2393,7 @@ impl VpnApp {
 
             let total_ul_bytes = ul_counter.load(std::sync::atomic::Ordering::Relaxed);
             let final_ul_mbps = if total_ul_bytes > 0 && peak_ul_mbps > 0.0 {
-                let avg = (total_ul_bytes as f32 * 8.0) / (3.0 * 1_000_000.0);
+                let avg = (total_ul_bytes as f32 * 8.0) / (3.6 * 1_000_000.0);
                 ((peak_ul_mbps * 0.6 + avg * 0.4) * 10.0).round() / 10.0
             } else {
                 0.0
@@ -2800,8 +2861,39 @@ impl VpnApp {
         manager.set_chain_nodes(None).await;
     }
 
+    /// 将历史配置中的 `RoutingMode::Chain` 平滑迁移为「全局代理 + 链式代理开关」（两者正交组合）。
+    fn normalize_legacy_chain_mode(config: &mut MihomoConfigOptions, supports_chain: bool) {
+        if config.routing_mode == RoutingMode::Chain {
+            if supports_chain {
+                config.routing_mode = RoutingMode::Global;
+                config.chain_proxy_enabled = true;
+            } else {
+                config.routing_mode = RoutingMode::Rule;
+                config.chain_proxy_enabled = false;
+            }
+        }
+    }
+
+    /// 将 `proxy_config.rules` 同步回 `custom_rules_text`（与 `Subscription` 原生文本），并保存应用到内核。
+    pub(crate) fn sync_rules_text_and_save(&mut self) {
+        if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
+            self.custom_rules_text = lines
+                .into_iter()
+                .map(|l| format!("- {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        } else {
+            self.custom_rules_text.clear();
+        }
+        if self.proxy_config.routing_mode == RoutingMode::Subscription {
+            self.proxy_config.subscription_rules_yaml = Some(self.custom_rules_text.clone());
+        }
+        self.save_proxy_config();
+    }
+
     /// 代理配置进 UI 状态的唯一入口。
     fn set_proxy_config(&mut self, mut config: MihomoConfigOptions) {
+        Self::normalize_legacy_chain_mode(&mut config, self.supports_chain_proxy());
         if self.custom_rules_text.trim().is_empty() {
             self.custom_rules_text = rules_editor_text_from_config(&config);
         }
@@ -3708,13 +3800,14 @@ impl VpnApp {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(data) = r.json::<MihomoConnectionsResponse>().await {
                         let mut connections = Vec::with_capacity(data.connections.len());
+                        let mut pending_socket_lookups: Vec<(usize, (bool, u16))> = Vec::new();
                         for c in data.connections {
-                            let (network, host, dest, process) = match c.metadata {
+                            let (network, host, dest, process, local_socket) = match c.metadata {
                                 Some(m) => {
-                                    let net = m.network.unwrap_or_else(|| "tcp".into());
-                                    let h = m.host.unwrap_or_default();
-                                    let dst_ip = m.destination_ip.unwrap_or_default();
-                                    let dst_port = m.destination_port.unwrap_or_default();
+                                    let net = m.network.clone().unwrap_or_else(|| "tcp".into());
+                                    let h = m.host.clone().unwrap_or_default();
+                                    let dst_ip = m.destination_ip.clone().unwrap_or_default();
+                                    let dst_port = m.destination_port.clone().unwrap_or_default();
                                     let dest = if !dst_ip.is_empty() && !dst_port.is_empty() {
                                         format!("{dst_ip}:{dst_port}")
                                     } else if !dst_port.is_empty() {
@@ -3722,11 +3815,19 @@ impl VpnApp {
                                     } else {
                                         dst_ip
                                     };
-                                    let proc =
-                                        m.process.or(m.process_path).unwrap_or_else(|| "-".into());
-                                    (net, h, dest, proc)
+                                    let proc_opt =
+                                        crate::gui::widgets::extract_connection_process_name(
+                                            m.process.as_deref(),
+                                            m.process_path.as_deref(),
+                                        );
+                                    let local_sock = if proc_opt.is_none() {
+                                        crate::gui::widgets::parse_local_source_socket(&m, &net)
+                                    } else {
+                                        None
+                                    };
+                                    (net, h, dest, proc_opt, local_sock)
                                 }
-                                None => ("tcp".into(), String::new(), String::new(), "-".into()),
+                                None => ("tcp".into(), String::new(), String::new(), None, None),
                             };
                             let rule_str = format_connection_rule(
                                 c.rule.as_deref(),
@@ -3734,18 +3835,36 @@ impl VpnApp {
                             );
                             let target_str =
                                 format_connection_target(&c.chains, c.rule_payload.as_deref());
+                            let idx = connections.len();
+                            if process.is_none() {
+                                if let Some(sock) = local_socket {
+                                    pending_socket_lookups.push((idx, sock));
+                                }
+                            }
                             connections.push(ActiveConnectionInfo {
                                 id: c.id,
                                 network,
                                 host,
                                 destination: dest,
-                                process,
+                                process: process.unwrap_or_else(|| "-".into()),
                                 rule: rule_str,
                                 target: target_str,
                                 chains: c.chains,
                                 upload: c.upload,
                                 download: c.download,
                             });
+                        }
+                        if !pending_socket_lookups.is_empty() {
+                            let queries: Vec<(bool, u16)> =
+                                pending_socket_lookups.iter().map(|(_, s)| *s).collect();
+                            let resolved = crate::platform::lookup_local_socket_processes(&queries);
+                            for (idx, sock) in pending_socket_lookups {
+                                if let Some(name) = resolved.get(&sock) {
+                                    if let Some(conn) = connections.get_mut(idx) {
+                                        conn.process = name.clone();
+                                    }
+                                }
+                            }
                         }
                         let _ = tx.send(BgMsg::TrafficSnapshot {
                             now: std::time::Instant::now(),
@@ -5340,7 +5459,6 @@ impl eframe::App for VpnApp {
                     Tab::Sources => self.ui_sources(ui),
                     Tab::Nodes => self.ui_nodes(ui),
                     Tab::Proxy => self.ui_proxy(ui),
-                    Tab::Extensions => self.ui_extensions(ui),
                     Tab::Settings => self.ui_settings(ui),
                     Tab::Api => {
                         self.tab = Tab::Settings;
@@ -7115,5 +7233,26 @@ mod port_mapping_prime_tests {
         assert!(app.ip_risk_egress.is_none());
         assert!(app.ip_risk_egress_for.is_none());
         assert!(app.ip_risk_auto_for.is_none());
+    }
+
+    #[test]
+    fn legacy_chain_routing_mode_normalizes_to_global_and_chain_switch() {
+        let mut supported_cfg = MihomoConfigOptions {
+            routing_mode: RoutingMode::Chain,
+            chain_proxy_enabled: false,
+            ..MihomoConfigOptions::default()
+        };
+        VpnApp::normalize_legacy_chain_mode(&mut supported_cfg, true);
+        assert_eq!(supported_cfg.routing_mode, RoutingMode::Global);
+        assert!(supported_cfg.chain_proxy_enabled);
+
+        let mut unsupported_cfg = MihomoConfigOptions {
+            routing_mode: RoutingMode::Chain,
+            chain_proxy_enabled: true,
+            ..MihomoConfigOptions::default()
+        };
+        VpnApp::normalize_legacy_chain_mode(&mut unsupported_cfg, false);
+        assert_eq!(unsupported_cfg.routing_mode, RoutingMode::Rule);
+        assert!(!unsupported_cfg.chain_proxy_enabled);
     }
 }

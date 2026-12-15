@@ -9,6 +9,41 @@ use eframe::egui;
 use std::sync::mpsc::TryRecvError;
 
 impl VpnApp {
+    /// 同步更新节点国家归属至 SQLite 与内存列表/快照。
+    fn sync_node_country(&mut self, node_id: &str, country: &str) {
+        let code = country.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            return;
+        }
+        let db = self.db.clone();
+        let tid = node_id.to_owned();
+        let db_code = code.clone();
+        self.rt.spawn(async move {
+            let _ = db.update_node_country(&tid, &db_code).await;
+        });
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            node.country = Some(code.clone());
+        }
+        if let Some(node) = self.proxy_nodes.iter_mut().find(|n| n.id == node_id) {
+            node.country = Some(code.clone());
+        }
+        if let Some(snap) = self
+            .selected_proxy_node_snapshot
+            .as_mut()
+            .filter(|n| n.id == node_id)
+        {
+            snap.country = Some(code.clone());
+        }
+        if let Some(snap) = self
+            .proxy_config
+            .selected_node_snapshot
+            .as_mut()
+            .filter(|n| n.id == node_id)
+        {
+            snap.country = Some(code);
+        }
+    }
+
     /// 跟踪代理进入/退出 Running 的时刻，仪表盘"运行时长"的数据源。
     pub(crate) fn note_proxy_state_transition(&mut self, new_state: ProxyState) {
         let now_running = matches!(new_state, ProxyState::Running | ProxyState::Degraded);
@@ -830,24 +865,34 @@ impl VpnApp {
                             if manual {
                                 self.status = format!("IP 检测：{}", risk.headline());
                             }
-                            // 若查验到有效的国家/地区代码，自动同步并纠正节点国家归属
-                            if !risk.country.is_empty() {
-                                let db = self.db.clone();
-                                let country = risk.country.clone();
-                                let tid = target_id.clone();
-                                self.rt.spawn(async move {
-                                    let _ = db.update_node_country(&tid, &country).await;
-                                });
-                                if let Some(node) =
-                                    self.nodes.iter_mut().find(|n| n.id == target_id)
-                                {
-                                    node.country = Some(risk.country.clone());
+                            // 入口 server 归属同步规则：
+                            // 1) Cloudflare 等 Anycast/优选 IP 的 server 注册国家恒为 US，绝不用它覆盖真实国家，
+                            //    且若历史误写成了 US 而节点名明确指向其他国家（如「日本·优选IP-25」），立即回纠；
+                            // 2) 非 CDN 节点也仅在原本缺失国家代码时补齐，避免中转入口盖掉真实出口归属。
+                            let existing = self
+                                .nodes
+                                .iter()
+                                .chain(self.proxy_nodes.iter())
+                                .find(|n| n.id == target_id)
+                                .map(|n| (n.country.clone(), n.name.clone()));
+                            if crate::ip_risk::is_anycast_cdn_org(&risk.org) {
+                                if let Some((Some(cur), name)) = existing {
+                                    if cur.eq_ignore_ascii_case("US") {
+                                        if let Some(guessed) = crate::parser::guess_country(&name) {
+                                            if !guessed.eq_ignore_ascii_case("US") {
+                                                self.sync_node_country(&target_id, &guessed);
+                                            }
+                                        }
+                                    }
                                 }
-                                if let Some(node) =
-                                    self.proxy_nodes.iter_mut().find(|n| n.id == target_id)
-                                {
-                                    node.country = Some(risk.country.clone());
-                                }
+                            } else if !risk.country.is_empty()
+                                && existing
+                                    .as_ref()
+                                    .and_then(|(c, _)| c.as_deref())
+                                    .unwrap_or("")
+                                    .is_empty()
+                            {
+                                self.sync_node_country(&target_id, &risk.country);
                             }
                             if !manual || is_active_node {
                                 self.ip_risk = Some(risk);
@@ -881,8 +926,19 @@ impl VpnApp {
                             if is_active_node {
                                 self.ip_risk_egress_pending = false;
                                 self.ip_risk_egress_error = None;
-                                self.ip_risk_egress_for = Some(node_id);
+                                self.ip_risk_egress_for = Some(node_id.clone());
                                 self.ip_risk_egress = Some(egress.clone());
+                            }
+                            // 仅当流量确实经过该节点（非直连、且未启用其他后置链式出口）时，
+                            // 用经代理实测的真实出口国家更新节点与数据库归属。
+                            let can_sync_egress_country = !egress.country.is_empty()
+                                && self.proxy_config.routing_mode
+                                    != crate::proxy::RoutingMode::Direct
+                                && (!self.proxy_config.chain_proxy_enabled
+                                    || self.proxy_config.chain_exit_node_id.as_deref()
+                                        == Some(node_id.as_str()));
+                            if can_sync_egress_country {
+                                self.sync_node_country(&node_id, &egress.country);
                             }
                             crate::startup_log(&format!(
                                 "[出口归属] 出口查到：{}",
@@ -1422,6 +1478,18 @@ impl VpnApp {
                             self.traffic_prev_sample = Some((now, upload_total, download_total));
                             self.traffic_up_total = upload_total;
                             self.traffic_down_total = download_total;
+                            let mut connections = connections;
+                            for conn in &mut connections {
+                                let p = conn.process.trim();
+                                if p.is_empty() || p == "-" {
+                                    if let Some(cached) = self.conn_process_cache.get(&conn.id) {
+                                        conn.process = cached.clone();
+                                    }
+                                } else {
+                                    self.conn_process_cache
+                                        .insert(conn.id.clone(), p.to_string());
+                                }
+                            }
                             // 规则命中：连接是每秒重复的快照，所以按"第一次见到这个连接 id"
                             // 计一次，长连接不会被反复累加。
                             for conn in &connections {
@@ -1624,11 +1692,12 @@ impl VpnApp {
                                     drec.download_rate += (delta_down as f64 / dt_val) as u64;
                                 }
 
-                                // 软件进程维度：拿不到进程名的归入「未知进程」
-                                let proc_key = if conn.process.is_empty() {
+                                // 软件进程维度：拿不到进程名或显示占位符 `-` 时归入「未知进程」
+                                let proc_trim = conn.process.trim();
+                                let proc_key = if proc_trim.is_empty() || proc_trim == "-" {
                                     "未知进程".to_string()
                                 } else {
-                                    conn.process.clone()
+                                    proc_trim.to_string()
                                 };
                                 let prec = self
                                     .process_traffic_records
@@ -1647,6 +1716,8 @@ impl VpnApp {
 
                             // 清理已经断开关闭的连接记录
                             self.conn_prev_traffic
+                                .retain(|id, _| active_conn_ids.contains(id));
+                            self.conn_process_cache
                                 .retain(|id, _| active_conn_ids.contains(id));
 
                             let down_kb = self.traffic_down_rate as f32 / 1024.0;
@@ -1886,5 +1957,75 @@ mod system_proxy_callback_tests {
         assert!(app.selected_proxy_node_id.is_none());
         assert!(runtime.child.is_none());
         drop(runtime);
+    }
+
+    #[test]
+    fn cdn_entry_ip_never_overwrites_jp_node_as_us_and_egress_heals_it() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.rx = rx;
+        app.last_service_check = std::time::Instant::now();
+        app.last_lan_ip_check = std::time::Instant::now();
+        app.proxy_config.url_test = false;
+
+        let node = crate::models::Node {
+            id: "jp-cdn-25".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "日本·优选IP-25".into(),
+            server: "104.18.1.2".into(),
+            port: 443,
+            raw: "vless://...".into(),
+            config: "{}".into(),
+            country: Some("US".into()),
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let summary = node.summary();
+        app.nodes.push(summary.clone());
+        app.proxy_nodes.push(summary);
+
+        // 1. 前端优选 IP 查出 Cloudflare US，应识别为 Anycast CDN 并依据节点名回纠为 JP，绝不保留/覆写为 US
+        let front_risk = crate::ip_risk::IpRisk {
+            ip: "104.18.1.2".into(),
+            hostname: "104.18.1.2".into(),
+            country: "US".into(),
+            org: "AS13335 Cloudflare, Inc.".into(),
+            datacenter: true,
+            public_proxy: false,
+            verdict: String::new(),
+        };
+        app.tx
+            .send(BgMsg::IpRisk("jp-cdn-25".into(), Ok(front_risk), false))
+            .unwrap();
+        app.poll_bg(&egui::Context::default());
+        assert_eq!(app.nodes[0].country.as_deref(), Some("JP"));
+        assert_eq!(app.proxy_nodes[0].country.as_deref(), Some("JP"));
+
+        // 2. 即使节点之前无国家，经代理实测真实出口后也会写入出口国家
+        app.nodes[0].country = Some("US".into());
+        app.proxy_nodes[0].country = Some("US".into());
+        let egress_risk = crate::ip_risk::IpRisk {
+            ip: "103.1.2.3".into(),
+            hostname: "出口 IP".into(),
+            country: "JP".into(),
+            org: "AS2516 KDDI CORPORATION".into(),
+            datacenter: true,
+            public_proxy: false,
+            verdict: String::new(),
+        };
+        app.tx
+            .send(BgMsg::IpEgress("jp-cdn-25".into(), Ok(egress_risk), false))
+            .unwrap();
+        app.poll_bg(&egui::Context::default());
+        assert_eq!(app.nodes[0].country.as_deref(), Some("JP"));
+        assert_eq!(app.proxy_nodes[0].country.as_deref(), Some("JP"));
     }
 }

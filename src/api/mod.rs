@@ -720,6 +720,12 @@ async fn speedtest_one(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let proxy_cfg = st.proxy_manager.config().await;
+    let chain_entry_node_id = if proxy_cfg.chain_proxy_enabled {
+        proxy_cfg.chain_entry_node_id
+    } else {
+        None
+    };
     let opts = match st.db.get_settings().await {
         Ok(s) => SpeedTestOptions {
             concurrency: 1,
@@ -736,8 +742,12 @@ async fn speedtest_one(
             tcp_ping_only: s.speedtest_tcp_ping_only,
             speedtest_url: Some(s.speedtest_url),
             kernel_preference: crate::kernel::KernelPreference::Auto,
+            chain_entry_node_id,
         },
-        Err(_) => SpeedTestOptions::default(),
+        Err(_) => SpeedTestOptions {
+            chain_entry_node_id,
+            ..SpeedTestOptions::default()
+        },
     };
     match st.speedtester.test_one(&id, opts).await {
         Ok(r) => Json(ApiResponse::ok(r)).into_response(),
@@ -759,6 +769,12 @@ async fn speedtest_all(
         Ok(s) => s,
         Err(e) => return error_resp(e),
     };
+    let proxy_cfg = st.proxy_manager.config().await;
+    let chain_entry_node_id = if proxy_cfg.chain_proxy_enabled {
+        proxy_cfg.chain_entry_node_id
+    } else {
+        None
+    };
     let ids = body.and_then(|b| b.0.ids);
     let opts = SpeedTestOptions {
         concurrency: settings.speedtest_concurrency,
@@ -775,6 +791,7 @@ async fn speedtest_all(
         tcp_ping_only: settings.speedtest_tcp_ping_only,
         speedtest_url: Some(settings.speedtest_url),
         kernel_preference: crate::kernel::KernelPreference::Auto,
+        chain_entry_node_id,
     };
     match st.speedtester.test_many(ids, opts).await {
         Ok(r) => Json(ApiResponse::ok(r)).into_response(),

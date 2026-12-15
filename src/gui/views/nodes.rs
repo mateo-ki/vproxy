@@ -43,7 +43,7 @@ impl VpnApp {
         let tr_prune_stale = crate::i18n::tr(lang, "🍂 淘汰 7 天过期失效节点");
         let tr_dedup = crate::i18n::tr(lang, "🧹 物理去重 (同 IP:Port)");
 
-        // 1. 顶部整合卡片：搜索与快速筛选（所有按钮、胶囊、下拉框与搜索框严格统一 27px 高度，与反向剔除同质化源按钮一致）
+        // 1. 顶部整合卡片：精简为「搜索+状态+主操作」与「四维筛选下拉」两行
         const TOOLBAR_BTN_H: f32 = 27.0;
         let mut page_changed = false;
         Frame::NONE
@@ -55,164 +55,62 @@ impl VpnApp {
                 ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
                 ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
 
-                // 第一行：协议与可用性状态快速筛选胶囊行（置于筛选卡片内容顶部）
-                if let Some(s) = self.stats.as_ref() {
-                    if !s.protocol_stats.is_empty() {
-                        let mut next_proto = None;
-                        let mut next_lat = None;
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
-                            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-                            let is_all =
-                                self.protocol_filter.is_empty() || self.protocol_filter == "all";
-                            if crate::gui::widgets::protocol_stat_chip(
-                                ui,
-                                "All",
-                                s.node_count,
-                                is_all,
-                            )
-                            .clicked()
-                            {
-                                next_proto = Some("".to_string());
-                            }
-
-                            for p in &s.protocol_stats {
-                                let is_active =
-                                    self.protocol_filter.eq_ignore_ascii_case(&p.protocol);
-                                if crate::gui::widgets::protocol_stat_chip(
-                                    ui,
-                                    &p.protocol,
-                                    p.count,
-                                    is_active,
-                                )
-                                .clicked()
-                                {
-                                    if is_active {
-                                        next_proto = Some("".to_string());
-                                    } else {
-                                        next_proto = Some(p.protocol.clone());
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-
-                            let is_all_lat = (self.latency_filter.is_empty()
-                                || self.latency_filter == "all")
-                                && !self.only_available_nodes;
-                            let (color_all, stroke_all) = if is_all_lat {
-                                (theme::accent_bg(), Stroke::new(1.0_f32, theme::accent()))
-                            } else {
-                                (
-                                    theme::sidebar(),
-                                    Stroke::new(1.0_f32, theme::border_subtle()),
-                                )
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("全部状态").small().strong())
-                                        .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
-                                        .fill(color_all)
-                                        .stroke(stroke_all)
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                next_lat = Some(("all".to_string(), false));
-                            }
-
-                            let is_alive =
-                                self.only_available_nodes || self.latency_filter == "alive";
-                            let (color_alive, stroke_alive) = if is_alive {
-                                (theme::accent_bg(), Stroke::new(1.0_f32, theme::accent()))
-                            } else {
-                                (
-                                    theme::sidebar(),
-                                    Stroke::new(1.0_f32, theme::border_subtle()),
-                                )
-                            };
-                            let label_alive = format!("● {tr_available_only}");
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(label_alive).small().strong())
-                                        .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
-                                        .fill(color_alive)
-                                        .stroke(stroke_alive)
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                let new_only = !self.only_available_nodes;
-                                let new_filter = if new_only {
-                                    "alive".to_string()
-                                } else {
-                                    "all".to_string()
-                                };
-                                next_lat = Some((new_filter, new_only));
-                            }
-
-                            let is_untested = self.latency_filter == "untested";
-                            let (color_untest, stroke_untest) = if is_untested {
-                                (theme::accent_bg(), Stroke::new(1.0_f32, theme::accent()))
-                            } else {
-                                (
-                                    theme::sidebar(),
-                                    Stroke::new(1.0_f32, theme::border_subtle()),
-                                )
-                            };
-                            let label_untest = format!("⚪ {tr_untested}");
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(label_untest).small().strong())
-                                        .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
-                                        .fill(color_untest)
-                                        .stroke(stroke_untest)
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                let new_filter = if is_untested {
-                                    "all".to_string()
-                                } else {
-                                    "untested".to_string()
-                                };
-                                next_lat = Some((new_filter, false));
-                            }
-                        });
-
-                        if let Some(proto) = next_proto {
-                            self.protocol_filter = proto;
-                            filter_changed = true;
-                        }
-                        if let Some((lat, only_avail)) = next_lat {
-                            self.latency_filter = lat;
-                            self.only_available_nodes = only_avail;
-                            filter_changed = true;
-                        }
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                    }
-                }
-
-                // 第二行：搜索、订阅源筛选与操作菜单组（批量测速、维护清理、导入/导出）
+                // 第 1 行：搜索框 + 状态筛选（全部 / 仅看可用 / 未测速）+ 主操作菜单（批量测速 / 维护清理 / 导入导出）
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-                    self.render_nodes_toolbar_search_and_filters(
-                        ui,
-                        &mut filter_changed,
-                        tr_search_hint,
-                        tr_sources_label,
-                        tr_all_sources,
-                        tr_source_search_hint,
-                    );
 
-                    ui.separator();
+                    self.render_nodes_search_input(ui, &mut filter_changed, tr_search_hint);
+
+                    let is_all_lat = (self.latency_filter.is_empty()
+                        || self.latency_filter == "all")
+                        && !self.only_available_nodes;
+                    let is_alive = self.only_available_nodes || self.latency_filter == "alive";
+                    let is_untested = self.latency_filter == "untested";
+                    for (active, label, next_state) in [
+                        (is_all_lat, "全部状态", ("all", false)),
+                        (
+                            is_alive,
+                            tr_available_only,
+                            (if is_alive { "all" } else { "alive" }, !is_alive),
+                        ),
+                        (
+                            is_untested,
+                            tr_untested,
+                            (if is_untested { "all" } else { "untested" }, false),
+                        ),
+                    ] {
+                        let (fill, stroke, text_col) = if active {
+                            (
+                                theme::accent_bg(),
+                                Stroke::new(1.0_f32, theme::accent()),
+                                theme::accent_strong(),
+                            )
+                        } else {
+                            (
+                                theme::page_bg(),
+                                Stroke::new(1.0_f32, theme::border()),
+                                theme::text_secondary(),
+                            )
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label).small().strong().color(text_col),
+                                )
+                                .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.latency_filter = next_state.0.to_string();
+                            self.only_available_nodes = next_state.1;
+                            filter_changed = true;
+                        }
+                    }
 
                     self.render_nodes_toolbar_actions(
                         ui,
@@ -238,22 +136,96 @@ impl VpnApp {
                 });
 
                 ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
 
-                // 第三行：地区快速筛选胶囊行 + 排序下拉 + 翻页按钮（紧随排序下拉后面）
+                // 第 2 行：协议 / 订阅源 / 地区 / 排序，统一用紧凑下拉框收口
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+
+                    // 协议筛选下拉
+                    ui.label(
+                        RichText::new("协议:")
+                            .small()
+                            .strong()
+                            .color(theme::muted()),
+                    );
+                    let proto_items: Vec<(String, String)> = self
+                        .stats
+                        .as_ref()
+                        .map(|s| {
+                            s.protocol_stats
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.protocol.clone(),
+                                        format!(
+                                            "{} ({})",
+                                            p.protocol.to_ascii_uppercase(),
+                                            p.count
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let total_nodes_label = self
+                        .stats
+                        .as_ref()
+                        .map(|s| format!("全部协议 ({})", s.node_count))
+                        .unwrap_or_else(|| "全部协议".to_string());
+                    let selected_proto_label = if self.protocol_filter.is_empty()
+                        || self.protocol_filter == "all"
+                    {
+                        total_nodes_label.clone()
+                    } else {
+                        proto_items
+                            .iter()
+                            .find(|(proto, _)| proto.eq_ignore_ascii_case(&self.protocol_filter))
+                            .map(|(_, lbl)| lbl.clone())
+                            .unwrap_or_else(|| self.protocol_filter.to_ascii_uppercase())
+                    };
+                    show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
+                        egui::ComboBox::from_id_salt("node_protocol_filter")
+                            .selected_text(RichText::new(selected_proto_label).size(13.0))
+                            .show_ui(ui, |ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                                let is_all = self.protocol_filter.is_empty()
+                                    || self.protocol_filter == "all";
+                                if ui.selectable_label(is_all, total_nodes_label).clicked()
+                                    && !is_all
+                                {
+                                    self.protocol_filter.clear();
+                                    filter_changed = true;
+                                }
+                                for (proto, lbl) in &proto_items {
+                                    let active = self.protocol_filter.eq_ignore_ascii_case(proto);
+                                    if ui.selectable_label(active, lbl).clicked() && !active {
+                                        self.protocol_filter = proto.clone();
+                                        filter_changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    // 订阅源筛选下拉
+                    self.render_nodes_source_combo(
+                        ui,
+                        &mut filter_changed,
+                        tr_sources_label,
+                        tr_all_sources,
+                        tr_source_search_hint,
+                    );
+
+                    // 地区筛选下拉
                     ui.label(
                         RichText::new("地区:")
                             .small()
                             .strong()
                             .color(theme::muted()),
                     );
-                    for (val, lbl) in [
-                        ("all", "全部"),
+                    let region_options = [
+                        ("all", "全部地区"),
                         ("HK", "香港"),
                         ("JP", "日本"),
                         ("US", "美国"),
@@ -261,17 +233,28 @@ impl VpnApp {
                         ("TW", "台湾"),
                         ("KR", "韩国"),
                         ("OTHER", "其它"),
-                    ] {
-                        let is_active = self.region_filter == val;
-                        if render_region_chip(ui, is_active, lbl).clicked() && !is_active {
-                            self.region_filter = val.to_string();
-                            filter_changed = true;
-                        }
-                    }
+                    ];
+                    let selected_region_label = region_options
+                        .iter()
+                        .find(|(val, _)| *val == self.region_filter)
+                        .map(|(_, lbl)| *lbl)
+                        .unwrap_or("全部地区");
+                    show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
+                        egui::ComboBox::from_id_salt("node_region_filter")
+                            .selected_text(RichText::new(selected_region_label).size(13.0))
+                            .show_ui(ui, |ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                                for (val, lbl) in region_options {
+                                    let active = self.region_filter == val;
+                                    if ui.selectable_label(active, lbl).clicked() && !active {
+                                        self.region_filter = val.to_string();
+                                        filter_changed = true;
+                                    }
+                                }
+                            });
+                    });
 
-                    ui.separator();
-
-                    // 排序下拉（紧随「其它」胶囊）
+                    // 排序下拉
                     ui.label(
                         RichText::new(tr_sort_label)
                             .small()
@@ -302,31 +285,10 @@ impl VpnApp {
                                 }
                             });
                     });
-
-                    ui.separator();
-
-                    // 翻页控制（紧随排序下拉后面）
-                    let pages = NodesViewModel::total_pages(self.node_total, self.page_size);
-                    if render_page_btn(ui, self.page > 1, "上一页")
-                        .on_hover_text(format!("第 {} / {} 页", self.page, pages))
-                        .clicked()
-                    {
-                        self.page = self.page.saturating_sub(1).max(1);
-                        page_changed = true;
-                    }
-                    if render_page_btn(ui, self.page < pages, "下一页")
-                        .on_hover_text(format!("第 {} / {} 页", self.page, pages))
-                        .clicked()
-                    {
-                        self.page = (self.page + 1).min(pages);
-                        page_changed = true;
-                    }
                 });
             });
         if filter_changed {
             self.page = 1;
-            self.reload_nodes();
-        } else if page_changed {
             self.reload_nodes();
         }
 
@@ -367,16 +329,45 @@ impl VpnApp {
         if let Some(action) = action {
             self.handle_node_card_action(action);
         }
+
+        // 底部分页栏（从顶部筛选区移出，避免筛选栏拥挤）
+        let pages = NodesViewModel::total_pages(self.node_total, self.page_size);
+        if pages > 1 || self.node_total > 0 {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!(
+                        "共 {} 个节点 · 第 {} / {} 页",
+                        self.node_total, self.page, pages
+                    ))
+                    .small()
+                    .color(theme::muted()),
+                );
+                if pages > 1 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if render_page_btn(ui, self.page < pages, "下一页").clicked() {
+                            self.page = (self.page + 1).min(pages);
+                            page_changed = true;
+                        }
+                        if render_page_btn(ui, self.page > 1, "上一页").clicked() {
+                            self.page = self.page.saturating_sub(1).max(1);
+                            page_changed = true;
+                        }
+                    });
+                }
+            });
+        }
+        if page_changed {
+            self.reload_nodes();
+        }
     }
 
-    pub(crate) fn render_nodes_toolbar_search_and_filters(
+    pub(crate) fn render_nodes_search_input(
         &mut self,
         ui: &mut Ui,
         filter_changed: &mut bool,
         tr_search_hint: &str,
-        tr_sources_label: &str,
-        tr_all_sources: &str,
-        tr_source_search_hint: &str,
     ) {
         const TOOLBAR_BTN_H: f32 = 27.0;
         ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
@@ -387,7 +378,7 @@ impl VpnApp {
         let search_field = ui.add(
             egui::TextEdit::singleline(&mut self.keyword)
                 .font(egui::TextStyle::Small)
-                .desired_width(140.0)
+                .desired_width(160.0)
                 .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
                 .vertical_align(egui::Align::Center)
                 .hint_text(tr_search_hint),
@@ -410,8 +401,19 @@ impl VpnApp {
             self.keyword_applied.clear();
             *filter_changed = true;
         }
+    }
 
-        ui.separator();
+    pub(crate) fn render_nodes_source_combo(
+        &mut self,
+        ui: &mut Ui,
+        filter_changed: &mut bool,
+        tr_sources_label: &str,
+        tr_all_sources: &str,
+        tr_source_search_hint: &str,
+    ) {
+        const TOOLBAR_BTN_H: f32 = 27.0;
+        ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
 
         // 订阅源下拉筛选（支持下拉模糊搜索）
         ui.label(
@@ -661,8 +663,6 @@ impl VpnApp {
             });
         }
 
-        ui.separator();
-
         // 2. 清理维护菜单
         ui.add_enabled_ui(!self.busy, |ui| {
             ui.menu_button(RichText::new(tr_maintenance).size(13.0), |ui| {
@@ -689,8 +689,6 @@ impl VpnApp {
                 *clear_all = ui.button("清空全部节点").clicked();
             });
         });
-
-        ui.separator();
 
         // 3. 导入与导出菜单
         ui.menu_button(RichText::new(tr_import_export).size(13.0), |ui| {
@@ -1093,6 +1091,7 @@ impl VpnApp {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_region_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
     let padding = Vec2::new(10.0, 6.0);
     let galley = ui.painter().layout_no_wrap(
@@ -1121,8 +1120,8 @@ pub(crate) fn render_region_chip(ui: &mut Ui, selected: bool, label: &str) -> eg
             )
         } else {
             (
-                theme::panel(),
-                Stroke::new(1.0_f32, theme::border_subtle()),
+                theme::page_bg(),
+                Stroke::new(1.0_f32, theme::border()),
                 theme::text_secondary(),
             )
         };
@@ -1186,8 +1185,8 @@ pub(crate) fn render_page_btn(ui: &mut Ui, enabled: bool, label: &str) -> egui::
             )
         } else {
             (
-                theme::panel(),
-                Stroke::new(1.0_f32, theme::border_subtle()),
+                theme::page_bg(),
+                Stroke::new(1.0_f32, theme::border()),
                 theme::text_secondary(),
             )
         };

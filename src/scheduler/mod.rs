@@ -45,6 +45,7 @@ fn refill_opts(settings: &AppSettings) -> SpeedTestOptions {
         tcp_ping_only: settings.speedtest_tcp_ping_only,
         speedtest_url: Some(settings.speedtest_url.clone()),
         kernel_preference: crate::kernel::KernelPreference::Auto,
+        chain_entry_node_id: None,
     }
 }
 
@@ -188,6 +189,7 @@ impl Scheduler {
                             tcp_ping_only: settings.speedtest_tcp_ping_only,
                             speedtest_url: Some(settings.speedtest_url.clone()),
                             kernel_preference: crate::kernel::KernelPreference::Auto,
+                            chain_entry_node_id: None,
                         };
                         match self.speedtester.test_all_sources(opts).await {
                             Ok(sum) => {

@@ -404,4 +404,69 @@ mod formatter_tests {
         assert_eq!(format_connection_target(&[], Some("PROXY")), "PROXY");
         assert_eq!(format_connection_target(&[], None), "-");
     }
+
+    #[test]
+    fn extract_process_name_ignores_dash_and_extracts_path_basename() {
+        assert_eq!(extract_connection_process_name(Some(""), None), None);
+        assert_eq!(extract_connection_process_name(Some("-"), None), None);
+        assert_eq!(
+            extract_connection_process_name(
+                Some(""),
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ),
+            Some("chrome.exe".to_string())
+        );
+        assert_eq!(
+            extract_connection_process_name(Some("/usr/bin/curl"), None),
+            Some("curl".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_local_source_socket_handles_vpcore_and_mihomo_shapes() {
+        let vpcore_meta = crate::gui::types::MihomoMetadata {
+            network: Some("tcp".into()),
+            host: None,
+            destination_ip: None,
+            destination_port: None,
+            source: Some("127.0.0.1:65268".into()),
+            source_ip: None,
+            source_port: None,
+            process: None,
+            process_path: None,
+        };
+        assert_eq!(
+            parse_local_source_socket(&vpcore_meta, "tcp"),
+            Some((false, 65268))
+        );
+
+        let mihomo_udp_meta = crate::gui::types::MihomoMetadata {
+            network: Some("udp".into()),
+            host: None,
+            destination_ip: None,
+            destination_port: None,
+            source: None,
+            source_ip: Some("::1".into()),
+            source_port: Some("5353".into()),
+            process: None,
+            process_path: None,
+        };
+        assert_eq!(
+            parse_local_source_socket(&mihomo_udp_meta, "udp"),
+            Some((true, 5353))
+        );
+
+        let lan_meta = crate::gui::types::MihomoMetadata {
+            network: Some("tcp".into()),
+            host: None,
+            destination_ip: None,
+            destination_port: None,
+            source: Some("192.168.1.50:12345".into()),
+            source_ip: None,
+            source_port: None,
+            process: None,
+            process_path: None,
+        };
+        assert_eq!(parse_local_source_socket(&lan_meta, "tcp"), None);
+    }
 }

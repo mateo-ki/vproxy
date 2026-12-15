@@ -1,17 +1,11 @@
 use crate::gui::icons::{icon_label, Icon};
 use crate::gui::theme;
-use crate::gui::widgets::{panel_frame, section_title};
+use crate::gui::widgets::panel_frame;
 use crate::gui::VpnApp;
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Ui};
 
 impl VpnApp {
     pub(crate) fn ui_proxy_port_mappings(&mut self, ui: &mut Ui) {
-        section_title(
-            ui,
-            self.tr("活动节点列表"),
-            "一节点一端口独立转发 · 外部程序调用 · 绕过全局路由",
-        );
-
         egui::ScrollArea::vertical()
             .id_salt("proxy_port_mappings_scroll")
             .auto_shrink([false, false])
@@ -21,12 +15,6 @@ impl VpnApp {
                         icon_label(ui, Icon::Plug, 16.0, theme::accent());
                         ui.label(RichText::new("活动节点列表（一节点一端口独立转发）").strong().size(15.0));
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("为指定节点绑定独立本地端口（如 127.0.0.1:10810），直连该端口的流量将绕过全局规则直接转发。")
-                            .small()
-                            .color(theme::text_secondary()),
-                    );
                     ui.add_space(10.0);
 
             // 顶部添加表单

@@ -515,25 +515,19 @@ impl VpnApp {
                         };
 
                         let exit_desc = match hit_action {
-                            RuleAction::Reject => {
-                                "命中拦截规则，已在本地阻断（未向外网发起连接）".to_string()
-                            }
+                            RuleAction::Reject => "本地拦截阻断".to_string(),
                             RuleAction::Direct => {
                                 if let Some(ms) = live_probe_rtt_ms {
-                                    format!("直接连往目标服务器（实测 {ms:.0}ms）")
+                                    format!("直连目标 · {ms:.0}ms")
                                 } else {
-                                    "直接连往目标服务器（不经过代理节点）".to_string()
+                                    "直连目标".to_string()
                                 }
                             }
                             RuleAction::Proxy => {
                                 if let Some(ms) = live_probe_rtt_ms {
-                                    format!(
-                                        "经策略组 [{group_name}] → {node_name} ({node_proto}) · 实测 {ms:.0}ms"
-                                    )
+                                    format!("[{group_name}] → {node_name} ({node_proto}) · {ms:.0}ms")
                                 } else {
-                                    format!(
-                                        "经策略组 [{group_name}] → {node_name} ({node_proto})"
-                                    )
+                                    format!("[{group_name}] → {node_name} ({node_proto})")
                                 }
                             }
                         };
@@ -577,18 +571,24 @@ impl VpnApp {
                                     ui,
                                     "1. 入站",
                                     theme::accent_strong(),
-                                    &format!("本地端口 127.0.0.1:{inbound_port} 接收 {proto} 请求 → {host}:{port}"),
+                                    &format!("127.0.0.1:{inbound_port} ({proto}) → {host}:{port}"),
                                     None,
                                     true,
                                 );
 
-                                // 2. DNS
+                                // 2. DNS（仅在存在泄露风险时内联展开建议，常规加密解析保持单行极简）
+                                let dns_inline_hint =
+                                    if dns_info.risk == TraceDnsRisk::LeakRisk {
+                                        dns_info.advice.as_deref()
+                                    } else {
+                                        None
+                                    };
                                 trace_flow_row(
                                     ui,
                                     "2. DNS",
                                     dns_color,
                                     &dns_info.trigger_reason,
-                                    dns_info.advice.as_deref(),
+                                    dns_inline_hint,
                                     true,
                                 );
 
@@ -597,7 +597,7 @@ impl VpnApp {
                                     ui,
                                     "3. 规则",
                                     action_color,
-                                    &format!("第 {hit_index} 条命中：{hit_text}（{hit_reason}）"),
+                                    &format!("#{hit_index} {hit_text}（{hit_reason}）"),
                                     None,
                                     true,
                                 );
@@ -606,9 +606,9 @@ impl VpnApp {
                                     ui.horizontal(|ui| {
                                         ui.add_space(20.0);
                                         let toggle_label = if self.route_trace_expand_rules {
-                                            format!("收起已比对规则（共 {} 条）", report.rule_records.len())
+                                            format!("收起比对明细 ({})", report.rule_records.len())
                                         } else {
-                                            format!("展开已比对规则（共 {} 条）", report.rule_records.len())
+                                            format!("比对明细 ({})", report.rule_records.len())
                                         };
                                         if ui
                                             .link(

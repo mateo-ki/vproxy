@@ -75,6 +75,8 @@ pub struct SpeedTestOptions {
     pub speedtest_url: Option<String>,
     /// 测速所偏好的内核（默认 Auto 自动按协议选最优内核）
     pub kernel_preference: crate::kernel::KernelPreference,
+    /// 链式代理开启时，作为前置中继节点 ID（为 `Some` 且非目标节点本身时，测速流量经 `前置 ➔ 目标节点` 出站）
+    pub chain_entry_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +116,7 @@ impl Default for SpeedTestOptions {
             tcp_ping_only: false,
             speedtest_url: None,
             kernel_preference: crate::kernel::KernelPreference::Auto,
+            chain_entry_node_id: None,
         }
     }
 }

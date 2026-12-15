@@ -1224,7 +1224,7 @@ impl VpnApp {
 
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 let mode_str = match self.proxy_config.mode {
-                                                    crate::proxy::types::ProxyMode::None => "直连模式",
+                                                    crate::proxy::types::ProxyMode::None => "纯端口模式",
                                                     crate::proxy::types::ProxyMode::System => "系统代理",
                                                     crate::proxy::types::ProxyMode::Tun => "TUN 模式",
                                                     crate::proxy::types::ProxyMode::Both => "系统 + TUN",
@@ -1247,26 +1247,53 @@ impl VpnApp {
                                                         self.proxy_status.state,
                                                         crate::proxy::types::ProxyState::Running | crate::proxy::types::ProxyState::Degraded
                                                     );
+                                                let chain_active = self.proxy_config.chain_proxy_enabled
+                                                    && self.supports_chain_proxy();
+                                                let chain_entry_id = if chain_active {
+                                                    self.proxy_config.chain_entry_node_id.as_deref()
+                                                } else {
+                                                    None
+                                                };
                                                 let (mode_text, mode_col, tip) = if let Some(ref node) = selected_node {
-                                                    let is_curr = self.selected_proxy_node_id.as_deref() == Some(&node.id) && is_proxy_active;
-                                                    if is_curr {
+                                                    if chain_entry_id.is_some_and(|eid| eid != node.id) {
+                                                        let entry_name = self
+                                                            .proxy_config
+                                                            .chain_entry_node_name
+                                                            .as_deref()
+                                                            .unwrap_or("前置节点");
+                                                        let is_curr_chain = self.proxy_config.chain_exit_node_id.as_deref() == Some(&node.id)
+                                                            && is_proxy_active;
+                                                        if is_curr_chain {
+                                                            (
+                                                                "当前活动链路".to_string(),
+                                                                Color32::from_rgb(0, 122, 255),
+                                                                format!("链式直测：通过当前运行中的「{entry_name} ➔ {}」链路测速", node.name),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                "链式独立测速".to_string(),
+                                                                Color32::from_rgb(99, 102, 241),
+                                                                format!("链式临时内核测速：经前置「{entry_name} ➔ {}」双跳出站，不干扰主代理", node.name),
+                                                            )
+                                                        }
+                                                    } else if self.selected_proxy_node_id.as_deref() == Some(&node.id) && is_proxy_active {
                                                         (
-                                                            "当前活动节点",
+                                                            "当前活动节点".to_string(),
                                                             Color32::from_rgb(0, 122, 255), // 醒目 Apple 蓝
-                                                            "当前代理节点：直接通过运行中代理端口出站测速",
+                                                            "当前代理节点：直接通过运行中代理端口出站测速".to_string(),
                                                         )
                                                     } else {
                                                         (
-                                                            "独立测速",
+                                                            "独立测速".to_string(),
                                                             Color32::from_rgb(16, 185, 129), // 绿色
-                                                            "独立临时内核测速：不影响且不切换当前主代理活动节点",
+                                                            "独立临时内核测速：不影响且不切换当前主代理活动节点".to_string(),
                                                         )
                                                     }
                                                 } else {
                                                     (
-                                                        "未选节点",
+                                                        "未选节点".to_string(),
                                                         theme::muted(),
-                                                        "请先点击选择测速节点",
+                                                        "请先点击选择测速节点".to_string(),
                                                     )
                                                 };
                                                 ui.label(RichText::new(mode_text).size(12.0).strong().color(mode_col))

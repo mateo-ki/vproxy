@@ -1,15 +1,13 @@
 use crate::gui::icons::{self, icon_label, Icon};
 use crate::gui::theme;
-use crate::gui::types::RulesTab;
+use crate::gui::types::{RuleDraftKind, RulesTab};
 use crate::gui::widgets::{
-    card_frame, header_cell, panel_tab, routing_mode_description, routing_mode_detail,
-    section_title,
+    card_frame, header_cell, panel_tab, primary_btn, routing_mode_description, routing_mode_detail,
+    rule_action_label, rule_matcher_parts,
 };
 use crate::gui::VpnApp;
 use crate::proxy::{
-    adblock_quic_rules, ai_service_rules, dev_mirrors_rules, game_platforms_rules,
-    mihomo_dns_poison_overrides, optimize_traffic_rules, social_telegram_rules,
-    streaming_media_rules, RoutingMode, TrafficRule,
+    mihomo_dns_poison_overrides, optimize_traffic_rules, RoutingMode, RuleAction, TrafficRule,
 };
 use eframe::egui::{self, CornerRadius, Frame, Margin, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -90,6 +88,7 @@ impl VpnApp {
         }
         self.ui_rule_import(ui.ctx());
         self.ui_rule_import_help(ui.ctx());
+        self.ui_rule_add_modal(ui.ctx());
     }
 
     fn button_small(text: &str) -> egui::Button<'_> {
@@ -539,133 +538,111 @@ impl VpnApp {
             RoutingMode::Rule | RoutingMode::Subscription
         );
 
-        // 整个面板一起滚：模式卡 + Geo 卡 + 规则卡
+        // 整个面板一起滚：精简后的单卡（顶部一行分流模式 + 下方自定义例外规则）
         egui::ScrollArea::vertical()
             .id_salt("proxy_rules_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                section_title(
-                    ui,
-                    "分流模式",
-                    routing_mode_description(self.proxy_config.routing_mode),
-                );
                 let prev_mode = self.proxy_config.routing_mode;
                 let mut mode_changed = false;
                 card_frame().show(ui, |ui| {
                     ui.add_enabled_ui(editable, |ui| {
+                        // 分流模式收口为紧凑一行：标签 + 下拉选择 + 简短说明（详情悬停可见）
                         ui.horizontal_wrapped(|ui| {
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::Rule,
-                                "智能规则",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::Subscription,
-                                "订阅规则",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::ChinaDirect,
-                                "中国大陆直连",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::GfwList,
-                                "GFW 列表代理",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::Global,
-                                "全局代理",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            if ui.selectable_value(
-                                &mut self.proxy_config.routing_mode,
-                                RoutingMode::Direct,
-                                "全部直连",
-                            ).clicked() {
-                                mode_changed = true;
-                            }
-                            let supports_chain = self.supports_chain_proxy();
-                            let active_k = self.active_or_preferred_kernel();
-                            if supports_chain {
-                                if ui.selectable_value(
-                                    &mut self.proxy_config.routing_mode,
-                                    RoutingMode::Chain,
-                                    "链式代理",
-                                ).clicked() {
-                                    mode_changed = true;
-                                }
-                            } else {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("链式代理（内核不支持）")
-                                        .selected(self.proxy_config.routing_mode == RoutingMode::Chain),
-                                )
-                                .on_disabled_hover_text(format!(
-                                    "当前内核（{}）不支持链式代理，请切换至 Mihomo / VP-Core / Meow 后使用",
-                                    active_k.display_name()
-                                ));
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(routing_mode_detail(self.proxy_config.routing_mode))
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new("分流模式")
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            );
+                            let mode_options = [
+                                (RoutingMode::Rule, "智能规则"),
+                                (RoutingMode::Subscription, "订阅规则"),
+                                (RoutingMode::ChinaDirect, "中国大陆直连"),
+                                (RoutingMode::GfwList, "GFW 列表代理"),
+                                (RoutingMode::Global, "全局代理"),
+                                (RoutingMode::Direct, "全部直连"),
+                            ];
+                            let selected_label = mode_options
+                                .iter()
+                                .find(|(m, _)| *m == self.proxy_config.routing_mode)
+                                .map(|(_, l)| *l)
+                                .unwrap_or("智能规则");
+                            egui::ComboBox::from_id_salt("rules_routing_mode_combo")
+                                .selected_text(RichText::new(selected_label).strong())
+                                .width(136.0)
+                                .show_ui(ui, |ui| {
+                                    for (m, lbl) in mode_options {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.proxy_config.routing_mode,
+                                                m,
+                                                lbl,
+                                            )
+                                            .on_hover_text(routing_mode_detail(m))
+                                            .clicked()
+                                        {
+                                            mode_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label(
+                                RichText::new(routing_mode_description(
+                                    self.proxy_config.routing_mode,
+                                ))
                                 .small()
                                 .color(theme::muted()),
-                        );
+                            )
+                            .on_hover_text(routing_mode_detail(self.proxy_config.routing_mode));
+                        });
+                        if self.proxy_config.chain_proxy_enabled
+                            && self.supports_chain_proxy()
+                            && self.proxy_config.routing_mode != RoutingMode::Direct
+                        {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("🔗 已开启主界面「链式代理」：需走代理的流量将经 前置 ➔ 后置 双跳出站")
+                                    .small()
+                                    .color(theme::accent()),
+                            );
+                        }
                     });
                     if !editable {
                         ui.label(RichText::new("正在处理配置中...").color(theme::muted()));
                     }
-                });
 
-                // 选中分流模式后自动静默保存或热切，杜绝全屏 UI 锁定与重度重绘
-                if mode_changed || self.proxy_config.routing_mode != prev_mode {
-                    let target_mode = self.proxy_config.routing_mode;
-                    if target_mode == RoutingMode::Subscription {
-                        let sid = self.proxy_config.subscription_rules_source_id.as_deref();
-                        if let Some(src) = self.sources.iter().find(|s| sid == Some(s.id.as_str())) {
-                            if let Some(ref y) = src.rules_yaml {
-                                self.custom_rules_text = y.clone();
+                    // 选中分流模式后自动静默保存或热切，杜绝全屏 UI 锁定与重度重绘
+                    if mode_changed || self.proxy_config.routing_mode != prev_mode {
+                        let target_mode = self.proxy_config.routing_mode;
+                        if target_mode == RoutingMode::Subscription {
+                            let sid = self.proxy_config.subscription_rules_source_id.as_deref();
+                            if let Some(src) = self.sources.iter().find(|s| sid == Some(s.id.as_str())) {
+                                if let Some(ref y) = src.rules_yaml {
+                                    self.custom_rules_text = y.clone();
+                                }
+                            }
+                        } else if prev_mode == RoutingMode::Subscription {
+                            if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
+                                self.custom_rules_text = lines
+                                    .into_iter()
+                                    .map(|l| format!("- {l}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                             }
                         }
-                    } else if prev_mode == RoutingMode::Subscription {
-                        if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
-                            self.custom_rules_text = lines
-                                .into_iter()
-                                .map(|l| format!("- {l}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                        if self.proxy_status.local_proxy_active() {
+                            self.hot_switch_routing_mode(target_mode);
+                        } else {
+                            self.save_proxy_config_quiet();
                         }
                     }
-                    if self.proxy_status.local_proxy_active() {
-                        self.hot_switch_routing_mode(target_mode);
-                    } else {
-                        self.save_proxy_config_quiet();
-                    }
-                }
 
-                if self.proxy_config.routing_mode == RoutingMode::Subscription {
-                    ui.add_space(8.0);
-                    card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("订阅分流规则与策略组模板选用").strong());
-                        ui.label(
-                            RichText::new("选用某个已有订阅的原生分流规则和策略组架构，节点动态注入当前全部聚合健康节点：")
-                                .small()
-                                .color(theme::muted()),
-                        );
-                        ui.add_space(6.0);
+                    if self.proxy_config.routing_mode == RoutingMode::Subscription {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("订阅分流规则与策略组模板").strong());
+                        ui.add_space(4.0);
 
                         let valid_sources: Vec<(String, String, usize, bool)> = self
                             .sources
@@ -727,7 +704,6 @@ impl VpnApp {
                                     });
                                 if selected_changed {
                                     self.proxy_config.subscription_rules_source_id = Some(current_id.clone());
-                                    // 不同的模板显示不同的规则：同步当前选用模板的规则到编辑框
                                     if let Some(src) = self.sources.iter().find(|s| s.id == current_id) {
                                         if let Some(ref y) = src.rules_yaml {
                                             self.custom_rules_text = y.clone();
@@ -770,78 +746,126 @@ impl VpnApp {
                                 });
                             }
                         }
-                    });
-                }
+                    }
 
-                if !show_custom_rules {
-                    return;
-                }
-
-                // 首次进入时，根据当前分流模式自动填入规则
-                if self.proxy_config.routing_mode == RoutingMode::Subscription {
-                    if self.custom_rules_text.trim().is_empty() {
-                        let sid = self.proxy_config.subscription_rules_source_id.as_deref();
-                        if let Some(src) = self.sources.iter().find(|s| sid == Some(s.id.as_str())) {
-                            if let Some(ref yaml) = src.rules_yaml {
-                                self.custom_rules_text = yaml.clone();
+                    if show_custom_rules {
+                        // 首次进入时，按当前分流模式确保规则文本与结构化规则同步
+                        if self.proxy_config.routing_mode == RoutingMode::Subscription {
+                            if self.custom_rules_text.trim().is_empty() {
+                                let sid = self.proxy_config.subscription_rules_source_id.as_deref();
+                                if let Some(src) = self.sources.iter().find(|s| sid == Some(s.id.as_str())) {
+                                    if let Some(ref yaml) = src.rules_yaml {
+                                        self.custom_rules_text = yaml.clone();
+                                    }
+                                }
+                            }
+                        } else if self.custom_rules_text.trim().is_empty()
+                            && !self.proxy_config.rules.is_empty()
+                        {
+                            if let Ok(lines) =
+                                crate::proxy::rule_io::export_lines(&self.proxy_config.rules)
+                            {
+                                self.custom_rules_text = lines
+                                    .into_iter()
+                                    .map(|l| format!("- {l}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                             }
                         }
-                    }
-                } else if self.custom_rules_text.trim().is_empty() && !self.proxy_config.rules.is_empty() {
-                    if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
-                        self.custom_rules_text = lines
-                            .into_iter()
-                            .map(|l| format!("- {l}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                    }
-                }
+                        if !self.rules_raw_editor
+                            && self.proxy_config.rules.is_empty()
+                            && !self.custom_rules_text.trim().is_empty()
+                        {
+                            let parsed =
+                                crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text);
+                            if !parsed.rules.is_empty() {
+                                self.proxy_config.rules = parsed.rules;
+                            }
+                        }
 
-                ui.add_space(8.0);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
 
-                // 自定义例外规则卡片：采用与分流策略组配置tab一致的卡片风格与顶部操作栏
-                Frame::NONE
-                    .fill(theme::panel())
-                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
                         let mut save_rules_clicked = false;
                         let mut auto_optimize = false;
                         let mut clear_rules = false;
+                        let total_rule_count = self.proxy_config.rules.len();
 
-                        let is_sub = self.proxy_config.routing_mode == RoutingMode::Subscription;
-                        let header_title = if is_sub {
-                            "订阅模板规则与自定义例外 (Subscription Rules)"
-                        } else {
-                            "自定义例外规则 (Custom Rules)"
-                        };
-
-                        // 固定顶部操作栏
+                        // 精简顶部操作栏：自定义例外规则 + 条数 | 紧凑表格/文本框切换 | 清空/优化(/保存)
                         ui.horizontal(|ui| {
-                            icon_label(ui, Icon::Rules, 14.0, theme::text_secondary());
                             ui.label(
-                                RichText::new(header_title)
+                                RichText::new("自定义例外规则")
                                     .strong()
                                     .color(theme::text_primary()),
                             );
+                            ui.label(
+                                RichText::new(format!("({total_rule_count} 条)"))
+                                    .small()
+                                    .color(theme::muted()),
+                            );
+                            ui.add_space(6.0);
+
+                            let mut editor_tab = self.rules_raw_editor;
+                            if ui.selectable_label(!editor_tab, "表格").clicked() {
+                                editor_tab = false;
+                            }
+                            if ui.selectable_label(editor_tab, "文本框").clicked() {
+                                editor_tab = true;
+                            }
+                            if editor_tab != self.rules_raw_editor {
+                                if editor_tab {
+                                    if !self.proxy_config.rules.is_empty() {
+                                        if let Ok(lines) = crate::proxy::rule_io::export_lines(
+                                            &self.proxy_config.rules,
+                                        ) {
+                                            self.custom_rules_text = lines
+                                                .into_iter()
+                                                .map(|l| format!("- {l}"))
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                        }
+                                    } else if self.proxy_config.routing_mode
+                                        != RoutingMode::Subscription
+                                    {
+                                        self.custom_rules_text.clear();
+                                    }
+                                    self.rules_raw_editor = true;
+                                } else {
+                                    let parsed = crate::proxy::rule_io::parse_rules_text(
+                                        &self.custom_rules_text,
+                                    );
+                                    self.proxy_config.rules = parsed.rules;
+                                    self.rules_raw_editor = false;
+                                }
+                            }
+
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        editable,
-                                        icons::button_with_icon(Icon::Check, "保存规则", theme::accent_strong()),
-                                    )
-                                    .on_hover_text("解析并保存规则，支持热重载时立即应用")
-                                    .clicked()
+                                if self.rules_raw_editor
+                                    && ui
+                                        .add_enabled(
+                                            editable,
+                                            icons::button_with_icon(
+                                                Icon::Check,
+                                                "保存",
+                                                theme::accent_strong(),
+                                            ),
+                                        )
+                                        .on_hover_text("解析并保存文本框中的规则，立即生效")
+                                        .clicked()
                                 {
                                     save_rules_clicked = true;
                                 }
                                 if ui
                                     .add_enabled(
                                         editable,
-                                        icons::button_with_icon(Icon::Lightning, "自动优化", theme::warning()),
+                                        icons::button_with_icon(
+                                            Icon::Lightning,
+                                            "自动优化",
+                                            theme::warning(),
+                                        ),
                                     )
-                                    .on_hover_text("解析规则、自动去重并按标准顺序优化排序")
+                                    .on_hover_text("自动去重并按标准优先级优化排序")
                                     .clicked()
                                 {
                                     auto_optimize = true;
@@ -849,157 +873,95 @@ impl VpnApp {
                                 if ui
                                     .add_enabled(
                                         editable,
-                                        icons::button_with_icon(Icon::Trash, "清空规则", theme::danger()),
+                                        icons::button_with_icon(
+                                            Icon::Trash,
+                                            "清空",
+                                            theme::danger(),
+                                        ),
                                     )
-                                    .on_hover_text("清空当前编辑框中的全部自定义规则")
+                                    .on_hover_text("清空全部自定义例外规则")
                                     .clicked()
                                 {
                                     clear_rules = true;
                                 }
                             });
                         });
-                        ui.add_space(4.0);
-                        let hint = if is_sub {
-                            "订阅分流规则（可在此追加自定义例外）："
-                        } else {
-                            "高优先级自定义例外规则（每行一条，支持 - 前缀与 # 注释；192.168.0.0/16 等内网已默认直连，也可在「网络设置 → 排除列表」统一配置全局绕过）："
-                        };
-                        ui.label(
-                            RichText::new(hint)
-                                .small()
-                                .color(theme::muted()),
-                        );
-                        ui.add_space(6.0);
-                        ui.separator();
                         ui.add_space(6.0);
 
-                        // 编辑框上方工具栏：常用场景分流预设下拉框 + 嗅探活动进程
-                        let mut selected_preset: Option<(&'static str, Vec<TrafficRule>)> = None;
-                        ui.horizontal(|ui| {
-                            icon_label(ui, Icon::Lightbulb, 14.0, theme::accent());
-                            ui.label(RichText::new("常用场景预设:").small().strong().color(theme::text_secondary()));
-
-                            egui::ComboBox::from_id_salt("custom_rules_preset_dropdown")
-                                .selected_text("选择预设场景以添加规则...")
-                                .width(280.0)
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_label(false, "🤖 AI 服务分流 (ChatGPT / Claude / Gemini / Copilot)").clicked() {
-                                        selected_preset = Some(("AI 服务分流", ai_service_rules()));
-                                    }
-                                    if ui.selectable_label(false, "🎬 海外主流流媒体 (YouTube / Netflix / Spotify)").clicked() {
-                                        selected_preset = Some(("海外主流流媒体", streaming_media_rules()));
-                                    }
-                                    if ui.selectable_label(false, "💬 即时通讯 (Telegram / Discord / X)").clicked() {
-                                        selected_preset = Some(("即时通讯", social_telegram_rules()));
-                                    }
-                                    if ui.selectable_label(false, "⚡ 国内开发镜像直连 (npm / 清华源 / 阿里源)").clicked() {
-                                        selected_preset = Some(("国内开发镜像直连", dev_mirrors_rules()));
-                                    }
-                                    if ui.selectable_label(false, "🎮 游戏平台直连 (Steam / Epic)").clicked() {
-                                        selected_preset = Some(("游戏平台直连", game_platforms_rules()));
-                                    }
-                                    if ui.selectable_label(false, "🛡️ 广告与 QUIC 拦截 (AdBlock / QUIC)").clicked() {
-                                        selected_preset = Some(("广告与 QUIC 拦截", adblock_quic_rules()));
-                                    }
-                                    if ui.selectable_label(false, "🎯 推荐全套分流 (局域网/国内直连 + 广告拦截 + 其余代理)").clicked() {
-                                        selected_preset = Some(("推荐全套分流", crate::proxy::recommended_traffic_rules()));
-                                    }
-                                });
-
-                            ui.menu_button("⚡ 嗅探活动进程 ▼", |ui| {
-                                ui.set_min_width(220.0);
-                                ui.label(RichText::new("当前系统运行的应用进程").strong().color(theme::text_secondary()));
-                                ui.separator();
-                                let procs = crate::platform::list_running_processes();
-                                if procs.is_empty() {
-                                    ui.label(RichText::new("未检测到活跃进程").small().color(theme::muted()));
-                                } else {
-                                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                                        for proc in procs {
-                                            if ui.button(&proc).clicked() {
-                                                let line = format!("- PROCESS-NAME,{proc},DIRECT");
-                                                if self.custom_rules_text.trim().is_empty() {
-                                                    self.custom_rules_text = line;
-                                                } else {
-                                                    if !self.custom_rules_text.ends_with('\n') {
-                                                        self.custom_rules_text.push('\n');
-                                                    }
-                                                    self.custom_rules_text.push_str(&line);
-                                                }
-                                                ui.close();
-                                            }
-                                        }
+                        if self.rules_raw_editor {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .max_height(480.0)
+                                .min_scrolled_height(300.0)
+                                .id_salt("proxy_custom_rules_editor_scroll")
+                                .show(ui, |ui| {
+                                    ui.add_enabled_ui(editable, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.custom_rules_text)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(20)
+                                                .hint_text("# 可在此处粘贴或输入自定义规则，每行一条（支持 - 前缀与 # 注释）：\n- DOMAIN-SUFFIX,openai.com,PROXY\n- IP-CIDR,192.168.0.0/16,DIRECT\n- PROCESS-NAME,chrome.exe,PROXY"),
+                                        );
                                     });
-                                }
-                            });
-                        });
-
-                        // 选中预设后，追加规则到编辑框文本末尾
-                        if let Some((name, preset_rules)) = selected_preset {
-                            let mut added_lines = Vec::new();
-                            for r in &preset_rules {
-                                if let Ok(line) = r.to_mihomo_rule() {
-                                    added_lines.push(format!("- {line}"));
-                                }
-                            }
-                            if !added_lines.is_empty() {
-                                if self.custom_rules_text.trim().is_empty() {
-                                    self.custom_rules_text = added_lines.join("\n");
-                                } else {
-                                    if !self.custom_rules_text.ends_with('\n') {
-                                        self.custom_rules_text.push('\n');
-                                    }
-                                    self.custom_rules_text.push_str(&added_lines.join("\n"));
-                                }
-                                self.status = format!("已在编辑框中追加【{name}】{} 条预设规则", added_lines.len());
-                            }
+                                });
+                        } else {
+                            self.ui_custom_rules_table(ui, editable);
                         }
 
-                        ui.add_space(6.0);
-
-                        // 多行代码文本编辑器（独立垂直滚动）
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .max_height(580.0)
-                            .min_scrolled_height(380.0)
-                            .id_salt("proxy_custom_rules_editor_scroll")
-                            .show(ui, |ui| {
-                                ui.add_enabled_ui(editable, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.custom_rules_text)
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(26)
-                                            .hint_text("# 可在此处粘贴或输入自定义规则，每行一条（支持 - 前缀与 # 注释）：\n- DOMAIN-SUFFIX,openai.com,PROXY\n- DOMAIN-KEYWORD,github,PROXY\n- IP-CIDR,192.168.0.0/16,DIRECT\n- GEOIP,CN,DIRECT\n- PROCESS-NAME,chrome.exe,PROXY"),
-                                    );
-                                });
-                            });
-
                         if auto_optimize {
-                            let import = crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text);
-                            let before = import.rules.len();
-                            let optimized = optimize_traffic_rules(&import.rules);
-                            let removed = before.saturating_sub(optimized.len());
-                            if let Ok(lines) = crate::proxy::rule_io::export_lines(&optimized) {
-                                self.custom_rules_text = lines.into_iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n");
-                            }
-                            self.status = if removed == 0 {
-                                "规则已经是最优顺序，没有发现重复项".into()
+                            if self.rules_raw_editor {
+                                let import = crate::proxy::rule_io::parse_rules_text(
+                                    &self.custom_rules_text,
+                                );
+                                let before = import.rules.len();
+                                let optimized = optimize_traffic_rules(&import.rules);
+                                let removed = before.saturating_sub(optimized.len());
+                                if let Ok(lines) = crate::proxy::rule_io::export_lines(&optimized) {
+                                    self.custom_rules_text = lines
+                                        .into_iter()
+                                        .map(|l| format!("- {l}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                }
+                                self.status = if removed == 0 {
+                                    "规则已经是最优顺序，没有发现重复项".into()
+                                } else {
+                                    format!("已自动移除 {removed} 条重复规则，点击「保存」生效")
+                                };
                             } else {
-                                format!("已自动移除 {removed} 条重复规则，点击「保存规则」生效")
-                            };
+                                let before = self.proxy_config.rules.len();
+                                let optimized = optimize_traffic_rules(&self.proxy_config.rules);
+                                let removed = before.saturating_sub(optimized.len());
+                                self.proxy_config.rules = optimized;
+                                if removed == 0 {
+                                    self.status = "规则已经是最优顺序，没有发现重复项".into();
+                                } else {
+                                    self.sync_rules_text_and_save();
+                                    self.status =
+                                        format!("已自动移除 {removed} 条重复规则并保存生效");
+                                }
+                            }
                         }
 
                         if clear_rules {
-                            self.custom_rules_text.clear();
-                            self.status = "已清空规则编辑框，点击「保存规则」生效".into();
+                            if self.rules_raw_editor {
+                                self.custom_rules_text.clear();
+                                self.status = "已清空规则编辑框，点击「保存」生效".into();
+                            } else {
+                                self.proxy_config.rules.clear();
+                                self.sync_rules_text_and_save();
+                                self.status = "已清空全部自定义规则并保存生效".into();
+                            }
                         }
 
                         if save_rules_clicked {
-                            let import = crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text);
+                            let import =
+                                crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text);
                             self.proxy_config.rules = import.rules;
                             if self.proxy_config.routing_mode == RoutingMode::Subscription {
-                                self.proxy_config.subscription_rules_yaml = Some(self.custom_rules_text.clone());
+                                self.proxy_config.subscription_rules_yaml =
+                                    Some(self.custom_rules_text.clone());
                             }
                             self.save_proxy_config();
                             if !import.unparsed.is_empty() {
@@ -1015,7 +977,12 @@ impl VpnApp {
                                 );
                             }
                         }
-                    });
+                    }
+                });
+
+                if !show_custom_rules {
+                    return;
+                }
 
                 let injected = mihomo_dns_poison_overrides()
                     .iter()
@@ -1076,6 +1043,571 @@ impl VpnApp {
             Err(error) => format!("但剪贴板复制失败：{error}"),
         });
         self.status = parts.join(" · ");
+    }
+
+    fn ui_custom_rules_table(&mut self, ui: &mut Ui, editable: bool) {
+        // 1. 过滤栏与「+ 添加规则」弹窗触发按钮合并为一行
+        let total = self.proxy_config.rules.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.rules_filter_query)
+                    .desired_width(210.0)
+                    .hint_text("过滤规则 (域名 / IP / 端口 / 进程 / 类型)…"),
+            );
+            if !self.rules_filter_query.is_empty()
+                && ui.small_button("×").on_hover_text("清除过滤词").clicked()
+            {
+                self.rules_filter_query.clear();
+            }
+            ui.add_space(4.0);
+            for (label, target) in [
+                ("全部", None),
+                ("直连", Some(RuleAction::Direct)),
+                ("代理", Some(RuleAction::Proxy)),
+                ("拒绝", Some(RuleAction::Reject)),
+            ] {
+                let active = self.rules_filter_action == target;
+                let resp = ui.selectable_label(active, label);
+                if resp.clicked() {
+                    self.rules_filter_action = target;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(editable, primary_btn("+ 添加规则"))
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Self::rule_add_modal_id(), true);
+                        d.remove::<String>(Self::rule_add_error_id());
+                    });
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 3. 按关键词与动作计算匹配索引
+        let query = self.rules_filter_query.trim().to_ascii_lowercase();
+        let action_filter = self.rules_filter_action;
+        let filtered_indices: Vec<usize> = self
+            .proxy_config
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                if let Some(target_action) = action_filter {
+                    if rule.action != target_action {
+                        return false;
+                    }
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let (kind, val) = rule_matcher_parts(&rule.matcher);
+                let act = rule.action.as_target();
+                let act_cn = rule_action_label(rule.action);
+                kind.to_ascii_lowercase().contains(&query)
+                    || val.to_ascii_lowercase().contains(&query)
+                    || act.to_ascii_lowercase().contains(&query)
+                    || act_cn.contains(&query)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let filtered_count = filtered_indices.len();
+        if !query.is_empty() || action_filter.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("筛选显示 {filtered_count} / {total} 条"))
+                        .small()
+                        .color(theme::muted()),
+                );
+                if ui.small_button("清除筛选").clicked() {
+                    self.rules_filter_query.clear();
+                    self.rules_filter_action = None;
+                }
+            });
+            ui.add_space(2.0);
+        }
+
+        // 4. 表格头部
+        const COL_IDX: f32 = 38.0;
+        const COL_KIND: f32 = 118.0;
+        const COL_ACTION: f32 = 86.0;
+        const COL_OPS: f32 = 108.0;
+
+        Frame::NONE
+            .fill(theme::page_bg())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+            .corner_radius(CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_sized(
+                        [COL_IDX, 18.0],
+                        egui::Label::new(RichText::new("#").small().strong().color(theme::muted())),
+                    );
+                    ui.add_sized(
+                        [COL_KIND, 18.0],
+                        egui::Label::new(
+                            RichText::new("类型").small().strong().color(theme::muted()),
+                        ),
+                    );
+                    let val_w = (ui.available_width() - COL_ACTION - COL_OPS - 24.0).max(80.0);
+                    ui.add_sized(
+                        [val_w, 18.0],
+                        egui::Label::new(
+                            RichText::new("匹配值")
+                                .small()
+                                .strong()
+                                .color(theme::muted()),
+                        ),
+                    );
+                    ui.add_sized(
+                        [COL_ACTION, 18.0],
+                        egui::Label::new(
+                            RichText::new("动作 (点按切换)")
+                                .small()
+                                .strong()
+                                .color(theme::muted()),
+                        ),
+                    );
+                    ui.add_sized(
+                        [COL_OPS, 18.0],
+                        egui::Label::new(
+                            RichText::new("操作").small().strong().color(theme::muted()),
+                        ),
+                    );
+                });
+            });
+
+        // 5. 表格主体（支持虚拟滚动）
+        let mut op_delete: Option<usize> = None;
+        let mut op_swap: Option<(usize, usize)> = None;
+        let mut op_cycle_action: Option<usize> = None;
+
+        Frame::NONE
+            .fill(theme::panel())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+            .corner_radius(CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 8,
+                se: 8,
+            })
+            .inner_margin(Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                if filtered_indices.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        let empty_msg = if total == 0 {
+                            "暂无自定义例外规则，可点击右上「+ 添加规则」添加"
+                        } else {
+                            "没有符合当前过滤条件的规则"
+                        };
+                        ui.label(RichText::new(empty_msg).color(theme::muted()));
+                    });
+                    ui.add_space(18.0);
+                    return;
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("custom_rules_table_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(430.0)
+                    .min_scrolled_height(240.0)
+                    .show_rows(ui, 30.0, filtered_indices.len(), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for vis_i in row_range {
+                            let idx = filtered_indices[vis_i];
+                            let rule = &self.proxy_config.rules[idx];
+                            let (kind, val) = rule_matcher_parts(&rule.matcher);
+                            let (act_text, act_fg, act_bg) = match rule.action {
+                                RuleAction::Direct => {
+                                    ("DIRECT", theme::success(), theme::success_bg())
+                                }
+                                RuleAction::Proxy => {
+                                    ("PROXY", theme::accent_strong(), theme::accent_bg())
+                                }
+                                RuleAction::Reject => {
+                                    ("REJECT", theme::danger(), theme::danger_bg())
+                                }
+                            };
+                            let zebra = if vis_i % 2 == 1 {
+                                theme::panel_hover().gamma_multiply(0.45)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+
+                            Frame::NONE
+                                .fill(zebra)
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.add_sized(
+                                            [COL_IDX, 22.0],
+                                            egui::Label::new(
+                                                RichText::new(format!("{}", idx + 1))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(theme::muted()),
+                                            ),
+                                        );
+
+                                        ui.add_sized(
+                                            [COL_KIND, 22.0],
+                                            egui::Label::new(
+                                                RichText::new(kind)
+                                                    .small()
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(theme::text_secondary()),
+                                            )
+                                            .truncate(),
+                                        );
+
+                                        let val_w =
+                                            (ui.available_width() - COL_ACTION - COL_OPS - 24.0)
+                                                .max(80.0);
+                                        let val_resp = ui
+                                            .add_sized(
+                                                [val_w, 22.0],
+                                                egui::Label::new(
+                                                    RichText::new(val)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(theme::text_primary()),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{kind},{val},{act_text}\n点击复制匹配值"
+                                            ));
+                                        if val_resp.clicked() {
+                                            ui.ctx().copy_text(val.to_string());
+                                            self.status = format!("已复制规则匹配值: {val}");
+                                        }
+
+                                        let act_btn = egui::Button::new(
+                                            RichText::new(act_text).small().strong().color(act_fg),
+                                        )
+                                        .fill(act_bg)
+                                        .stroke(Stroke::new(1.0_f32, act_fg.gamma_multiply(0.35)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(COL_ACTION - 8.0, 22.0));
+                                        if ui
+                                            .add_enabled(editable, act_btn)
+                                            .on_hover_text(
+                                                "点击在 DIRECT / PROXY / REJECT 间切换并保存",
+                                            )
+                                            .clicked()
+                                        {
+                                            op_cycle_action = Some(idx);
+                                        }
+
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(COL_OPS, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if ui
+                                                    .add_enabled(
+                                                        editable && idx > 0,
+                                                        egui::Button::new(
+                                                            RichText::new("↑").small(),
+                                                        )
+                                                        .min_size(Vec2::new(22.0, 20.0)),
+                                                    )
+                                                    .on_hover_text("上移优先级")
+                                                    .clicked()
+                                                {
+                                                    op_swap = Some((idx, idx - 1));
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        editable && idx + 1 < total,
+                                                        egui::Button::new(
+                                                            RichText::new("↓").small(),
+                                                        )
+                                                        .min_size(Vec2::new(22.0, 20.0)),
+                                                    )
+                                                    .on_hover_text("下移优先级")
+                                                    .clicked()
+                                                {
+                                                    op_swap = Some((idx, idx + 1));
+                                                }
+                                                let del_btn = egui::Button::new(
+                                                    RichText::new("删除")
+                                                        .small()
+                                                        .color(theme::danger()),
+                                                )
+                                                .fill(theme::danger_bg())
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    theme::danger().gamma_multiply(0.35),
+                                                ))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(Vec2::new(42.0, 20.0));
+                                                if ui
+                                                    .add_enabled(editable, del_btn)
+                                                    .on_hover_text("删除此规则并保存生效")
+                                                    .clicked()
+                                                {
+                                                    op_delete = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                    });
+            });
+
+        if let Some(idx) = op_cycle_action {
+            if let Some(rule) = self.proxy_config.rules.get_mut(idx) {
+                rule.action = match rule.action {
+                    RuleAction::Direct => RuleAction::Proxy,
+                    RuleAction::Proxy => RuleAction::Reject,
+                    RuleAction::Reject => RuleAction::Direct,
+                };
+                self.sync_rules_text_and_save();
+                self.status = "已切换规则动作并保存生效".to_string();
+            }
+        } else if let Some((a, b)) = op_swap {
+            if a < total && b < total {
+                self.proxy_config.rules.swap(a, b);
+                self.sync_rules_text_and_save();
+                self.status = "已调整规则优先级并保存生效".to_string();
+            }
+        } else if let Some(idx) = op_delete {
+            if idx < total {
+                let removed = self.proxy_config.rules.remove(idx);
+                let (kind, val) = rule_matcher_parts(&removed.matcher);
+                let msg = format!("已删除规则 {kind},{val} 并保存生效");
+                self.sync_rules_text_and_save();
+                self.status = msg;
+            }
+        }
+    }
+
+    fn rule_add_modal_id() -> egui::Id {
+        egui::Id::new("vproxy:rule_add_modal_open")
+    }
+
+    fn rule_add_error_id() -> egui::Id {
+        egui::Id::new("vproxy:rule_add_modal_error")
+    }
+
+    /// 添加自定义规则弹框（Order::Tooltip 悬浮在分流规则抽屉之上）。
+    fn ui_rule_add_modal(&mut self, ctx: &egui::Context) {
+        let is_open = ctx.data(|d| {
+            d.get_temp::<bool>(Self::rule_add_modal_id())
+                .unwrap_or(false)
+        });
+        if !is_open {
+            return;
+        }
+
+        let editable = !self.proxy_busy;
+        let mut window_open = true;
+        let mut cancel = false;
+        let mut submit = false;
+        let mut error_msg = ctx.data(|d| d.get_temp::<String>(Self::rule_add_error_id()));
+
+        let screen = ctx.viewport_rect();
+        egui::Area::new(egui::Id::new("rule_add_modal_backdrop"))
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                ui.set_width(screen.width());
+                ui.set_height(screen.height());
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(100));
+            });
+
+        egui::Window::new("添加自定义规则")
+            .id(egui::Id::new("vproxy:rule-add-modal"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Tooltip)
+            .default_width(440.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut window_open)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    // 1. 规则类型（使用 PopupKind::Tooltip 避免被同级 Order::Tooltip 弹窗遮挡）
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [68.0, 26.0],
+                            egui::Label::new(RichText::new("规则类型").strong()),
+                        );
+                        let kind_btn = ui.add(
+                            egui::Button::new(format!("{} ▼", self.new_rule_kind.label()))
+                                .min_size(Vec2::new(150.0, 26.0)),
+                        );
+                        egui::Popup::menu(&kind_btn)
+                            .id(egui::Id::new("vproxy:rule_add_kind_popup"))
+                            .kind(egui::PopupKind::Tooltip)
+                            .width(150.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                            .show(|ui| {
+                                for kind in RuleDraftKind::ALL {
+                                    let selected = self.new_rule_kind == kind;
+                                    if ui.selectable_label(selected, kind.label()).clicked() {
+                                        self.new_rule_kind = kind;
+                                        error_msg = None;
+                                    }
+                                }
+                            });
+                    });
+
+                    // 2. 匹配值
+                    let needs_val = self.new_rule_kind.needs_value();
+                    let placeholder = match self.new_rule_kind {
+                        RuleDraftKind::Domain => "例：api.openai.com",
+                        RuleDraftKind::DomainSuffix => "例：openai.com",
+                        RuleDraftKind::DomainKeyword => "例：google",
+                        RuleDraftKind::GeoSite => "例：cn / category-ads-all",
+                        RuleDraftKind::GeoIp => "例：CN",
+                        RuleDraftKind::IpCidr => "例：192.168.1.0/24",
+                        RuleDraftKind::DestinationPort => "例：443 或 8000-9000",
+                        RuleDraftKind::ProcessName => "例：chrome.exe",
+                        RuleDraftKind::RuleSet => "例：private",
+                        RuleDraftKind::Tcp | RuleDraftKind::Udp | RuleDraftKind::Quic => {
+                            "当前类型无需输入值"
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [68.0, 26.0],
+                            egui::Label::new(RichText::new("匹配值").strong()),
+                        );
+                        let val_resp = ui.add_enabled(
+                            needs_val,
+                            egui::TextEdit::singleline(&mut self.new_rule_value)
+                                .desired_width(ui.available_width())
+                                .hint_text(placeholder),
+                        );
+                        crate::gui::widgets::note_text_field(ui, &val_resp);
+                        if val_resp.changed() {
+                            error_msg = None;
+                        }
+                        if val_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                    });
+
+                    // 3. 路由动作（三枚直观切换按钮）
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [68.0, 26.0],
+                            egui::Label::new(RichText::new("路由动作").strong()),
+                        );
+                        for (act, accent, accent_bg) in [
+                            (RuleAction::Direct, theme::success(), theme::success_bg()),
+                            (
+                                RuleAction::Proxy,
+                                theme::accent_strong(),
+                                theme::accent_bg(),
+                            ),
+                            (RuleAction::Reject, theme::danger(), theme::danger_bg()),
+                        ] {
+                            let active = self.new_rule_action == act;
+                            let (fill, stroke, text_col) = if active {
+                                (accent_bg, Stroke::new(1.2_f32, accent), accent)
+                            } else {
+                                (
+                                    theme::page_bg(),
+                                    Stroke::new(1.0_f32, theme::border()),
+                                    theme::text_secondary(),
+                                )
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    act.as_target(),
+                                    rule_action_label(act)
+                                ))
+                                .small()
+                                .strong()
+                                .color(text_col),
+                            )
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(96.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                self.new_rule_action = act;
+                            }
+                        }
+                    });
+
+                    if let Some(ref err) = error_msg {
+                        ui.label(RichText::new(err).small().color(theme::danger()));
+                    }
+
+                    ui.separator();
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_btn("确认添加")).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if submit && editable {
+            let val = self.new_rule_value.trim();
+            if self.new_rule_kind.needs_value() && val.is_empty() {
+                error_msg = Some("请输入规则匹配值后再添加".to_string());
+            } else {
+                let new_rule = TrafficRule {
+                    matcher: self.new_rule_kind.matcher(val),
+                    action: self.new_rule_action,
+                };
+                self.proxy_config
+                    .rules
+                    .retain(|existing| existing.matcher != new_rule.matcher);
+                self.proxy_config.rules.insert(0, new_rule);
+                self.new_rule_value.clear();
+                self.sync_rules_text_and_save();
+                self.status = format!(
+                    "已添加规则并保存生效（当前共 {} 条）",
+                    self.proxy_config.rules.len()
+                );
+                window_open = false;
+                error_msg = None;
+            }
+        }
+
+        if cancel || !window_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.data_mut(|d| {
+                d.insert_temp(Self::rule_add_modal_id(), false);
+                d.remove::<String>(Self::rule_add_error_id());
+            });
+        } else {
+            ctx.data_mut(|d| {
+                if let Some(err) = error_msg {
+                    d.insert_temp(Self::rule_add_error_id(), err);
+                } else {
+                    d.remove::<String>(Self::rule_add_error_id());
+                }
+            });
+        }
     }
 }
 

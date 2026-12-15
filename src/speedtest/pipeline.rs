@@ -1,9 +1,10 @@
 use crate::db::Database;
 use crate::kernel::{
-    select_proxy_kernel, select_proxy_kernel_preference_for_node, KernelKind, KernelPreference,
+    find_kernel_executable, select_proxy_kernel, select_proxy_kernel_preference_for_node,
+    select_proxy_kernel_preference_for_node_with, KernelKind, KernelPreference,
 };
 use crate::models::{LatencyResult, Node, SpeedTestSummary, GOOGLE_PROXY_TEST_KIND};
-use crate::proxy::verify_nodes_with_kernel_progress;
+use crate::proxy::verify_nodes_with_kernel_progress_with_chain;
 use crate::proxy_probe::{ProxyProbeProgress, ProxyProbeResult};
 use crate::speedtest::dns::resolve_targets_parallel;
 use crate::speedtest::prefilter::probe_full_resolved;
@@ -112,8 +113,31 @@ pub async fn run_speedtest_pipeline(
     if cancelled.load(Ordering::Relaxed) {
         anyhow::bail!("测速任务已取消");
     }
-    // 「沿用已验证结果」：N 分钟内真验证过的节点直接不进本轮
-    let nodes = if opts.reuse_verified_minutes > 0 {
+    let chain_entry_node: Option<Node> = if let Some(ref entry_id) = opts.chain_entry_node_id {
+        match db.get_node(entry_id).await? {
+            Some(entry) => {
+                info!(
+                    entry_id = %entry.id,
+                    entry_name = %entry.name,
+                    "链式测速已启用：待测节点将经前置中继出站探测"
+                );
+                Some(entry)
+            }
+            None => {
+                tracing::warn!(
+                    entry_id = %entry_id,
+                    "链式测速前置节点不存在于数据库，本轮回退直连测速"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 「沿用已验证结果」：直连模式下 N 分钟内真验证过的节点不重复进本轮；
+    // 链式测速模式下路径经过前置中继（与直连不可混用），强制重测以匹配实时链式体验。
+    let nodes = if opts.reuse_verified_minutes > 0 && chain_entry_node.is_none() {
         let cutoff =
             chrono::Utc::now() - chrono::Duration::minutes(opts.reuse_verified_minutes as i64);
         let (pending, reused): (Vec<Node>, Vec<Node>) = nodes.into_iter().partition(|node| {
@@ -204,6 +228,8 @@ pub async fn run_speedtest_pipeline(
         let job_rx = job_rx.clone();
         let network_limit = network_limit.clone();
         let result_tx = result_tx.clone();
+        let chain_entry_id = chain_entry_node.as_ref().map(|e| e.id.clone());
+        let skip_direct_prefilter_for_chain = chain_entry_id.is_some() && !opts.tcp_ping_only;
         tasks.spawn(async move {
             loop {
                 let Some((node, addresses)) = job_rx.lock().await.recv().await else {
@@ -211,6 +237,7 @@ pub async fn run_speedtest_pipeline(
                 };
                 let result = {
                     let network_limit = network_limit.clone();
+                    let chain_entry_id = chain_entry_id.clone();
                     async {
                         let _net_permit = match network_limit.acquire_owned().await {
                             Ok(permit) => permit,
@@ -229,6 +256,25 @@ pub async fn run_speedtest_pipeline(
                                 };
                             }
                         };
+
+                        if skip_direct_prefilter_for_chain
+                            && chain_entry_id.as_deref() != Some(node.id.as_str())
+                            && node.port > 0
+                            && crate::hostutil::is_public_proxy_host(&node.server)
+                        {
+                            return LatencyResult {
+                                id: node.id,
+                                name: node.name,
+                                server: node.server,
+                                port: node.port,
+                                ok: true,
+                                latency_ms: None,
+                                download_kbps: None,
+                                latency_kernel: None,
+                                latency_test_kind: None,
+                                message: "链式测速跳过直连预筛，经前置中继握手".into(),
+                            };
+                        }
 
                         if requires_proxy_without_tcp(&node.protocol) {
                             let can_resolve =
@@ -494,10 +540,11 @@ pub async fn run_speedtest_pipeline(
     let mut result_kernels = HashMap::new();
 
     for node in actual_candidates {
-        let selected_kernel =
-            select_proxy_kernel_preference_for_node(&node, opts.kernel_preference, true, false)
-                .map(|(k, _)| k)
-                .or_else(|_| select_proxy_kernel(&node.protocol));
+        let selected_kernel = select_speedtest_kernel_for_node(
+            &node,
+            opts.kernel_preference,
+            chain_entry_node.as_ref(),
+        );
         match selected_kernel {
             Ok(KernelKind::Mihomo) => {
                 result_kernels.insert(node.id.clone(), KernelKind::Mihomo);
@@ -534,87 +581,31 @@ pub async fn run_speedtest_pipeline(
     if opts.parallel_kernels {
         let mut kernel_tasks = JoinSet::new();
         let speedtest_url = opts.speedtest_url.clone();
-        if !mihomo_nodes.is_empty() {
+        let buckets = [
+            (KernelKind::Mihomo, mihomo_nodes),
+            (KernelKind::SingBox, sing_box_nodes),
+            (KernelKind::Xray, xray_nodes),
+            (KernelKind::Meow, meow_nodes),
+            (KernelKind::VpCore, vpcore_nodes),
+        ];
+        for (kernel_kind, bucket_nodes) in buckets {
+            if bucket_nodes.is_empty() {
+                continue;
+            }
             let limit = network_limit.clone();
             let test_url = speedtest_url.clone();
+            let chain_entry = chain_entry_node.clone();
             kernel_tasks.spawn(async move {
-                verify_nodes_with_kernel_progress(
-                    KernelKind::Mihomo,
-                    mihomo_nodes,
+                verify_nodes_with_kernel_progress_with_chain(
+                    kernel_kind,
+                    bucket_nodes,
                     proxy_timeout,
                     None,
                     limit,
                     proxy_batch_size,
                     conditional_isolation,
                     test_url,
-                )
-                .await
-            });
-        }
-        if !sing_box_nodes.is_empty() {
-            let limit = network_limit.clone();
-            let test_url = speedtest_url.clone();
-            kernel_tasks.spawn(async move {
-                verify_nodes_with_kernel_progress(
-                    KernelKind::SingBox,
-                    sing_box_nodes,
-                    proxy_timeout,
-                    None,
-                    limit,
-                    proxy_batch_size,
-                    conditional_isolation,
-                    test_url,
-                )
-                .await
-            });
-        }
-        if !xray_nodes.is_empty() {
-            let limit = network_limit.clone();
-            let test_url = speedtest_url.clone();
-            kernel_tasks.spawn(async move {
-                verify_nodes_with_kernel_progress(
-                    KernelKind::Xray,
-                    xray_nodes,
-                    proxy_timeout,
-                    None,
-                    limit,
-                    proxy_batch_size,
-                    conditional_isolation,
-                    test_url,
-                )
-                .await
-            });
-        }
-        if !meow_nodes.is_empty() {
-            let limit = network_limit.clone();
-            let test_url = speedtest_url.clone();
-            kernel_tasks.spawn(async move {
-                verify_nodes_with_kernel_progress(
-                    KernelKind::Meow,
-                    meow_nodes,
-                    proxy_timeout,
-                    None,
-                    limit,
-                    proxy_batch_size,
-                    conditional_isolation,
-                    test_url,
-                )
-                .await
-            });
-        }
-        if !vpcore_nodes.is_empty() {
-            let limit = network_limit.clone();
-            let test_url = speedtest_url.clone();
-            kernel_tasks.spawn(async move {
-                verify_nodes_with_kernel_progress(
-                    KernelKind::VpCore,
-                    vpcore_nodes,
-                    proxy_timeout,
-                    None,
-                    limit,
-                    proxy_batch_size,
-                    conditional_isolation,
-                    test_url,
+                    chain_entry,
                 )
                 .await
             });
@@ -666,6 +657,7 @@ pub async fn run_speedtest_pipeline(
                 proxy_total,
                 started,
                 opts.speedtest_url.clone(),
+                chain_entry_node.clone(),
             )
             .await?;
             done_so_far += batch_results.len();
@@ -796,6 +788,65 @@ pub async fn run_speedtest_pipeline(
     })
 }
 
+/// 为测速节点选择最合适的执行内核；开启链式测速且目标非前置节点本身时，
+/// 确保选中的内核同时支持链式中继（Mihomo / VP-Core / Meow）以及前置与目标双端协议。
+fn select_speedtest_kernel_for_node(
+    node: &Node,
+    pref: KernelPreference,
+    chain_entry: Option<&Node>,
+) -> Result<KernelKind> {
+    if let Some(entry) = chain_entry.filter(|e| e.id != node.id) {
+        let entry_supported_by = |k: KernelKind| {
+            let Some(entry_pref) = (match k {
+                KernelKind::Mihomo => Some(KernelPreference::Mihomo),
+                KernelKind::Meow => Some(KernelPreference::Meow),
+                KernelKind::VpCore => Some(KernelPreference::VpCore),
+                _ => None,
+            }) else {
+                return false;
+            };
+            find_kernel_executable(k).is_some()
+                && select_proxy_kernel_preference_for_node_with(
+                    entry,
+                    entry_pref,
+                    false,
+                    false,
+                    |c| c == k,
+                )
+                .is_ok_and(|(chosen, _)| chosen == k)
+        };
+        if let Ok((k, _)) = select_proxy_kernel_preference_for_node_with(
+            node,
+            pref,
+            false,
+            false,
+            entry_supported_by,
+        ) {
+            if k.supports_chain_proxy() {
+                return Ok(k);
+            }
+        }
+        if let Ok((k, _)) = select_proxy_kernel_preference_for_node_with(
+            node,
+            KernelPreference::Auto,
+            false,
+            false,
+            entry_supported_by,
+        ) {
+            if k.supports_chain_proxy() {
+                return Ok(k);
+            }
+        }
+        return Err(anyhow::anyhow!(
+            "当前未找到同时支持链式前置与目标节点（{}）的已安装内核（需要 Mihomo / VP-Core / Meow）",
+            node.protocol
+        ));
+    }
+    select_proxy_kernel_preference_for_node(node, pref, true, false)
+        .map(|(k, _)| k)
+        .or_else(|_| select_proxy_kernel(&node.protocol))
+}
+
 /// 按测速内核偏好排定串行执行顺序：若用户明确指定了测速内核，将其置于首位先测，回退内核后置。
 fn ordered_sequential_kernels(preference: KernelPreference) -> [KernelKind; 5] {
     let mut order = [
@@ -828,6 +879,7 @@ async fn run_sequential_kernel<P>(
     proxy_total: usize,
     started: Instant,
     test_url: Option<String>,
+    chain_entry: Option<Node>,
 ) -> Result<Vec<ProxyProbeResult>>
 where
     P: Fn(SpeedTestProgress) + Send + Sync,
@@ -848,7 +900,7 @@ where
                 batch_total: proxy.batch_total,
             });
         };
-        verify_nodes_with_kernel_progress(
+        verify_nodes_with_kernel_progress_with_chain(
             kernel,
             nodes,
             proxy_timeout,
@@ -857,10 +909,11 @@ where
             proxy_batch_size,
             conditional_isolation,
             test_url,
+            chain_entry,
         )
         .await
     } else {
-        verify_nodes_with_kernel_progress(
+        verify_nodes_with_kernel_progress_with_chain(
             kernel,
             nodes,
             proxy_timeout,
@@ -869,6 +922,7 @@ where
             proxy_batch_size,
             conditional_isolation,
             test_url,
+            chain_entry,
         )
         .await
     }
@@ -978,5 +1032,62 @@ mod two_stage_tests {
                 KernelKind::VpCore,
             ]
         );
+    }
+
+    #[test]
+    fn chain_speedtest_skips_non_chain_kernels_like_xray_and_singbox() {
+        use super::select_speedtest_kernel_for_node;
+        use crate::kernel::{find_kernel_executable, KernelKind, KernelPreference};
+        use crate::models::Node;
+
+        let chain_installed = [KernelKind::Mihomo, KernelKind::VpCore, KernelKind::Meow]
+            .into_iter()
+            .any(|k| find_kernel_executable(k).is_some());
+        if !chain_installed {
+            return;
+        }
+
+        let now = chrono::Utc::now();
+        let entry = Node {
+            id: "entry".into(),
+            source_id: None,
+            protocol: "ss".into(),
+            name: "entry".into(),
+            server: "1.1.1.1".into(),
+            port: 8388,
+            raw: String::new(),
+            config: serde_json::json!({"type":"ss","server":"1.1.1.1","port":8388,"cipher":"aes-128-gcm","password":"p"}),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut target = entry.clone();
+        target.id = "target".into();
+        target.protocol = "vless".into();
+        target.config = serde_json::json!({
+            "type": "vless",
+            "server": "2.2.2.2",
+            "port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "network": "tcp"
+        });
+
+        for pref in [
+            KernelPreference::Auto,
+            KernelPreference::Xray,
+            KernelPreference::SingBox,
+        ] {
+            let chosen = select_speedtest_kernel_for_node(&target, pref, Some(&entry)).unwrap();
+            assert!(
+                chosen.supports_chain_proxy(),
+                "链式测速必须选用支持链式的内核，但 {pref:?} 选中了 {chosen:?}"
+            );
+        }
     }
 }

@@ -34,6 +34,8 @@ impl VpnApp {
         let tr_appearance = self.tr("外观");
         let tr_automation = self.tr("订阅测速");
         let tr_network = self.tr("代理守护");
+        let tr_security = self.tr("隐私安全");
+        let tr_plugins = self.tr("插件商店");
         let tr_api = self.tr("接口");
         let tr_cleanup = self.tr("清理");
         let tr_reset = self.tr("重置修改");
@@ -84,7 +86,9 @@ impl VpnApp {
                 (SettingsTab::General, Icon::Gear, tr_general),
                 (SettingsTab::Appearance, Icon::Appearance, tr_appearance),
                 (SettingsTab::Automation, Icon::Lightning, tr_automation),
-                (SettingsTab::Network, Icon::Shield, tr_network),
+                (SettingsTab::Network, Icon::Radar, tr_network),
+                (SettingsTab::Security, Icon::Shield, tr_security),
+                (SettingsTab::PluginStore, Icon::Package, tr_plugins),
                 (SettingsTab::Api, Icon::Plug, tr_api),
                 (SettingsTab::Cleanup, Icon::Trash, tr_cleanup),
             ],
@@ -114,6 +118,12 @@ impl VpnApp {
                         SettingsTab::Appearance => self.ui_settings_appearance(ui),
                         SettingsTab::Automation => self.ui_settings_automation(ui),
                         SettingsTab::Network => self.ui_settings_network(ui),
+                        SettingsTab::Security => {
+                            ui.push_id("tab_security", |ui| self.ui_proxy_security(ui));
+                        }
+                        SettingsTab::PluginStore => {
+                            ui.push_id("tab_plugin_store", |ui| self.ui_plugin_store(ui));
+                        }
                         SettingsTab::Api => self.ui_api(ui),
                         SettingsTab::Cleanup => self.ui_settings_cleanup(ui),
                     });

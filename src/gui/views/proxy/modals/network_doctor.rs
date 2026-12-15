@@ -803,6 +803,7 @@ pub async fn perform_network_repair(
 }
 
 impl VpnApp {
+    #[allow(dead_code)]
     pub(crate) fn open_network_doctor(&mut self) {
         self.show_network_doctor = true;
         self.network_doctor_message = None;
