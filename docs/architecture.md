@@ -33,8 +33,8 @@ Mihomo YAML │ sing-box JSON │ Xray JSON │ VP-Core DSL(.vp) │ Meow 配置
 | `src/proxy/compiler` | 每内核一个编译器：`mihomo` / `sing_box` / `xray` / `vp_core`（VP-DSL）/ `meow` |
 | `src/proxy/ir` | 内核无关的编译中间层（RoutingPlan / OutboundKind / TransportSpec） |
 | `src/proxy` | 进程生命周期、端口就绪与控制器端口避让、多 URL 回退探活、Geo 启动限时预备与后台代理补全热重载、全局排除列表与系统代理（含 macOS 提权回退）/TUN 严守卫 |
-| `src/speedtest`、`src/proxy_probe.rs` | TCP 预筛 + 多内核并发真实握手测速（Mihomo / VP-Core `vpcore test`）+ 单节点实测 |
-| `src/gui`、`src/api` | egui 界面（ViewModel/Action 解耦、设置/关于精简、单屏路由与 DNS 链路追踪、网络设置排除列表与 1s 实时双路日志抽屉、活动节点双向同步）与本地 HTTP API（bearer 鉴权，含 Clash 兼容接口） |
+| `src/speedtest`、`src/proxy_probe.rs` | TCP 预筛 + 多内核并发真实握手测速（Mihomo / VP-Core `vpcore test`，支持链式代理前置中继路径）+ 3.6s 单节点实测 |
+| `src/gui`、`src/api` | egui 界面（ViewModel/Action 解耦、统一分流规则与添加弹框、节点池/订阅源双行精简、进程级 socket 流量统计排行、单屏路由追踪、底部上拉出站模式与端口映射抽屉）与本地 HTTP API（bearer 鉴权，含 Clash 兼容接口） |
 | `src/db` | 主库 `vproxy.db` + 按源分片的 `data/subscriptions/*.db`（含选中节点完整快照持久化和刷新/清理防误删保护） |
 
 ## 3. 协议支持矩阵

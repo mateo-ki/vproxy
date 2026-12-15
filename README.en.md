@@ -24,8 +24,8 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 - Native `warp://native` source collector for direct Cloudflare WARP MASQUE device registration
 
 ### ⚡ Verification & Health
-- TCP pre-screening followed by authentic kernel-level HTTP 204 latency benchmarking (supporting Mihomo controller & VP-Core native concurrent probe), with multi-URL fallback probing during startup and health recovery
-- Optional single-node real download/upload throughput probing (strictly authentic measurements, zero synthetic estimates)
+- TCP pre-screening followed by authentic kernel-level HTTP 204 latency benchmarking (supporting Mihomo controller & VP-Core native concurrent probe), with multi-URL fallback probing during startup and health recovery, **routing both batch & single-node speedtests through the configured chain entry relay when chain proxy is enabled**
+- Optional single-node real 3.6s download/upload throughput probing (strictly authentic measurements, zero synthetic estimates), plus Anycast-CDN-aware egress IP country calibration (so Cloudflare/preferred-IP nodes resolve to their real exit region)
 - 24-hour health timeline graphs based on true connectivity measurements
 - Automatic failover history and logging
 
@@ -46,7 +46,7 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 - Full import/export support for Clash rules, JSON arrays, and Clash Verge snippets
 
 ### 🎨 User Interface & Internationalization (i18n)
-- Minimalist grouped-card **Settings** (with compact cleanup links/icons) and **About** pages (stable release check, independent release history rollback & download state, one-click diagnostics summary copy, collapsible local paths)
+- Streamlined **Settings** (incorporating Privacy/Security and Plugin Store), **About**, unified single-card Rules modal with table/raw-text tabs and pop-out rule editor, compact two-row Node Pool / Sources toolbars, Windows socket-level process attribution for Software Traffic rankings, and dashboard bottom-bar column alignment with pop-up outbound mode selector
 - Multilingual interface supporting **English**, **Simplified Chinese**, **Traditional Chinese**, and **Japanese**
 - Auto-detects system locale (`LANG` / `LC_*`) and falls back to English in non-Chinese environments
 - 5 curated color themes + dark mode toggle
