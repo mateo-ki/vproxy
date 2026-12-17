@@ -846,9 +846,13 @@ impl VpnApp {
             });
 
         let ctx = ctx.clone();
-        // 分流策略组抽屉宽度调整为 70% 屏幕宽度
-        let width = (ctx.viewport_rect().width() * 0.70).clamp(560.0, 1400.0);
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let screen = ctx.viewport_rect();
+        if is_minimized || screen.width() < 80.0 || screen.height() < 80.0 {
+            return;
+        }
+        // 分流策略组抽屉宽度调整为 70% 屏幕宽度
+        let width = (screen.width() * 0.70).clamp(560.0, 1400.0);
         let is_selector = matches!(group.kind.to_lowercase().as_str(), "select" | "selector");
         let active_mode = self.group_scheduling.get(&group.name).cloned();
         let proxy_up = matches!(
@@ -1701,7 +1705,11 @@ impl VpnApp {
         };
 
         let ctx = ctx.clone();
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let screen = ctx.viewport_rect();
+        if is_minimized || screen.width() < 80.0 || screen.height() < 80.0 {
+            return;
+        }
         // 抽屉宽度根据内容自适应：优雅贴边，宽度适中不遮挡大屏
         let width = match drawer {
             DashboardDrawer::Connections => (screen.width() * 0.72).clamp(760.0, 1400.0),
@@ -1713,12 +1721,16 @@ impl VpnApp {
             DashboardDrawer::PortMappings => (screen.width() * 0.60).clamp(600.0, 1040.0),
             DashboardDrawer::Kernels => (screen.width() * 0.52).clamp(520.0, 780.0),
         }
-        .min(screen.width() - 40.0);
+        .min((screen.width() - 40.0).max(280.0));
 
         let mut close = false;
 
-        // 监听 Escape 键快速关闭抽屉（若当前有快捷规则弹窗打开，优先让给弹窗处理关闭）
-        if self.quick_rule_modal.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // 监听 Escape 键快速关闭抽屉（若当前有顶层弹窗打开，优先让给弹窗处理关闭）
+        if self.quick_rule_modal.is_none()
+            && !self.is_rule_add_modal_open(&ctx)
+            && !self.show_rule_import
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             close = true;
         }
 

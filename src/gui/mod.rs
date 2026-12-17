@@ -371,6 +371,9 @@ pub struct VpnApp {
     /// 服务连通性检测结果（Google/YouTube/GitHub/ChatGPT 经当前代理实测）。
     pub(crate) service_checks: Option<Vec<types::ServiceCheck>>,
     pub(crate) service_checks_running: bool,
+    pub(crate) service_check_seq: u64,
+    pub(crate) kernel_member_switching: bool,
+    pub(crate) kernel_member_switch_seq: u64,
     /// 用户最近点击打开外部浏览器的服务项及时间戳（用于界面即时高亮反馈，消除迟钝感）
     pub(crate) last_opened_service: Option<(&'static str, std::time::Instant)>,
     /// 本轮检测的发起时刻：超过 35 秒没回结果就允许重新发起（自愈，避免永久"检测中"）。
@@ -406,6 +409,11 @@ pub struct VpnApp {
     /// 未启动代理时在抽屉里记住的调度选择（组名, 成员），进入 Running 后自动应用。
     pub(crate) pending_group_pick: Option<(String, String)>,
     pub(crate) active_connections: Vec<ActiveConnectionInfo>,
+    /// 最近刚断开且未命中专属规则 (MATCH/FINAL) 的连接记录，便于事后一键补规则
+    pub(crate) recent_unmatched_connections:
+        std::collections::VecDeque<crate::gui::types::RecentUnmatchedConnection>,
+    /// 添加新规则后待清理的旧兜底 (MATCH) 连接匹配器（等内核配置热重载成功后再断开旧连接）
+    pub(crate) pending_rule_conn_prune: Vec<crate::proxy::RuleMatcher>,
     /// 节点流量统计记录：node_name -> NodeTrafficRecord
     pub(crate) node_traffic_records:
         std::collections::HashMap<String, crate::gui::types::NodeTrafficRecord>,
@@ -724,6 +732,9 @@ impl VpnApp {
             proxy_started_at: None,
             service_checks: None,
             service_checks_running: false,
+            service_check_seq: 0,
+            kernel_member_switching: false,
+            kernel_member_switch_seq: 0,
             last_opened_service: None,
             service_check_started: None,
             // 置成"已过期"，首帧就立即开始第一轮服务连通性检测
@@ -923,6 +934,8 @@ impl VpnApp {
             traffic_down_total: 0,
             traffic_history: VecDeque::with_capacity(160),
             active_connections: Vec::new(),
+            recent_unmatched_connections: std::collections::VecDeque::with_capacity(64),
+            pending_rule_conn_prune: Vec::new(),
             node_traffic_records: std::collections::HashMap::new(),
             domain_traffic_records: std::collections::HashMap::new(),
             process_traffic_records: std::collections::HashMap::new(),
@@ -1297,9 +1310,23 @@ impl VpnApp {
         }
     }
 
+    /// 切换节点/状态变更时复位服务状态卡片，作废旧一代未回传探测并丢弃旧代理连接池，
+    /// 等内核切换真正完成后再由回调发起新一轮实测。
+    pub(crate) fn reset_service_checks_for_switch(&mut self) {
+        self.service_check_seq = self.service_check_seq.wrapping_add(1);
+        self.service_checks = None;
+        self.service_checks_running = false;
+        self.service_check_started = None;
+        self.service_check_client = None;
+    }
+
     /// 经当前代理实测 Google/YouTube/GitHub/ChatGPT 的连通性与延迟。
-    /// 代理运行中每 60 秒自动刷新一次；进入 Running 后立即跑一轮。
+    /// 代理运行中每 60 秒自动刷新一次；进入 Running 或完成节点切换后触发。
     pub(crate) fn maybe_check_services(&mut self) {
+        // 正在切换节点 / 重载配置期间禁止抢跑探测，否则请求打到半重启的内核必然全超时。
+        if self.switching_node_id.is_some() || self.kernel_member_switching || self.proxy_busy {
+            return;
+        }
         // 上一轮 15 秒还没回结果就视为丢失，允许重新发起（自愈，避免永久"检测中"；
         // 一轮是四站并行、单站 3s 超时，正常 3 秒内必回）
         if self.service_checks_running {
@@ -1323,6 +1350,7 @@ impl VpnApp {
         );
         let proxy_port = self.proxy_status.mixed_port;
         let tx = self.tx.clone();
+        let seq = self.service_check_seq;
         let client = self.service_check_client(use_proxy, proxy_port);
 
         let probe_target: Option<(&'static str, &'static str)> = match target_name {
@@ -1336,10 +1364,13 @@ impl VpnApp {
         if let Some((name, url)) = probe_target {
             self.rt.spawn(async move {
                 let ms = Self::probe_service_site(client, url).await;
-                let _ = tx.send(BgMsg::SingleServiceCheck(crate::gui::types::ServiceCheck {
-                    name,
-                    latency_ms: ms,
-                }));
+                let _ = tx.send(BgMsg::SingleServiceCheck {
+                    seq,
+                    check: crate::gui::types::ServiceCheck {
+                        name,
+                        latency_ms: ms,
+                    },
+                });
             });
         }
     }
@@ -1356,6 +1387,8 @@ impl VpnApp {
         self.last_service_check = std::time::Instant::now();
         self.service_checks_running = true;
         self.service_check_started = Some(std::time::Instant::now());
+        self.service_check_seq = self.service_check_seq.wrapping_add(1);
+        let seq = self.service_check_seq;
 
         // 代理运行 → 经代理实测；未运行 → 直连实测（也能看出裸网是否可达）
         let use_proxy = matches!(
@@ -1364,7 +1397,7 @@ impl VpnApp {
         );
         let proxy_port = self.proxy_status.mixed_port;
         let tx = self.tx.clone();
-        // 共享 Client：按 (是否经代理, 端口) 缓存，探测节奏 60s 一次不再各自新建
+        // 共享 Client：禁用空闲 keep-alive 复用（pool_max_idle_per_host(0)），按节点切换隔离连接
         let client = self.service_check_client(use_proxy, proxy_port);
         self.rt.spawn(async move {
             let sites: [(&'static str, &'static str); 4] = [
@@ -1384,7 +1417,10 @@ impl VpnApp {
                         name,
                         latency_ms: ms,
                     };
-                    let _ = tx_c.send(BgMsg::SingleServiceCheck(check.clone()));
+                    let _ = tx_c.send(BgMsg::SingleServiceCheck {
+                        seq,
+                        check: check.clone(),
+                    });
                     check
                 }));
             }
@@ -1395,7 +1431,7 @@ impl VpnApp {
                     results.push(res);
                 }
             }
-            let _ = tx.send(BgMsg::ServiceChecks(results));
+            let _ = tx.send(BgMsg::ServiceChecks { seq, results });
         });
     }
 
@@ -2488,9 +2524,9 @@ impl VpnApp {
     }
 
     pub(crate) fn switch_proxy_node(&mut self, id: String, name: String, reason: &str) {
-        // 出口变化：服务连通性立即重测（先清掉旧结果，卡片转入"检测中"）
-        self.last_service_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
-        self.service_checks = None;
+        // 出口即将变化：先清掉旧结果和旧连接池并作废在途探测；
+        // 等内核切换完成后再发新一轮检测，避免切换期间抢跑全超时。
+        self.reset_service_checks_for_switch();
         let from_id = self.selected_proxy_node_id.clone();
         let from_name = self.selected_proxy_node_name.clone();
         if from_id.as_deref() != Some(id.as_str()) {
@@ -3766,7 +3802,9 @@ impl VpnApp {
         }
         let mut builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
-            .connect_timeout(std::time::Duration::from_secs(2));
+            .connect_timeout(std::time::Duration::from_secs(2))
+            // 禁止复用空闲 keep-alive 连接，防止切换节点或重启内核后复用旧出口隧道导致假超时
+            .pool_max_idle_per_host(0);
         if use_proxy {
             builder = builder.proxy(
                 reqwest::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
@@ -3978,9 +4016,11 @@ impl VpnApp {
                 }
             }
         }
-        // 出口变化：服务连通性立即重测（先清掉旧结果，卡片转入"检测中"）
-        self.last_service_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
-        self.service_checks = None;
+        // 出口即将变化：先清掉旧结果与连接池；等 PUT 请求真正完成后再发起新一轮服务检测。
+        self.reset_service_checks_for_switch();
+        self.kernel_member_switching = true;
+        self.kernel_member_switch_seq = self.kernel_member_switch_seq.wrapping_add(1);
+        let switch_seq = self.kernel_member_switch_seq;
         let port = self.proxy_status.controller_port;
         let secret = self.proxy_status.controller_secret.clone();
         let tx = self.tx.clone();
@@ -4015,9 +4055,9 @@ impl VpnApp {
                 }
                 Err(error) => Err(error.to_string()),
             };
-            let _ = tx.send(BgMsg::OpDone {
+            let _ = tx.send(BgMsg::KernelGroupSwitched {
+                seq: switch_seq,
                 result: result.map(|_| format!("已切换 {group} → {target}")),
-                unlock: false,
             });
         });
     }
@@ -4077,6 +4117,50 @@ impl VpnApp {
             .send()
             .await;
             let _ = tx.send(BgMsg::ConnectionClosed(id));
+        });
+    }
+
+    /// 规则热重载成功后，静默关闭内核中已被新规则覆盖但仍挂在 MATCH 下的旧长连接，
+    /// 避免旧连接继续留在「未匹配规则」列表并让新流量立即按新规则重连。
+    pub(crate) fn close_stale_unmatched_connections(
+        &mut self,
+        matchers: &[crate::proxy::RuleMatcher],
+    ) {
+        if matchers.is_empty() || !self.proxy_status.kernel_serving() {
+            return;
+        }
+        let mut stale_ids = Vec::new();
+        for c in &self.active_connections {
+            if crate::gui::views::proxy::connections::is_unmatched_rule(&c.rule)
+                && matchers.iter().any(|m| {
+                    crate::gui::views::proxy::connections::connection_matches_rule_matcher(c, m)
+                })
+            {
+                stale_ids.push(c.id.clone());
+            }
+        }
+        if stale_ids.is_empty() {
+            return;
+        }
+        let id_set: std::collections::HashSet<&str> =
+            stale_ids.iter().map(|s| s.as_str()).collect();
+        self.active_connections
+            .retain(|c| !id_set.contains(c.id.as_str()));
+
+        let port = self.proxy_status.controller_port;
+        let secret = self.proxy_status.controller_secret.clone();
+        let Some(client) = self.controller_client(port) else {
+            return;
+        };
+        self.rt.spawn(async move {
+            for id in stale_ids {
+                let _ = crate::proxy::with_controller_auth(
+                    client.delete(format!("http://127.0.0.1:{port}/connections/{id}")),
+                    &secret,
+                )
+                .send()
+                .await;
+            }
         });
     }
 
@@ -5490,6 +5574,7 @@ impl eframe::App for VpnApp {
         self.render_group_drawer(ctx);
         self.ui_detail(ctx);
         self.ui_quick_rule_modal(ctx);
+        self.ui_rule_add_modal(ctx);
 
         // Ctrl+V 走的是这里，不是 Key 事件：egui-winit 一认出粘贴组合就把它换成
         // `Event::Paste(剪贴板内容)`，然后**直接 return，不再发 `Event::Key{V}`**

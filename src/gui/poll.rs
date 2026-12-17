@@ -64,7 +64,8 @@ impl VpnApp {
                     self.save_proxy_config_quiet();
                 }
             }
-            // 刚跑起来就先测一轮服务连通性（把上次检测时间回拨到刚好"过期"）
+            // 刚跑起来就清掉旧连接池并立刻测一轮服务连通性
+            self.reset_service_checks_for_switch();
             self.last_service_check =
                 std::time::Instant::now() - std::time::Duration::from_secs(61);
             // 启动代理立刻静默检测出口 IP 归属（机房/住宅标签马上有真实数据，不弹窗）
@@ -81,6 +82,7 @@ impl VpnApp {
         } else if matches!(new_state, ProxyState::Stopped | ProxyState::Failed) {
             self.proxy_started_at = None;
             self.pending_group_pick = None;
+            self.kernel_member_switching = false;
         }
     }
 
@@ -1228,11 +1230,16 @@ impl VpnApp {
                                 self.proxy_status.routing_mode = mode;
                                 self.status = message;
                                 self.refresh_egress_silently();
+                                self.reset_service_checks_for_switch();
+                                self.check_services_now();
                             } else {
                                 self.status = message;
                             }
                         }
-                        BgMsg::SingleServiceCheck(check) => {
+                        BgMsg::SingleServiceCheck { seq, check } => {
+                            if seq != self.service_check_seq {
+                                continue;
+                            }
                             let checks = self.service_checks.get_or_insert_with(Vec::new);
                             if let Some(existing) = checks.iter_mut().find(|c| c.name == check.name)
                             {
@@ -1241,9 +1248,24 @@ impl VpnApp {
                                 checks.push(check);
                             }
                         }
-                        BgMsg::ServiceChecks(results) => {
+                        BgMsg::ServiceChecks { seq, results } => {
+                            if seq != self.service_check_seq {
+                                continue;
+                            }
                             self.service_checks = Some(results);
                             self.service_checks_running = false;
+                        }
+                        BgMsg::KernelGroupSwitched { seq, result } => {
+                            if seq != self.kernel_member_switch_seq {
+                                continue;
+                            }
+                            self.kernel_member_switching = false;
+                            match result {
+                                Ok(msg) => self.status = msg,
+                                Err(error) => self.status = error,
+                            }
+                            self.service_check_client = None;
+                            self.check_services_now();
                         }
                         BgMsg::ProxyConfig { baseline, result } => {
                             if baseline
@@ -1270,6 +1292,15 @@ impl VpnApp {
                                         ))
                                         .into();
                                     self.set_proxy_config(saved.config);
+                                    let pending_matchers =
+                                        std::mem::take(&mut self.pending_rule_conn_prune);
+                                    if saved.applied
+                                        && crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
+                                            self.proxy_config.routing_mode,
+                                        )
+                                    {
+                                        self.close_stale_unmatched_connections(&pending_matchers);
+                                    }
                                     // 模式开关（系统代理/TUN）在保存期间登记的待应用变更：
                                     // busy 已清、配置已落库，此时才能真正走热切换/重启。
                                     // 关键：有模式变更待执行时，绝不能在此处提前调用 reload_proxy，
@@ -1282,6 +1313,7 @@ impl VpnApp {
                                 }
                                 Err(error) => {
                                     self.pending_mode_apply = None;
+                                    self.pending_rule_conn_prune.clear();
                                     self.status = format!("保存代理配置失败: {error:#}");
                                 }
                             }
@@ -1410,6 +1442,8 @@ impl VpnApp {
                                 self.reload_proxy();
                                 self.reload_proxy_nodes();
                                 self.check_failover();
+                                self.service_check_client = None;
+                                self.check_services_now();
                             }
                         }
                         BgMsg::RemoteApiCheck(result) => {
@@ -1557,6 +1591,22 @@ impl VpnApp {
                             {
                                 self.flush_rule_hits();
                             }
+                            let closed_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                            let covered_rules: &[crate::proxy::TrafficRule] =
+                                if crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
+                                    self.proxy_config.routing_mode,
+                                ) {
+                                    &self.proxy_config.rules
+                                } else {
+                                    &[]
+                                };
+                            crate::gui::views::proxy::connections::record_closed_unmatched_connections(
+                                &mut self.recent_unmatched_connections,
+                                &self.active_connections,
+                                &connections,
+                                &closed_now,
+                                covered_rules,
+                            );
                             self.active_connections = connections;
 
                             // 节点流量统计：增量累加与瞬时速率计算
@@ -2027,5 +2077,65 @@ mod system_proxy_callback_tests {
         app.poll_bg(&egui::Context::default());
         assert_eq!(app.nodes[0].country.as_deref(), Some("JP"));
         assert_eq!(app.proxy_nodes[0].country.as_deref(), Some("JP"));
+    }
+
+    #[test]
+    fn switching_node_defers_service_checks_and_drops_stale_probe_seq() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.rx = rx;
+        app.last_service_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        app.last_lan_ip_check = std::time::Instant::now();
+
+        let seq_before_switch = app.service_check_seq;
+        app.switching_node_id = Some("node-2".into());
+        app.reset_service_checks_for_switch();
+        assert_ne!(app.service_check_seq, seq_before_switch);
+        assert!(app.service_checks.is_none());
+
+        // 切换尚未完成时，maybe_check_services 不允许抢跑探测
+        app.maybe_check_services();
+        assert!(!app.service_checks_running);
+
+        // 旧一代超时结果回传必须被丢弃，不能污染切换后的状态卡片
+        app.tx
+            .send(BgMsg::ServiceChecks {
+                seq: seq_before_switch,
+                results: vec![crate::gui::types::ServiceCheck {
+                    name: "Google",
+                    latency_ms: None,
+                }],
+            })
+            .unwrap();
+        app.poll_bg(&egui::Context::default());
+        assert!(app.service_checks.is_none());
+
+        // 策略组成员热切换期间同样禁止抢跑，只有匹配当前 seq 的 KernelGroupSwitched 才解除并重测
+        app.switching_node_id = None;
+        app.kernel_member_switching = true;
+        app.kernel_member_switch_seq = 5;
+        app.maybe_check_services();
+        assert!(!app.service_checks_running);
+
+        app.tx
+            .send(BgMsg::KernelGroupSwitched {
+                seq: 4,
+                result: Ok("stale".into()),
+            })
+            .unwrap();
+        app.poll_bg(&egui::Context::default());
+        assert!(app.kernel_member_switching);
+
+        app.tx
+            .send(BgMsg::KernelGroupSwitched {
+                seq: 5,
+                result: Ok("已切换 PROXY → 日本-1".into()),
+            })
+            .unwrap();
+        app.poll_bg(&egui::Context::default());
+        assert!(!app.kernel_member_switching);
+        assert!(app.service_checks_running);
+        assert_eq!(app.status, "已切换 PROXY → 日本-1");
     }
 }

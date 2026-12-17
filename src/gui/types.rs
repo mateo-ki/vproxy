@@ -496,9 +496,20 @@ pub enum BgMsg {
     /// 落库后的出口健康：最近 24 小时的实测 + 当前连续失败次数。
     EgressHealth(Vec<crate::db::telemetry::HealthRow>, i64),
     /// 服务连通性检测结果（Google/YouTube/GitHub/ChatGPT 经当前代理实测）。
-    ServiceChecks(Vec<ServiceCheck>),
+    ServiceChecks {
+        seq: u64,
+        results: Vec<ServiceCheck>,
+    },
     /// 单项服务连通性实测即时回传（流式更新，哪一项先测完立即刷新哪一项）。
-    SingleServiceCheck(ServiceCheck),
+    SingleServiceCheck {
+        seq: u64,
+        check: ServiceCheck,
+    },
+    /// 内核策略组成员热切换（PUT /proxies/{group}）完成。
+    KernelGroupSwitched {
+        seq: u64,
+        result: Result<String, String>,
+    },
     /// 出口切换历史：最近的若干条 + 今天换了几次 + 库里还留着多少条。
     #[allow(dead_code)]
     EgressSwitches(Vec<crate::db::telemetry::SwitchRow>, i64, i64),
@@ -683,6 +694,13 @@ pub struct ActiveConnectionInfo {
     pub chains: Vec<String>,
     pub upload: u64,
     pub download: u64,
+}
+
+/// 最近已断开但曾命中兜底 (MATCH/FINAL) 的连接，用于事后在「未匹配规则」视图中补充规则。
+#[derive(Debug, Clone)]
+pub struct RecentUnmatchedConnection {
+    pub info: ActiveConnectionInfo,
+    pub last_seen: String,
 }
 
 #[derive(Debug, Clone, Default)]

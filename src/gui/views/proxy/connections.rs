@@ -2,6 +2,7 @@ use crate::gui::icons::{icon_label, Icon};
 use crate::gui::theme;
 use crate::gui::types::{
     ActiveConnectionInfo, ConnectionsTab, DnsRecord, QuickRuleModalState, QuickRuleType,
+    RecentUnmatchedConnection,
 };
 use crate::gui::widgets::{
     card_frame, danger_btn, format_bytes, header_cell, macos_segmented_tabs, panel_frame,
@@ -12,13 +13,182 @@ use crate::proxy::DnsEnhancedMode;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
 /// 判断一条规则是否属于兜底规则 (MATCH / FINAL) - 零堆内存分配
-fn is_unmatched_rule(rule: &str) -> bool {
+pub(crate) fn is_unmatched_rule(rule: &str) -> bool {
     let r = rule.trim();
     if r.is_empty() {
         return true;
     }
     let b = r.as_bytes();
     b.len() >= 5 && (b[..5].eq_ignore_ascii_case(b"MATCH") || b[..5].eq_ignore_ascii_case(b"FINAL"))
+}
+
+const MAX_RECENT_UNMATCHED: usize = 150;
+
+fn unmatched_dedup_key(c: &ActiveConnectionInfo) -> (String, String) {
+    let host = c.host.trim();
+    let target = if !host.is_empty() {
+        host.to_ascii_lowercase()
+    } else {
+        let ip = extract_ip_from_dest(&c.destination);
+        if !ip.is_empty() {
+            ip.to_ascii_lowercase()
+        } else {
+            c.id.clone()
+        }
+    };
+    (target, c.process.trim().to_ascii_lowercase())
+}
+
+/// 将本轮快照里刚刚断开且曾命中兜底 (MATCH/FINAL) 的连接记入历史环形队列，按目标+进程去重并置顶。
+/// 若该连接已经被 `covered_rules` 中的现有用户规则覆盖，则不再回写进历史未匹配列表。
+pub(crate) fn record_closed_unmatched_connections(
+    recent: &mut std::collections::VecDeque<RecentUnmatchedConnection>,
+    previous: &[ActiveConnectionInfo],
+    current: &[ActiveConnectionInfo],
+    now_str: &str,
+    covered_rules: &[crate::proxy::TrafficRule],
+) {
+    let current_ids: std::collections::HashSet<&str> =
+        current.iter().map(|c| c.id.as_str()).collect();
+    for prev in previous {
+        if current_ids.contains(prev.id.as_str())
+            || !is_unmatched_rule(&prev.rule)
+            || covered_rules
+                .iter()
+                .any(|r| connection_matches_rule_matcher(prev, &r.matcher))
+        {
+            continue;
+        }
+        let key = unmatched_dedup_key(prev);
+        let mut merged = prev.clone();
+        if let Some(pos) = recent
+            .iter()
+            .position(|entry| unmatched_dedup_key(&entry.info) == key)
+        {
+            if let Some(old) = recent.remove(pos) {
+                if old.info.id == merged.id {
+                    merged.upload = merged.upload.max(old.info.upload);
+                    merged.download = merged.download.max(old.info.download);
+                } else {
+                    merged.upload = merged.upload.saturating_add(old.info.upload);
+                    merged.download = merged.download.saturating_add(old.info.download);
+                }
+            }
+        }
+        recent.push_front(RecentUnmatchedConnection {
+            info: merged,
+            last_seen: now_str.to_string(),
+        });
+        while recent.len() > MAX_RECENT_UNMATCHED {
+            recent.pop_back();
+        }
+    }
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.trim().split_once('/') else {
+        return cidr.trim().parse::<std::net::IpAddr>().ok() == Some(ip);
+    };
+    let (Ok(net_ip), Ok(prefix)) = (
+        net_str.trim().parse::<std::net::IpAddr>(),
+        prefix_str.trim().parse::<u32>(),
+    ) else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn routing_mode_uses_user_rules(mode: crate::proxy::RoutingMode) -> bool {
+    !matches!(
+        mode,
+        crate::proxy::RoutingMode::Global
+            | crate::proxy::RoutingMode::Direct
+            | crate::proxy::RoutingMode::Chain
+    )
+}
+
+/// 判断一条连接记录是否能被给定的 `RuleMatcher` 命中。
+pub(crate) fn connection_matches_rule_matcher(
+    c: &ActiveConnectionInfo,
+    matcher: &crate::proxy::RuleMatcher,
+) -> bool {
+    let host = c.host.trim();
+    match matcher {
+        crate::proxy::RuleMatcher::Domain(domain) => host.eq_ignore_ascii_case(domain.trim()),
+        crate::proxy::RuleMatcher::DomainSuffix(suffix) => {
+            let s = suffix.trim().trim_start_matches('.');
+            if s.is_empty() || host.is_empty() {
+                return false;
+            }
+            let h_low = host.to_ascii_lowercase();
+            let s_low = s.to_ascii_lowercase();
+            h_low == s_low || h_low.ends_with(&format!(".{s_low}"))
+        }
+        crate::proxy::RuleMatcher::DomainKeyword(kw) => {
+            let k = kw.trim();
+            !k.is_empty() && contains_ignore_case(host, k)
+        }
+        crate::proxy::RuleMatcher::IpCidr(cidr) => {
+            let raw_ip = extract_ip_from_dest(&c.destination);
+            if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                ip_in_cidr(ip, cidr)
+            } else {
+                let prefix = cidr.trim().split('/').next().unwrap_or("");
+                !prefix.is_empty() && raw_ip.eq_ignore_ascii_case(prefix)
+            }
+        }
+        crate::proxy::RuleMatcher::ProcessName(proc_name) => {
+            c.process.trim().eq_ignore_ascii_case(proc_name.trim())
+        }
+        crate::proxy::RuleMatcher::DestinationPort(spec) => {
+            let Some((_, port_str)) = c.destination.trim().rsplit_once(':') else {
+                return false;
+            };
+            let Ok(port) = port_str.trim().parse::<u16>() else {
+                return false;
+            };
+            let spec = spec.trim();
+            if let Some((start_s, end_s)) = spec.split_once('-') {
+                if let (Ok(start), Ok(end)) =
+                    (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
+                {
+                    return port >= start && port <= end;
+                }
+            }
+            spec.parse::<u16>().ok() == Some(port)
+        }
+        crate::proxy::RuleMatcher::Network(proto) => match proto {
+            crate::proxy::NetworkProtocol::Tcp => c.network.eq_ignore_ascii_case("tcp"),
+            crate::proxy::NetworkProtocol::Udp => c.network.eq_ignore_ascii_case("udp"),
+        },
+        _ => false,
+    }
+}
+
+/// 快捷添加规则后，从「最近已断开的未匹配记录」中清理已被该规则覆盖的条目。
+pub(crate) fn prune_recent_unmatched_by_rule(
+    recent: &mut std::collections::VecDeque<RecentUnmatchedConnection>,
+    matcher: &crate::proxy::RuleMatcher,
+) {
+    recent.retain(|entry| !connection_matches_rule_matcher(&entry.info, matcher));
 }
 
 /// 零堆内存分配的大小写无关子串搜索（针对 ASCII 路径执行零拷贝字节滑动窗口，非 ASCII 自动平滑回退）
@@ -199,7 +369,16 @@ impl VpnApp {
                 match self.connections_tab {
             ConnectionsTab::List => {
                 const MAX_VISIBLE_CONNS: usize = 150;
+                let mut clear_recent_unmatched = false;
                 let filter = self.connections_filter.trim().to_string();
+                let matches_conn_filter = |c: &ActiveConnectionInfo| -> bool {
+                    filter.is_empty()
+                        || contains_ignore_case(&c.process, &filter)
+                        || contains_ignore_case(&c.host, &filter)
+                        || contains_ignore_case(&c.destination, &filter)
+                        || contains_ignore_case(&c.rule, &filter)
+                };
+
                 let filtered: Vec<&ActiveConnectionInfo> = self
                     .active_connections
                     .iter()
@@ -207,22 +386,43 @@ impl VpnApp {
                         if self.connections_unmatched_only && !is_unmatched_rule(&c.rule) {
                             return false;
                         }
-                        if filter.is_empty() {
-                            true
-                        } else {
-                            contains_ignore_case(&c.process, &filter)
-                                || contains_ignore_case(&c.host, &filter)
-                                || contains_ignore_case(&c.destination, &filter)
-                                || contains_ignore_case(&c.rule, &filter)
-                        }
+                        matches_conn_filter(c)
                     })
                     .collect();
 
-                let unmatched_count = self
+                let active_unmatched_keys: std::collections::HashSet<(String, String)> = self
+                    .active_connections
+                    .iter()
+                    .filter(|c| is_unmatched_rule(&c.rule))
+                    .map(unmatched_dedup_key)
+                    .collect();
+                let active_unmatched_count = self
                     .active_connections
                     .iter()
                     .filter(|c| is_unmatched_rule(&c.rule))
                     .count();
+                let check_covered = routing_mode_uses_user_rules(self.proxy_config.routing_mode);
+                let recent_unmatched_all: Vec<&RecentUnmatchedConnection> = self
+                    .recent_unmatched_connections
+                    .iter()
+                    .filter(|r| {
+                        !active_unmatched_keys.contains(&unmatched_dedup_key(&r.info))
+                            && (!check_covered
+                                || !self.proxy_config.rules.iter().any(|rule| {
+                                    connection_matches_rule_matcher(&r.info, &rule.matcher)
+                                }))
+                    })
+                    .collect();
+                let recent_unmatched_total = recent_unmatched_all.len();
+                let filtered_recent_unmatched: Vec<&RecentUnmatchedConnection> = if self.connections_unmatched_only {
+                    recent_unmatched_all
+                        .into_iter()
+                        .filter(|r| matches_conn_filter(&r.info))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let unmatched_count = active_unmatched_count + recent_unmatched_total;
 
                 // 1. 工具栏：筛选 + 统计 + 批量断开（两端对齐充实 100% 宽度）
                 ui.horizontal_wrapped(|ui| {
@@ -244,7 +444,7 @@ impl VpnApp {
                             theme::warning().gamma_multiply(0.20),
                             Stroke::new(1.0, theme::warning()),
                             theme::warning(),
-                            "当前已开启筛选：仅展示走 MATCH/FINAL 兜底规则的连接。\n点击可取消筛选，恢复查看全部连接。",
+                            format!("当前已开启筛选：展示活跃 ({active_unmatched_count}) 与最近已断开 ({recent_unmatched_total}) 的 MATCH/FINAL 连接。\n点击可取消筛选，恢复查看全部连接。"),
                         )
                     } else if unmatched_count > 0 {
                         (
@@ -252,7 +452,7 @@ impl VpnApp {
                             if theme::is_light() { Color32::from_rgb(254, 243, 199) } else { theme::warning().gamma_multiply(0.12) },
                             Stroke::new(1.0, theme::warning().gamma_multiply(0.65)),
                             theme::warning(),
-                            "点击开启筛选：仅展示未命中专属域名/IP规则、走 MATCH 兜底的连接，方便一键补充专属分流规则。",
+                            format!("点击开启筛选：展示走 MATCH/FINAL 兜底的连接（当前活跃 {active_unmatched_count} 条 + 最近已断开 {recent_unmatched_total} 条），方便事后点「➕ 规则」补充规则。"),
                         )
                     } else {
                         (
@@ -260,7 +460,7 @@ impl VpnApp {
                             theme::panel_hover(),
                             Stroke::new(1.0, theme::border_subtle()),
                             theme::muted(),
-                            "当前所有活跃连接均已命中专属规则，没有走 MATCH/FINAL 兜底的连接。",
+                            "当前活跃及最近已断开的连接均已命中专属规则，没有走 MATCH/FINAL 兜底的记录。".to_string(),
                         )
                     };
 
@@ -283,10 +483,27 @@ impl VpnApp {
                         self.connections_unmatched_only = !self.connections_unmatched_only;
                     }
 
+                    if self.connections_unmatched_only
+                        && recent_unmatched_total > 0
+                        && ui
+                            .small_button("清空已断开记录")
+                            .on_hover_text("清除已断开的历史未匹配记录，仅保留当前仍活跃的连接")
+                            .clicked()
+                    {
+                        clear_recent_unmatched = true;
+                    }
+
                     ui.separator();
                     let total_count = self.active_connections.len();
                     let filtered_count = filtered.len();
-                    let count_text = if self.connections_unmatched_only || !filter.is_empty() {
+                    let count_text = if self.connections_unmatched_only {
+                        format!(
+                            "未匹配: {} 条 (活跃 {} + 已断开 {})",
+                            filtered_count + filtered_recent_unmatched.len(),
+                            filtered_count,
+                            filtered_recent_unmatched.len()
+                        )
+                    } else if !filter.is_empty() {
                         format!("活跃连接: {filtered_count} / {total_count} 条 (已筛选)")
                     } else {
                         format!("活跃连接: {total_count} 条")
@@ -356,7 +573,9 @@ impl VpnApp {
                 }
 
                 // 3. 连接列表表格
-                if filtered.is_empty() {
+                let has_rows = !filtered.is_empty()
+                    || (self.connections_unmatched_only && !filtered_recent_unmatched.is_empty());
+                if !has_rows {
                     ui.add_space(16.0);
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -411,6 +630,7 @@ impl VpnApp {
                 } else {
                     panel_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let total_rows = filtered.len() + filtered_recent_unmatched.len();
                         let grid_w = ui.available_width();
                         let proc_w = (grid_w * 0.16).clamp(100.0, 180.0);
                         let rule_w = (grid_w * 0.14).clamp(80.0, 150.0);
@@ -460,13 +680,23 @@ impl VpnApp {
                                         header_cell(ui, "操作");
                                         ui.end_row();
 
-                                        let displayed_conns = if filtered.len() > MAX_VISIBLE_CONNS {
-                                            &filtered[..MAX_VISIBLE_CONNS]
+                                        let mut all_rows: Vec<(&ActiveConnectionInfo, Option<&str>)> =
+                                            Vec::with_capacity(
+                                                filtered.len() + filtered_recent_unmatched.len(),
+                                            );
+                                        for c in &filtered {
+                                            all_rows.push((*c, None));
+                                        }
+                                        for recent in &filtered_recent_unmatched {
+                                            all_rows.push((&recent.info, Some(recent.last_seen.as_str())));
+                                        }
+                                        let displayed_conns = if all_rows.len() > MAX_VISIBLE_CONNS {
+                                            &all_rows[..MAX_VISIBLE_CONNS]
                                         } else {
-                                            &filtered[..]
+                                            &all_rows[..]
                                         };
 
-                                        for c in displayed_conns {
+                                        for (c, closed_at) in displayed_conns {
                                             // 1. 网络协议微晶徽标 (零堆分配静态映射)
                                             let (net_label, net_fill, net_color) = if c.network.eq_ignore_ascii_case("tcp") {
                                                 ("TCP", theme::accent_bg(), theme::accent_strong())
@@ -605,7 +835,14 @@ impl VpnApp {
                                                         is_direct,
                                                     ));
                                                 }
-                                                if ui
+                                                if let Some(ended_time) = closed_at {
+                                                    ui.label(
+                                                        RichText::new(format!("已断开 {ended_time}"))
+                                                            .small()
+                                                            .color(theme::muted()),
+                                                    )
+                                                    .on_hover_text("该连接已断开结束，这里保留记录方便你事后补充规则");
+                                                } else if ui
                                                     .add(danger_btn("断开"))
                                                     .on_hover_text("断开此连接")
                                                     .clicked()
@@ -617,13 +854,12 @@ impl VpnApp {
                                         }
                                     });
                             });
-                        if filtered.len() > MAX_VISIBLE_CONNS {
+                        if total_rows > MAX_VISIBLE_CONNS {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "💡 为保证 60 FPS 丝滑渲染，当前优先展示前 {MAX_VISIBLE_CONNS} 条连接（共 {} 条）。可使用上方搜索框过滤精确定位。",
-                                        filtered.len()
+                                        "💡 为保证 60 FPS 丝滑渲染，当前优先展示前 {MAX_VISIBLE_CONNS} 条连接（共 {total_rows} 条）。可使用上方搜索框过滤精确定位。"
                                     ))
                                     .small()
                                     .color(theme::muted()),
@@ -631,6 +867,9 @@ impl VpnApp {
                             });
                         }
                     });
+                }
+                if clear_recent_unmatched {
+                    self.recent_unmatched_connections.clear();
                 }
             }
             ConnectionsTab::Processes => {
@@ -865,31 +1104,6 @@ impl VpnApp {
                         }
                     });
                 });
-
-                if !dns_group_counts.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let all_selected = self.connections_dns_group_filter == "all";
-                        if ui
-                            .selectable_label(
-                                all_selected,
-                                format!("全部 ({})", self.dns_records.len()),
-                            )
-                            .clicked()
-                        {
-                            self.connections_dns_group_filter = "all".to_string();
-                        }
-                        for (grp, cnt) in dns_group_counts.iter().take(6) {
-                            let selected = self.connections_dns_group_filter == *grp;
-                            if ui
-                                .selectable_label(selected, format!("{grp} ({cnt})"))
-                                .clicked()
-                            {
-                                self.connections_dns_group_filter = grp.clone();
-                            }
-                        }
-                    });
-                }
 
                 ui.add_space(8.0);
 
@@ -1235,6 +1449,12 @@ impl VpnApp {
             return;
         };
 
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let screen = ctx.viewport_rect();
+        if is_minimized || screen.width() < 80.0 || screen.height() < 80.0 {
+            return;
+        }
+
         let mut close_modal = false;
         let mut save_rule = false;
         let mut is_open = true;
@@ -1244,15 +1464,24 @@ impl VpnApp {
             close_modal = true;
         }
 
-        // 半透明遮罩：Order::Tooltip 确保压在抽屉 (Foreground) 之上
-        let screen = ctx.viewport_rect();
-        egui::Area::new(egui::Id::new("quick_rule_modal_backdrop"))
+        // 半透明遮罩置 Foreground 顶层，弹窗本体在 Tooltip 层，避免最小化恢复后同层遮挡卡死
+        let backdrop_id = egui::Id::new("quick_rule_modal_backdrop");
+        egui::Area::new(backdrop_id)
             .fixed_pos(screen.min)
-            .order(egui::Order::Tooltip)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.set_width(screen.width());
+                ui.set_height(screen.height());
                 ui.painter()
                     .rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+                if ui
+                    .interact(screen, backdrop_id.with("click"), egui::Sense::click())
+                    .clicked()
+                {
+                    close_modal = true;
+                }
             });
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, backdrop_id));
 
         egui::Window::new("➕ 快捷添加分流规则")
             .id(egui::Id::new("quick_rule_modal_window"))
@@ -1404,6 +1633,11 @@ impl VpnApp {
             self.proxy_config
                 .rules
                 .retain(|existing| existing.matcher != new_rule.matcher);
+            prune_recent_unmatched_by_rule(
+                &mut self.recent_unmatched_connections,
+                &new_rule.matcher,
+            );
+            self.pending_rule_conn_prune.push(new_rule.matcher.clone());
             self.proxy_config.rules.insert(0, new_rule);
             if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
                 self.custom_rules_text = lines
@@ -1473,5 +1707,53 @@ mod tests {
         assert!(contains_ignore_case("任意内容", ""));
         assert!(!contains_ignore_case("", "a"));
         assert!(contains_ignore_case("微信.exe", "微信"));
+    }
+
+    #[test]
+    fn record_closed_unmatched_remembers_match_and_dedups() {
+        let mut recent = std::collections::VecDeque::new();
+        let make = |id: &str, host: &str, rule: &str, up: u64, down: u64| ActiveConnectionInfo {
+            id: id.into(),
+            network: "tcp".into(),
+            host: host.into(),
+            destination: "1.2.3.4:443".into(),
+            process: "chrome.exe".into(),
+            rule: rule.into(),
+            target: "proxy-美国".into(),
+            chains: vec![],
+            upload: up,
+            download: down,
+        };
+
+        let prev = vec![
+            make("1", "983698.xyz", "Match", 100, 200),
+            make("2", "baidu.com", "GEOIP(CN)", 50, 50),
+            make("3", "still-open.com", "MATCH", 10, 20),
+        ];
+        let curr = vec![make("3", "still-open.com", "MATCH", 15, 25)];
+        record_closed_unmatched_connections(&mut recent, &prev, &curr, "09:05:00", &[]);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].info.host, "983698.xyz");
+        assert_eq!(recent[0].last_seen, "09:05:00");
+
+        // Second short connection to the same host merges traffic and refreshes timestamp.
+        let prev2 = vec![make("4", "983698.xyz", "MATCH", 40, 80)];
+        record_closed_unmatched_connections(&mut recent, &prev2, &curr, "09:06:10", &[]);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].info.upload, 140);
+        assert_eq!(recent[0].info.download, 280);
+        assert_eq!(recent[0].last_seen, "09:06:10");
+
+        // Adding a DomainSuffix rule clears it from remembered unmatched records, and
+        // subsequent disconnects covered by user rules are not re-added.
+        let added_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::DomainSuffix("983698.xyz".into()),
+            action: crate::proxy::RuleAction::Proxy,
+        };
+        prune_recent_unmatched_by_rule(&mut recent, &added_rule.matcher);
+        assert!(recent.is_empty());
+
+        record_closed_unmatched_connections(&mut recent, &prev2, &curr, "09:07:00", &[added_rule]);
+        assert!(recent.is_empty());
     }
 }

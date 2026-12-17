@@ -88,7 +88,6 @@ impl VpnApp {
         }
         self.ui_rule_import(ui.ctx());
         self.ui_rule_import_help(ui.ctx());
-        self.ui_rule_add_modal(ui.ctx());
     }
 
     fn button_small(text: &str) -> egui::Button<'_> {
@@ -1408,13 +1407,34 @@ impl VpnApp {
         egui::Id::new("vproxy:rule_add_modal_error")
     }
 
-    /// 添加自定义规则弹框（Order::Tooltip 悬浮在分流规则抽屉之上）。
-    fn ui_rule_add_modal(&mut self, ctx: &egui::Context) {
+    pub(crate) fn is_rule_add_modal_open(&self, ctx: &egui::Context) -> bool {
+        self.dashboard_drawer == Some(crate::gui::types::DashboardDrawer::Rules)
+            && ctx.data(|d| {
+                d.get_temp::<bool>(Self::rule_add_modal_id())
+                    .unwrap_or(false)
+            })
+    }
+
+    /// 添加自定义规则弹框（根层独立绘制：Foreground 遮罩 + Tooltip 弹框，避免同层或最小化 0×0 视口导致遮罩压住控件卡死）。
+    pub(crate) fn ui_rule_add_modal(&mut self, ctx: &egui::Context) {
         let is_open = ctx.data(|d| {
             d.get_temp::<bool>(Self::rule_add_modal_id())
                 .unwrap_or(false)
         });
         if !is_open {
+            return;
+        }
+        if self.dashboard_drawer != Some(crate::gui::types::DashboardDrawer::Rules) {
+            ctx.data_mut(|d| {
+                d.insert_temp(Self::rule_add_modal_id(), false);
+                d.remove::<String>(Self::rule_add_error_id());
+            });
+            return;
+        }
+
+        let is_minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let screen = ctx.viewport_rect();
+        if is_minimized || screen.width() < 80.0 || screen.height() < 80.0 {
             return;
         }
 
@@ -1424,150 +1444,239 @@ impl VpnApp {
         let mut submit = false;
         let mut error_msg = ctx.data(|d| d.get_temp::<String>(Self::rule_add_error_id()));
 
-        let screen = ctx.viewport_rect();
-        egui::Area::new(egui::Id::new("rule_add_modal_backdrop"))
-            .order(egui::Order::Tooltip)
+        // 遮罩置于 Order::Foreground 并移到该层最顶（覆盖右侧抽屉与缩放手柄），弹窗本体处于更高的 Order::Tooltip，
+        // 两者分处不同 Order 层级，彻底杜绝最小化/恢复后遮罩压在弹框之上导致全屏点不动。
+        let backdrop_id = egui::Id::new("rule_add_modal_backdrop");
+        egui::Area::new(backdrop_id)
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.set_width(screen.width());
                 ui.set_height(screen.height());
                 ui.painter()
                     .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(100));
+                if ui
+                    .interact(screen, backdrop_id.with("click"), Sense::click())
+                    .clicked()
+                {
+                    cancel = true;
+                }
             });
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, backdrop_id));
 
+        let modal_w = (screen.width() - 48.0).clamp(320.0, 460.0);
         egui::Window::new("添加自定义规则")
             .id(egui::Id::new("vproxy:rule-add-modal"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Tooltip)
-            .default_width(440.0)
+            .default_width(modal_w)
+            .max_width(modal_w)
             .collapsible(false)
             .resizable(false)
             .open(&mut window_open)
             .show(ctx, |ui| {
-                ui.add_enabled_ui(editable, |ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
+                ui.set_width(modal_w);
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(editable, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.label(
+                                RichText::new(
+                                    "为域名、IP 网段、端口或进程配置例外分流规则，保存后自动生效。",
+                                )
+                                .small()
+                                .color(theme::muted()),
+                            );
 
-                    // 1. 规则类型（使用 PopupKind::Tooltip 避免被同级 Order::Tooltip 弹窗遮挡）
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [68.0, 26.0],
-                            egui::Label::new(RichText::new("规则类型").strong()),
-                        );
-                        let kind_btn = ui.add(
-                            egui::Button::new(format!("{} ▼", self.new_rule_kind.label()))
-                                .min_size(Vec2::new(150.0, 26.0)),
-                        );
-                        egui::Popup::menu(&kind_btn)
-                            .id(egui::Id::new("vproxy:rule_add_kind_popup"))
-                            .kind(egui::PopupKind::Tooltip)
-                            .width(150.0)
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                            .show(|ui| {
-                                for kind in RuleDraftKind::ALL {
-                                    let selected = self.new_rule_kind == kind;
-                                    if ui.selectable_label(selected, kind.label()).clicked() {
-                                        self.new_rule_kind = kind;
+                            let inner_w = ui.available_width();
+                            let label_w = 68.0_f32;
+                            let col_gap = 12.0_f32;
+                            let ctrl_w = (inner_w - label_w - col_gap).max(200.0);
+
+                            let needs_val = self.new_rule_kind.needs_value();
+                            let placeholder = match self.new_rule_kind {
+                                RuleDraftKind::Domain => "例：api.openai.com",
+                                RuleDraftKind::DomainSuffix => "例：openai.com",
+                                RuleDraftKind::DomainKeyword => "例：google",
+                                RuleDraftKind::GeoSite => "例：cn / category-ads-all",
+                                RuleDraftKind::GeoIp => "例：CN",
+                                RuleDraftKind::IpCidr => "例：192.168.1.0/24",
+                                RuleDraftKind::DestinationPort => "例：443 或 8000-9000",
+                                RuleDraftKind::ProcessName => "例：chrome.exe",
+                                RuleDraftKind::RuleSet => "例：private",
+                                RuleDraftKind::Tcp | RuleDraftKind::Udp | RuleDraftKind::Quic => {
+                                    "当前类型无需输入值"
+                                }
+                            };
+
+                            egui::Grid::new("vproxy:rule_add_form_grid")
+                                .num_columns(2)
+                                .spacing([col_gap, 12.0])
+                                .show(ui, |ui| {
+                                    // 1. 规则类型
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(label_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("规则类型")
+                                                    .strong()
+                                                    .color(theme::text_primary()),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(ctrl_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let kind_btn = ui.add(
+                                                egui::Button::new(format!(
+                                                    "{}   ▾",
+                                                    self.new_rule_kind.label()
+                                                ))
+                                                .min_size(Vec2::new(ctrl_w, 28.0)),
+                                            );
+                                            egui::Popup::menu(&kind_btn)
+                                                .id(egui::Id::new("vproxy:rule_add_kind_popup"))
+                                                .kind(egui::PopupKind::Tooltip)
+                                                .width(ctrl_w)
+                                                .close_behavior(
+                                                    egui::PopupCloseBehavior::CloseOnClick,
+                                                )
+                                                .show(|ui| {
+                                                    for kind in RuleDraftKind::ALL {
+                                                        let selected = self.new_rule_kind == kind;
+                                                        if ui
+                                                            .selectable_label(
+                                                                selected,
+                                                                kind.label(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.new_rule_kind = kind;
+                                                            error_msg = None;
+                                                        }
+                                                    }
+                                                });
+                                        },
+                                    );
+                                    ui.end_row();
+
+                                    // 2. 匹配值
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(label_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("匹配值")
+                                                    .strong()
+                                                    .color(theme::text_primary()),
+                                            );
+                                        },
+                                    );
+                                    let val_resp = ui.add_enabled(
+                                        needs_val,
+                                        egui::TextEdit::singleline(&mut self.new_rule_value)
+                                            .desired_width(ctrl_w)
+                                            .min_size(Vec2::new(ctrl_w, 28.0))
+                                            .vertical_align(egui::Align::Center)
+                                            .hint_text(placeholder),
+                                    );
+                                    crate::gui::widgets::note_text_field(ui, &val_resp);
+                                    if val_resp.changed() {
                                         error_msg = None;
                                     }
-                                }
-                            });
-                    });
+                                    if val_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        submit = true;
+                                    }
+                                    ui.end_row();
 
-                    // 2. 匹配值
-                    let needs_val = self.new_rule_kind.needs_value();
-                    let placeholder = match self.new_rule_kind {
-                        RuleDraftKind::Domain => "例：api.openai.com",
-                        RuleDraftKind::DomainSuffix => "例：openai.com",
-                        RuleDraftKind::DomainKeyword => "例：google",
-                        RuleDraftKind::GeoSite => "例：cn / category-ads-all",
-                        RuleDraftKind::GeoIp => "例：CN",
-                        RuleDraftKind::IpCidr => "例：192.168.1.0/24",
-                        RuleDraftKind::DestinationPort => "例：443 或 8000-9000",
-                        RuleDraftKind::ProcessName => "例：chrome.exe",
-                        RuleDraftKind::RuleSet => "例：private",
-                        RuleDraftKind::Tcp | RuleDraftKind::Udp | RuleDraftKind::Quic => {
-                            "当前类型无需输入值"
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [68.0, 26.0],
-                            egui::Label::new(RichText::new("匹配值").strong()),
-                        );
-                        let val_resp = ui.add_enabled(
-                            needs_val,
-                            egui::TextEdit::singleline(&mut self.new_rule_value)
-                                .desired_width(ui.available_width())
-                                .hint_text(placeholder),
-                        );
-                        crate::gui::widgets::note_text_field(ui, &val_resp);
-                        if val_resp.changed() {
-                            error_msg = None;
-                        }
-                        if val_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                    });
+                                    // 3. 路由动作（三枚等宽对齐按钮，严格铺满 ctrl_w）
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(label_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("路由动作")
+                                                    .strong()
+                                                    .color(theme::text_primary()),
+                                            );
+                                        },
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let btn_w = ((ctrl_w - 16.0) / 3.0).floor().max(64.0);
+                                        for (act, accent, accent_bg) in [
+                                            (
+                                                RuleAction::Direct,
+                                                theme::success(),
+                                                theme::success_bg(),
+                                            ),
+                                            (
+                                                RuleAction::Proxy,
+                                                theme::accent_strong(),
+                                                theme::accent_bg(),
+                                            ),
+                                            (
+                                                RuleAction::Reject,
+                                                theme::danger(),
+                                                theme::danger_bg(),
+                                            ),
+                                        ] {
+                                            let active = self.new_rule_action == act;
+                                            let (fill, stroke, text_col) = if active {
+                                                (accent_bg, Stroke::new(1.2_f32, accent), accent)
+                                            } else {
+                                                (
+                                                    theme::page_bg(),
+                                                    Stroke::new(1.0_f32, theme::border()),
+                                                    theme::text_secondary(),
+                                                )
+                                            };
+                                            let btn = egui::Button::new(
+                                                RichText::new(format!(
+                                                    "{} · {}",
+                                                    act.as_target(),
+                                                    rule_action_label(act)
+                                                ))
+                                                .small()
+                                                .strong()
+                                                .color(text_col),
+                                            )
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(btn_w, 28.0));
+                                            if ui.add(btn).clicked() {
+                                                self.new_rule_action = act;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
 
-                    // 3. 路由动作（三枚直观切换按钮）
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [68.0, 26.0],
-                            egui::Label::new(RichText::new("路由动作").strong()),
-                        );
-                        for (act, accent, accent_bg) in [
-                            (RuleAction::Direct, theme::success(), theme::success_bg()),
-                            (
-                                RuleAction::Proxy,
-                                theme::accent_strong(),
-                                theme::accent_bg(),
-                            ),
-                            (RuleAction::Reject, theme::danger(), theme::danger_bg()),
-                        ] {
-                            let active = self.new_rule_action == act;
-                            let (fill, stroke, text_col) = if active {
-                                (accent_bg, Stroke::new(1.2_f32, accent), accent)
-                            } else {
-                                (
-                                    theme::page_bg(),
-                                    Stroke::new(1.0_f32, theme::border()),
-                                    theme::text_secondary(),
-                                )
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(format!(
-                                    "{} ({})",
-                                    act.as_target(),
-                                    rule_action_label(act)
-                                ))
-                                .small()
-                                .strong()
-                                .color(text_col),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(96.0, 26.0));
-                            if ui.add(btn).clicked() {
-                                self.new_rule_action = act;
+                            if let Some(ref err) = error_msg {
+                                ui.label(RichText::new(err).small().color(theme::danger()));
                             }
-                        }
+
+                            ui.separator();
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(primary_btn("确认添加")).clicked() {
+                                        submit = true;
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        cancel = true;
+                                    }
+                                },
+                            );
+                        });
                     });
-
-                    if let Some(ref err) = error_msg {
-                        ui.label(RichText::new(err).small().color(theme::danger()));
-                    }
-
-                    ui.separator();
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(primary_btn("确认添加")).clicked() {
-                            submit = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
             });
 
         if submit && editable {
@@ -1582,6 +1691,11 @@ impl VpnApp {
                 self.proxy_config
                     .rules
                     .retain(|existing| existing.matcher != new_rule.matcher);
+                crate::gui::views::proxy::connections::prune_recent_unmatched_by_rule(
+                    &mut self.recent_unmatched_connections,
+                    &new_rule.matcher,
+                );
+                self.pending_rule_conn_prune.push(new_rule.matcher.clone());
                 self.proxy_config.rules.insert(0, new_rule);
                 self.new_rule_value.clear();
                 self.sync_rules_text_and_save();
