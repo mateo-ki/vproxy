@@ -1,3 +1,22 @@
+# 🚀 VProxy v1.17.10 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.10** 正式发布！本版本重点解决 **AnyTLS 节点测速大面积 `-1` 误杀**、重绘控制台 **「实时流量」上下镜像渐变面积波形图**，并落地 **统一主配置文件（`data/vproxy.yaml`）、节点池真 SQL 分页、托盘内存释放与历史残留存储清理** 等底层稳定性优化：
+
+### ⚡ AnyTLS 测速修复与全链路链接兼容
+- **修复 Mihomo 下大量可用 AnyTLS 节点被 `tcp_prefilter` 误判为 `-1`**：在 `Standard` 模式下将 TCP 预筛超时由 `timeout_ms / 3`（默认 `1166ms`，低于单次 Windows SYN 重传 + 跨境握手耗时）放宽至 `timeout_ms * 2 / 3`（`2000–4000ms`），并发 DNS 预解析超时提升至 `3500ms`，同时保留二阶段死节点拦截与私网保护；
+- **完善 AnyTLS 配置归一化与 `anytls://` URI 导入导出**：修复字符串形式 `alpn` 导致 `mihomo -t` 报错 `is not a slice` 的问题，补齐 `skip-cert-verify`、`fp` → `client-fingerprint`、`sni` 别名及 Sing-box 嵌套 `tls` 对象展平；新增 `anytls://` 分享链接解析与导出重建（支持 IPv6 地址括号规范化及含冒号密码）。
+
+### 📊 控制台「实时流量」镜像波形与界面打磨
+- **重绘「实时流量」为上下镜像渐变面积波形图**：以中心零轴上下镜像展示蓝色下载波与绿色上传波，搭配虚线参考刻度；采用平方根振幅压缩与单调 `smoothstep` 插值消除 Catmull-Rom 尖峰过冲，并支持鼠标悬停竖向准星精确读取历史下载/上传速率；
+- **视觉与排版对齐优化**：修复控制台「下载 / 上传」起始水平对齐，将「流量排行」按总流量从大到小倒序排列，左侧栏展开菜单字号同步内容正文字体大小（`Body`）。
+
+### 🧠 内存收敛、存储清理与统一配置文件 `vproxy.yaml`
+- **节点池真分页与托盘真减负**：节点池列表与全库检索改为跨分库 SQL Top-K 分页，`proxy_nodes` 候选上限收敛为 200 条；最小化/停放托盘时释放瞬态界面节点列表缓存、淘汰闲置分库连接池并触发 `mimalloc::mi_collect(true)` 归还空页，隐藏期间暂停后台轮询；限制长期运行的连接/域名/规则统计映射表规模；
+- **存储清理与目录瘦身**：启动、删除订阅及「存储清理」面板自动扫描并清理已退出的 `data/run/proxy-*` / `val-*` 僵尸目录、历史 `kernels/*.backup*` / 安装残留压缩包（自动识别活跃进程 `.owner.pid` 防误删）；同步修复 Windows 安装程序同目录覆盖安装时误删 `unins000.exe` 卸载程序的问题；
+- **统一主配置文件 `data/vproxy.yaml`**：支持人类或 AI 直接读写单份 YAML/JSON 调整 `routing` / `settings` / `sources` / `custom_nodes`（支持局部补丁与按节点名/ID 绑定），2 秒后台热监听自动生效并与 GUI / HTTP API（`/api/config-file`）双向同步；新增 [front-back-separation-rfc.md](docs/front-back-separation-rfc.md) 记录前后台分离评估基线；同步强化 Hysteria 端口跳跃校验与多实例启动护卫。
+
+---
+
 # 🚀 VProxy v1.17.9 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.9** 正式发布！本版本集中修复 **切换节点后服务状态假超时、分流规则弹窗最小化卡死** 与 **未匹配规则实时清理** 等高频体验问题，并同步优化 **GitHub Actions 多平台并发发布流水线**：

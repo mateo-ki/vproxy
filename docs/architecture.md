@@ -33,15 +33,15 @@ Mihomo YAML │ sing-box JSON │ Xray JSON │ VP-Core DSL(.vp) │ Meow 配置
 | `src/proxy/compiler` | 每内核一个编译器：`mihomo` / `sing_box` / `xray` / `vp_core`（VP-DSL）/ `meow` |
 | `src/proxy/ir` | 内核无关的编译中间层（RoutingPlan / OutboundKind / TransportSpec） |
 | `src/proxy` | 进程生命周期、端口就绪与控制器端口避让、多 URL 回退探活、Geo 启动限时预备与后台代理补全热重载、全局排除列表与系统代理（含 macOS 提权回退）/TUN 严守卫 |
-| `src/speedtest`、`src/proxy_probe.rs` | TCP 预筛 + 多内核并发真实握手测速（Mihomo / VP-Core `vpcore test`，支持链式代理前置中继路径）+ 3.6s 单节点实测 |
-| `src/gui`、`src/api` | egui 界面（ViewModel/Action 解耦、统一分流规则与添加弹框、节点池/订阅源双行精简、进程级 socket 流量统计排行、单屏路由追踪、底部上拉出站模式与端口映射抽屉）与本地 HTTP API（bearer 鉴权，含 Clash 兼容接口） |
-| `src/db` | 主库 `vproxy.db` + 按源分片的 `data/subscriptions/*.db`（含选中节点完整快照持久化和刷新/清理防误删保护） |
+| `src/speedtest`、`src/proxy_probe.rs` | TCP 预筛（适配跨境重传预算）+ 多内核并发真实握手测速（Mihomo / VP-Core `vpcore test`，支持链式代理前置中继与 AnyTLS）+ 3.6s 单节点实测 |
+| `src/gui`、`src/api` | egui 界面（ViewModel/Action 解耦、上下镜像渐变面积流量波、统一分流规则与添加弹框、节点池真分页与两行工具栏、进程级流量排行倒序、存储清理、单屏路由追踪）与本地 HTTP API（bearer 鉴权，含 `/api/config-file` 及 Clash 兼容接口） |
+| `src/db`、`src/config_file.rs` | 主库 `vproxy.db` + 按源分片 `data/subscriptions/*.db`（跨分库 Top-K SQL 真分页、闲置连接池淘汰、选中快照防误删）与统一热重载主配置 `data/vproxy.yaml` |
 
 ## 3. 协议支持矩阵
 
 解析与连接能力以代码为准：解析 scheme 注册在 `src/parser/common.rs`；各内核白名单在 `src/kernel/mod.rs` 的 `supports_proxy_protocol`。
 
-**解析**：`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`，以及 Clash/Clash Meta YAML、Base64、混合文本。
+**解析**：`ss` `ssr` `vmess` `vless` `trojan` `anytls` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`，以及 Clash/Clash Meta YAML、Base64、混合文本。
 
 | 内核 | 可运行协议 |
 | :--- | :--- |
@@ -88,6 +88,7 @@ Mihomo YAML │ sing-box JSON │ Xray JSON │ VP-Core DSL(.vp) │ Meow 配置
 | :--- | :--- |
 | [README.md](../README.md) / [README.en.md](../README.en.md) | 项目功能、协议矩阵、安装打包 |
 | [RELEASE_NOTES.md](../RELEASE_NOTES.md) | 版本发布记录 |
+| [front-back-separation-rfc.md](front-back-separation-rfc.md) | 托盘内存释放与 Daemon-First 前后台分离架构评估 |
 | [docs/openwrt.md](openwrt.md) | OpenWrt .ipk + LuCI 部署 |
 | [docs/macos-tun.md](macos-tun.md) | macOS Mihomo TUN 提权服务 |
 | `design.md` / `requirements.md` / `tasks.md`（根目录） | 历史设计决策日志与阶段清单（已交付，仅存档） |

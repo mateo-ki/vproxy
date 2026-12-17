@@ -46,7 +46,7 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 - Full import/export support for Clash rules, JSON arrays, and Clash Verge snippets
 
 ### 🎨 User Interface & Internationalization (i18n)
-- Streamlined **Settings** (incorporating Privacy/Security and Plugin Store), **About**, unified single-card Rules modal with table/raw-text tabs and pop-out rule editor, compact two-row Node Pool / Sources toolbars, Windows socket-level process attribution for Software Traffic rankings, and dashboard bottom-bar column alignment with pop-up outbound mode selector
+- Streamlined **Settings** (incorporating Privacy/Security, Plugin Store, and Storage Cleanup scanning stale `data/run/` & kernel `.backup`/archives), **About**, unified single-card Rules modal with table/raw-text tabs and pop-out rule editor, cross-shard SQL Top-K node pagination, mirrored gradient area traffic waveform with hover inspection, reverse-sorted Traffic Ranking, compact two-row Node Pool / Sources toolbars, and unified `data/vproxy.yaml` hot-reload config sync
 - Multilingual interface supporting **English**, **Simplified Chinese**, **Traditional Chinese**, and **Japanese**
 - Auto-detects system locale (`LANG` / `LC_*`) and falls back to English in non-Chinese environments
 - 5 curated color themes + dark mode toggle
@@ -61,7 +61,7 @@ A high-performance, modern cross-platform proxy workstation built with Rust and 
 ## Supported Protocols
 
 **Parsing** (share links / subscriptions / Clash YAML / Base64 / mixed text):
-`ss` `ssr` `vmess` `vless` `trojan` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
+`ss` `ssr` `vmess` `vless` `trojan` `anytls` `hysteria` `hysteria2/hy2` `tuic` `wireguard/wg/awg` `socks5` `http(s)` `masque` `snell` `naive(+https/+quic)` `mieru` `ssh` `tailscale` `juicity` `shadowtls` `openvpn`
 
 **Connection** (kernels are picked automatically per node, see [Architecture & Kernel Routing](docs/architecture.md)):
 
@@ -78,7 +78,7 @@ Routing notes: `snell` prefers Mihomo, `ssh` prefers sing-box, `naive` and `juic
 ## Documentation
 
 - [Architecture & Kernel Routing](docs/architecture.md) — module map, protocol × kernel matrix, kernel preference & fallback rules (single source of truth for current behavior)
-- [OpenWrt Deployment Guide](docs/openwrt.md) · [macOS TUN Guide](docs/macos-tun.md)
+- [OpenWrt Deployment Guide](docs/openwrt.md) · [macOS TUN Guide](docs/macos-tun.md) · [Daemon-First / Tray Memory RFC](docs/front-back-separation-rfc.md)
 - [Release Notes](RELEASE_NOTES.md)
 - Historical design documents (decision logs only, not current state): [design.md](design.md) · [requirements.md](requirements.md) · [tasks.md](tasks.md)
 
