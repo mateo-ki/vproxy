@@ -1,3 +1,20 @@
+# 🚀 VProxy v1.17.9 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.9** 正式发布！本版本集中修复 **切换节点后服务状态假超时、分流规则弹窗最小化卡死** 与 **未匹配规则实时清理** 等高频体验问题，并同步优化 **GitHub Actions 多平台并发发布流水线**：
+
+### 🌐 服务状态与节点切换稳定性提升
+- **彻底解决切换节点后「服务状态」全部变成超时的假象**：修复 `switch_proxy_node` 与 `select_kernel_member` 在异步切换尚未完成前抢跑触发探测的问题，改为待 `ProxySwitchDone` / `KernelGroupSwitched`（或 `RoutingModeSwitched`）确认切换完毕后再发起重测；
+- **连接池隔离与代际防覆盖**：为 `service_check_client` 禁用空闲 keep-alive 复用（`pool_max_idle_per_host(0)`）并在切换时重置客户端，同时引入探测代际序号 `service_check_seq`，自动丢弃切节点前的旧在途超时结果。
+
+### 🛡️ 网络连接与 DNS 审计、自定义规则交互增强
+- **未匹配规则记忆与热清理闭环**：在「网络连接与 DNS 审计」的「筛选未匹配规则」中记住最近刚断开的 `MATCH/FINAL` 连接（支持清空已断开记录）；在「➕ 规则」或「添加自定义规则」保存并热生效后，自动断开对应旧 `MATCH` 长连接并过滤已覆盖的历史条目，不再继续滞留未匹配列表；移除「DNS 记录」顶部多余的分组标签栏。
+- **修复「添加自定义规则」弹窗布局与最小化卡死**：将遮罩严格分离至 `Order::Foreground`（支持点击遮罩关闭）且弹框本体保持在 `Order::Tooltip`，并在窗口最小化时跳过抽屉与弹窗帧渲染，避免还原后遮罩反压导致全界面不可点；重构弹窗为等宽对齐的表单布局。
+
+### ⚙️ 构建与发布流水线加速
+- **GitHub Actions 全平台提速**：引入 `prepare-release` 前置并行创建 Release 消除跨平台数百秒空等，启用 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`，macOS 拆为 `arm64` / `x86_64` 并发矩阵并恢复缓存，Linux 改用预编译 `cargo-deb` / `cargo-generate-rpm`，并添加 `paths-ignore` 与并发取消策略。
+
+---
+
 # 🚀 VProxy v1.17.8 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.8** 正式发布！本版本重点打通 **链式代理测速闭环**、修复 **软件流量统计进程缺失与 CDN 优选节点国家误判**，并完成 **控制台、分流规则、节点池、订阅源、流量排行与路由跟踪全链路界面精简重构**：
