@@ -416,8 +416,19 @@ fn build_hysteria2(node: &Node, plan: &RoutingPlan) -> Result<Value> {
             json!({ "type": obfs_type, "password": password }),
         );
     }
-    if plan.outbounds.udp_port_hopping && !plan.outbounds.hop_ports.trim().is_empty() {
-        outbound.insert("hop_interval".into(), json!("30s"));
+    let hop_ports_raw = string_value(&node.config, &["ports", "mport", "mports"])
+        .map(str::to_owned)
+        .or_else(|| {
+            plan.outbounds
+                .udp_port_hopping
+                .then(|| plan.outbounds.hop_ports.clone())
+        });
+    if let Some(raw_ports) = hop_ports_raw {
+        if let Ok(server_ports) = crate::proxy::types::format_sing_box_hop_ports(&raw_ports) {
+            outbound.remove("server_port");
+            outbound.insert("server_ports".into(), json!(server_ports));
+            outbound.insert("hop_interval".into(), json!("30s"));
+        }
     }
     outbound.insert(
         "tls".into(),

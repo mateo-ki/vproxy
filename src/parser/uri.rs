@@ -30,6 +30,9 @@ pub fn parse_uri(uri: &str, source_id: Option<&str>) -> Option<Node> {
     if lower.starts_with("trojan://") {
         return parse_trojan(&uri, source_id);
     }
+    if lower.starts_with("anytls://") {
+        return parse_anytls(&uri, source_id);
+    }
     if lower.starts_with("tuic://") {
         return parse_tuic(&uri, source_id);
     }
@@ -274,7 +277,11 @@ fn parse_vless(uri: &str, source_id: Option<&str>) -> Option<Node> {
         if uuid.is_empty() {
             return None;
         }
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(443);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -354,7 +361,11 @@ fn parse_trojan(uri: &str, source_id: Option<&str>) -> Option<Node> {
         if password.is_empty() {
             return None;
         }
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(443);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -427,7 +438,11 @@ fn parse_hysteria2(uri: &str, source_id: Option<&str>) -> Option<Node> {
             .replacen("HY2://", "hysteria2://", 1);
     if let Ok(url) = Url::parse(&normalized) {
         let auth = percent_decode(url.username());
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(443);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -539,7 +554,11 @@ fn parse_tuic(uri: &str, source_id: Option<&str>) -> Option<Node> {
     let (mut uuid, mut password, host, port, name, q) = if let Ok(url) = Url::parse(uri) {
         let u = percent_decode(url.username());
         let p = url.password().map(percent_decode).unwrap_or_default();
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(443);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -713,7 +732,11 @@ fn parse_wireguard(uri: &str, source_id: Option<&str>) -> Option<Node> {
         .replacen("WG://", "wireguard://", 1);
     let (mut private_key, host, port, name, q) = if let Ok(url) = Url::parse(&normalized) {
         let pk = percent_decode(url.username());
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(51820);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -842,7 +865,11 @@ fn parse_wireguard(uri: &str, source_id: Option<&str>) -> Option<Node> {
 fn parse_hysteria1(uri: &str, source_id: Option<&str>) -> Option<Node> {
     let (mut auth, host, port, name, q) = if let Ok(url) = Url::parse(uri) {
         let auth = percent_decode(url.username());
-        let host = url.host_str()?.to_string();
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = url.port().unwrap_or(443);
         let name = url.fragment().map(percent_decode).unwrap_or_default();
         let q = parse_query(url.query().unwrap_or(""));
@@ -1396,6 +1423,109 @@ fn parse_shadowtls(uri: &str, source_id: Option<&str>) -> Option<Node> {
     ))
 }
 
+/// `anytls://password@host:port?sni=example.com&fp=chrome&alpn=h2,http/1.1&insecure=1#name`
+fn parse_anytls(uri: &str, source_id: Option<&str>) -> Option<Node> {
+    let (password, host, port, q, name) = if let Ok(url) = Url::parse(uri) {
+        let user = percent_decode(url.username());
+        let password = match url.password() {
+            Some(p) => {
+                let p_dec = percent_decode(p);
+                if user.is_empty() {
+                    p_dec
+                } else {
+                    format!("{user}:{p_dec}")
+                }
+            }
+            None => user,
+        };
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = url.port().unwrap_or(443);
+        let name = url.fragment().map(percent_decode).unwrap_or_default();
+        let q = parse_query(url.query().unwrap_or(""));
+        (password, host, port, q, name)
+    } else {
+        let (_scheme, password, port, host, query, name) = parse_authority(uri)?;
+        let q = parse_query(&query);
+        (password, host, port, q, name)
+    };
+    if password.is_empty() || host.is_empty() {
+        return None;
+    }
+
+    let mut config = json!({
+        "type": "anytls",
+        "server": host,
+        "port": port,
+        "password": password,
+        "name": name,
+        "skip-cert-verify": query_insecure(&q),
+        "udp": q.get("udp").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")).unwrap_or(true),
+    });
+    if let Some(obj) = config.as_object_mut() {
+        if let Some(sni) = q
+            .get("sni")
+            .or_else(|| q.get("servername"))
+            .or_else(|| q.get("server_name"))
+            .or_else(|| q.get("peer"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("sni".into(), json!(sni));
+        }
+        if let Some(fp) = q
+            .get("fp")
+            .or_else(|| q.get("client-fingerprint"))
+            .or_else(|| q.get("client_fingerprint"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("client-fingerprint".into(), json!(fp));
+        }
+        if let Some(alpn) = q.get("alpn").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let list: Vec<&str> = alpn
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                obj.insert("alpn".into(), json!(list));
+            }
+        }
+        for key in [
+            "idle-session-check-interval",
+            "idle-session-timeout",
+            "min-idle-session",
+        ] {
+            if let Some(num) = q.get(key).and_then(|s| s.trim().parse::<u64>().ok()) {
+                obj.insert(key.into(), json!(num));
+            }
+        }
+        let sec_is_reality = q
+            .get("security")
+            .is_some_and(|s| s.eq_ignore_ascii_case("reality"));
+        if sec_is_reality || q.contains_key("pbk") {
+            let mut ro = serde_json::Map::new();
+            if let Some(pbk) = q.get("pbk").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                ro.insert("public-key".into(), json!(pbk));
+            }
+            if let Some(sid) = q.get("sid").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                ro.insert("short-id".into(), json!(sid));
+            }
+            if let Some(spx) = q.get("spx").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                ro.insert("spider-x".into(), json!(spx));
+            }
+            obj.insert("reality-opts".into(), serde_json::Value::Object(ro));
+        }
+    }
+    Some(make_node(
+        "anytls", &name, &host, port, uri, config, source_id,
+    ))
+}
+
 fn parse_port_value(v: &serde_json::Value) -> Option<u16> {
     if let Some(n) = v.as_u64() {
         return u16::try_from(n).ok();
@@ -1719,6 +1849,58 @@ mod tests {
             Some("stls-pass")
         );
         assert_eq!(opts.get("version").and_then(|v| v.as_u64()), Some(3));
+    }
+
+    #[test]
+    fn parses_anytls_uri_with_tls_and_session_options() {
+        let uri = "anytls://secret@anytls.example.com:8443?sni=cdn.example.com&fp=chrome&alpn=h2,http/1.1&insecure=1&idle-session-check-interval=30&idle-session-timeout=30&min-idle-session=2#MyAnyTLS";
+        let node = parse_uri(uri, None).expect("anytls parse");
+        assert_eq!(node.protocol, "anytls");
+        assert_eq!(node.name, "MyAnyTLS");
+        assert_eq!(node.server, "anytls.example.com");
+        assert_eq!(node.port, 8443);
+        assert_eq!(
+            node.config.get("password").and_then(|v| v.as_str()),
+            Some("secret")
+        );
+        assert_eq!(
+            node.config.get("sni").and_then(|v| v.as_str()),
+            Some("cdn.example.com")
+        );
+        assert_eq!(
+            node.config
+                .get("client-fingerprint")
+                .and_then(|v| v.as_str()),
+            Some("chrome")
+        );
+        assert_eq!(
+            node.config
+                .get("skip-cert-verify")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(node.config.get("alpn"), Some(&json!(["h2", "http/1.1"])));
+        assert_eq!(
+            node.config
+                .get("idle-session-check-interval")
+                .and_then(|v| v.as_u64()),
+            Some(30)
+        );
+        assert_eq!(
+            node.config.get("min-idle-session").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+
+        let colon_pw = parse_uri(
+            "anytls://user:pass@[2001:db8::1]:443?sni=v6.example.com#V6",
+            None,
+        )
+        .expect("anytls ipv6 + colon password");
+        assert_eq!(colon_pw.server, "2001:db8::1");
+        assert_eq!(
+            colon_pw.config.get("password").and_then(|v| v.as_str()),
+            Some("user:pass")
+        );
     }
 
     #[test]

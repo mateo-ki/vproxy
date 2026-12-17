@@ -1572,6 +1572,54 @@ fn security_privacy_protections_generate_expected_configs() {
         "chrome"
     );
     assert_eq!(sing_box_outbounds[0]["hop_interval"], "30s");
+    assert_eq!(
+        sing_box_outbounds[0]["server_ports"],
+        json!(["30000:50000"])
+    );
+    assert!(sing_box_outbounds[0].get("server_port").is_none());
+
+    // TUIC 不支持多端口跳跃，绝不能注入 ports；Hysteria2 才允许注入合法范围
+    let tuic_node = node(
+        "tuic",
+        json!({"server": "5.6.7.8", "port": 443, "uuid": "11111111-1111-1111-1111-111111111111", "password": "pass"}),
+    );
+    let tuic_cfg = build_mihomo_config(
+        &tuic_node,
+        MihomoConfigOptions {
+            udp_port_hopping: true,
+            hop_ports: "20000-40000".to_string(),
+            ..MihomoConfigOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(tuic_cfg["proxies"][0].get("ports").is_none());
+
+    let hy2_cfg = build_mihomo_config(
+        &hy2_node,
+        MihomoConfigOptions {
+            udp_port_hopping: true,
+            hop_ports: "20000–40000，45000".to_string(),
+            ..MihomoConfigOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hy2_cfg["proxies"][0]["ports"], "20000-40000,45000");
+
+    // 校验非法端口范围被拦截（避免生成导致断网/内核启动失败的配置）
+    assert!(MihomoConfigOptions {
+        udp_port_hopping: true,
+        hop_ports: "40000-20000".to_string(),
+        ..MihomoConfigOptions::default()
+    }
+    .validate()
+    .is_err());
+    assert!(MihomoConfigOptions {
+        udp_port_hopping: true,
+        hop_ports: "invalid-port".to_string(),
+        ..MihomoConfigOptions::default()
+    }
+    .validate()
+    .is_err());
 
     let sing_box_rules = sing_box_cfg["route"]["rules"]
         .as_array()

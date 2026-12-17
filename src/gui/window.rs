@@ -435,13 +435,26 @@ impl VpnApp {
                 return false;
             }
         }
-        // 释放节点库缓存与工作集：这条是原来"隐藏到托盘"就有的行为，保留。
+        // 释放节点列表/视图缓存、节点库缓存与工作集，托盘常驻期间不保留全量节点副本；
+        // 选中节点快照（selected_proxy_node_snapshot）保持不变，不影响开关代理或唤醒恢复。
+        self.release_transient_gui_caches();
         let db = self.db.clone();
         self.rt.spawn(async move {
             db.trim_cached_pools().await;
         });
         crate::platform::trim_working_set();
         true
+    }
+
+    pub(crate) fn release_transient_gui_caches(&mut self) {
+        self.nodes.clear();
+        self.nodes.shrink_to_fit();
+        self.source_modal_nodes.clear();
+        self.source_modal_nodes.shrink_to_fit();
+        self.proxy_nodes.clear();
+        self.proxy_nodes.shrink_to_fit();
+        self.proxy_view = None;
+        self.proxy_nodes_rev = self.proxy_nodes_rev.wrapping_add(1);
     }
 
     /// 从托盘叫回来：把窗口放回停放前记下位置和大小，并夺回焦点。
@@ -455,6 +468,12 @@ impl VpnApp {
         self.parked_at = None;
         self.was_minimized = false;
         self.restore_cooldown_frames = 12;
+        if self.nodes.is_empty() && self.node_total > 0 {
+            self.reload_nodes();
+        }
+        if self.proxy_nodes.is_empty() {
+            self.reload_proxy_nodes();
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -808,5 +827,47 @@ pub(crate) fn resize_handle_rects(
                 Cursor::ResizeNwSe,
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tray_cache_release_tests {
+    #[test]
+    fn release_transient_gui_caches_clears_lists_but_preserves_selected_snapshot() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let node = crate::models::NodeSummary {
+            id: "node-1".into(),
+            source_id: Some("src-1".into()),
+            protocol: "vless".into(),
+            name: "Selected-US".into(),
+            server: "1.2.3.4".into(),
+            port: 443,
+            country: Some("US".into()),
+            latency_ms: Some(120),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: chrono::Utc::now(),
+        };
+        app.nodes.push(node.clone());
+        app.source_modal_nodes.push(node.clone());
+        app.proxy_nodes.push(node.clone());
+        app.selected_proxy_node_id = Some("node-1".into());
+        app.selected_proxy_node_name = Some("Selected-US".into());
+        app.selected_proxy_node_snapshot = Some(node);
+
+        let rev_before = app.proxy_nodes_rev;
+        app.release_transient_gui_caches();
+
+        assert!(app.nodes.is_empty());
+        assert!(app.source_modal_nodes.is_empty());
+        assert!(app.proxy_nodes.is_empty());
+        assert!(app.proxy_view.is_none());
+        assert_ne!(app.proxy_nodes_rev, rev_before);
+        assert_eq!(app.selected_proxy_node_id.as_deref(), Some("node-1"));
+        assert_eq!(app.selected_proxy_node_name.as_deref(), Some("Selected-US"));
+        assert!(app.selected_proxy_node_snapshot.is_some());
     }
 }

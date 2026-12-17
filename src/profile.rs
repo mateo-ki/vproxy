@@ -166,7 +166,7 @@ pub fn to_json(profile: &UnifiedProfile) -> Result<String> {
 
 /// 解析 YAML 或 JSON 文本为 UnifiedProfile
 pub fn from_str(content: &str) -> Result<UnifiedProfile> {
-    let trimmed = content.trim();
+    let trimmed = content.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         anyhow::bail!("配置文件内容为空");
     }
@@ -305,54 +305,7 @@ pub async fn import_unified_profile(
     if let Some(ref settings) = profile.settings {
         if !merge_mode {
             let _ = db
-                .update_settings(crate::models::UpdateSettings {
-                    auto_fetch_enabled: Some(settings.auto_fetch_enabled),
-                    auto_fetch_interval_min: Some(settings.auto_fetch_interval_min),
-                    auto_speedtest_enabled: Some(settings.auto_speedtest_enabled),
-                    fetch_concurrency: Some(settings.fetch_concurrency),
-                    fetch_timeout_secs: Some(settings.fetch_timeout_secs),
-                    speedtest_concurrency: Some(settings.speedtest_concurrency),
-                    speedtest_timeout_ms: Some(settings.speedtest_timeout_ms),
-                    speedtest_download: Some(settings.speedtest_download),
-                    download_test_ms: Some(settings.download_test_ms),
-                    http_server_enabled: Some(settings.http_server_enabled),
-                    close_to_tray: Some(settings.close_to_tray),
-                    exclude_keywords: Some(settings.exclude_keywords.clone()),
-                    failover_latency_ms: Some(settings.failover_latency_ms),
-                    speedtest_parallel_kernels: Some(settings.speedtest_parallel_kernels),
-                    speedtest_persistent_kernel: Some(settings.speedtest_persistent_kernel),
-                    speedtest_reuse_minutes: Some(settings.speedtest_reuse_minutes),
-                    speedtest_conditional_isolation: Some(settings.speedtest_conditional_isolation),
-                    speedtest_download_top_n: Some(settings.speedtest_download_top_n),
-                    speedtest_dedup_egress: Some(settings.speedtest_dedup_egress),
-                    speedtest_tcp_ping_only: Some(settings.speedtest_tcp_ping_only),
-                    bandwidth_guard: Some(settings.bandwidth_guard),
-                    bandwidth_min_kbps: Some(settings.bandwidth_min_kbps),
-                    publisher_api: Some(settings.publisher_api.clone()),
-                    publisher_token: Some(settings.publisher_token.clone()),
-                    ui_theme: Some(settings.ui_theme.clone()),
-                    app_icon_style: Some(settings.app_icon_style.clone()),
-                    ui_language: Some(settings.ui_language.clone()),
-                    ui_scale: Some(settings.ui_scale),
-                    ui_dark: Some(settings.ui_dark),
-                    sidebar_expanded: Some(settings.sidebar_expanded),
-                    kernel_source: Some(settings.kernel_source.clone()),
-                    firewall_auto_allow: Some(settings.firewall_auto_allow),
-                    auto_failover: Some(settings.auto_failover),
-                    insider_channel: Some(settings.insider_channel),
-                    speedtest_auto_refill: Some(settings.speedtest_auto_refill),
-                    auto_prepare_kernel: Some(settings.auto_prepare_kernel),
-                    launch_as_admin: Some(settings.launch_as_admin),
-                    launch_at_startup: Some(settings.launch_at_startup),
-                    speedtest_added_source: Some(settings.speedtest_added_source),
-                    auto_rearm_system_proxy: Some(settings.auto_rearm_system_proxy),
-                    gist_pages: Some(settings.gist_pages),
-                    gist_queries: Some(settings.gist_queries.clone()),
-                    window_size: Some(settings.window_size.clone()),
-                    console_tabs: Some(settings.console_tabs.clone()),
-                    dashboard_ui_mode: Some(settings.dashboard_ui_mode.clone()),
-                    speedtest_url: Some(settings.speedtest_url.clone()),
-                })
+                .update_settings(crate::models::UpdateSettings::from(settings))
                 .await?;
             summary.settings_updated = true;
         }

@@ -29,8 +29,9 @@ pub struct Database {
     /// 按来源缓存已打开的节点库连接池。每次新建池（含迁移检查）要上百毫秒，
     /// 全量扫描 35+ 个分源库时逐次新建是启动 scrub 和首页加载慢的主因。
     /// 克隆共享同一缓存；删除/换名库文件前必须先 take/close 对应池。
-    pub(crate) node_pools:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SqlitePool>>>,
+    pub(crate) node_pools: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (SqlitePool, std::time::Instant)>>,
+    >,
     /// 全局节点摘要内存级预热缓存（NodeSummary Cache）。
     /// 解决跨分片无条件扫描导致筛选极慢的瓶颈，使节点池多维过滤、排序与分页达到 1ms 级极速响应。
     pub(crate) node_summaries_cache:
@@ -50,7 +51,7 @@ impl Database {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(10))
-            .pragma("cache_size", "-4000")
+            .pragma("cache_size", "-2000")
             .pragma("temp_store", "1")
             .pragma("mmap_size", "0");
         let pool = SqlitePoolOptions::new()
@@ -153,8 +154,9 @@ impl Database {
         let key = Self::node_pool_cache_key(source_id);
         {
             let mut pools = self.node_pools.lock().unwrap();
-            if let Some(pool) = pools.get(&key) {
+            if let Some((pool, last_used)) = pools.get_mut(&key) {
                 if !pool.is_closed() {
+                    *last_used = std::time::Instant::now();
                     return Ok(pool.clone());
                 } else {
                     pools.remove(&key);
@@ -162,7 +164,10 @@ impl Database {
             }
         }
         let pool = Self::connect_node_pool(&self.node_db_path(source_id)).await?;
-        self.node_pools.lock().unwrap().insert(key, pool.clone());
+        self.node_pools
+            .lock()
+            .unwrap()
+            .insert(key, (pool.clone(), std::time::Instant::now()));
         Ok(pool)
     }
 
@@ -176,7 +181,7 @@ impl Database {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(10))
-            .pragma("cache_size", "-2000")
+            .pragma("cache_size", "-512")
             .pragma("temp_store", "1")
             .pragma("mmap_size", "0");
         let pool = SqlitePoolOptions::new()
@@ -195,7 +200,7 @@ impl Database {
         source_id: Option<&str>,
     ) -> Result<Option<SqlitePool>> {
         let key = Self::node_pool_cache_key(source_id);
-        if let Some(pool) = self.node_pools.lock().unwrap().remove(&key) {
+        if let Some((pool, _)) = self.node_pools.lock().unwrap().remove(&key) {
             return Ok(Some(pool));
         }
         let path = self.node_db_path(source_id);
@@ -208,29 +213,61 @@ impl Database {
     /// 关闭并移除缓存的节点库连接池。删除库文件前必须调用。
     pub(crate) async fn close_node_pool(&self, source_id: Option<&str>) {
         let key = Self::node_pool_cache_key(source_id);
-        let pool = self.node_pools.lock().unwrap().remove(&key);
-        if let Some(pool) = pool {
+        let entry = self.node_pools.lock().unwrap().remove(&key);
+        if let Some((pool, _)) = entry {
             let _ = pool.close().await;
         }
     }
 
-    /// 整理所有缓存的节点库连接池，释放底层 SQLite 未使用的缓存页。
-    /// 注意：绝对不能破坏性地对连接池调用 pool.close()，否则其他并发查询（如启动代理、
-    /// 测速后刷新可用节点）会立即抛出 "attempted to acquire a connection on a closed pool"。
+    /// 整理所有缓存的节点库连接池：淘汰长期闲置的分库池（仅从缓存摘除、依靠最后一个引用 Drop 自动关闭，
+    /// 绝不对并发持有者破坏性调用 pool.close()），并在保留池及主库上释放未使用缓存页。
     pub async fn trim_cached_pools(&self) {
-        let pools: Vec<SqlitePool> = {
-            let pools = self.node_pools.lock().unwrap();
-            pools.values().cloned().collect()
+        self.trim_cached_pools_with_limits(Duration::from_secs(90), 6)
+            .await;
+    }
+
+    pub(crate) async fn trim_cached_pools_with_limits(&self, max_idle: Duration, keep_max: usize) {
+        let (kept_pools, _evicted): (Vec<SqlitePool>, Vec<SqlitePool>) = {
+            let mut pools = self.node_pools.lock().unwrap();
+            let mut ordered: Vec<(String, std::time::Instant)> =
+                pools.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+            ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+            let mut keep_keys = std::collections::HashSet::new();
+            for (k, ts) in ordered {
+                if keep_keys.len() < keep_max && ts.elapsed() <= max_idle {
+                    keep_keys.insert(k);
+                }
+            }
+
+            let evict_keys: Vec<String> = pools
+                .keys()
+                .filter(|k| !keep_keys.contains(*k))
+                .cloned()
+                .collect();
+            let mut evicted = Vec::with_capacity(evict_keys.len());
+            for k in evict_keys {
+                if let Some((pool, _)) = pools.remove(&k) {
+                    evicted.push(pool);
+                }
+            }
+            let kept = pools.values().map(|(p, _)| p.clone()).collect();
+            (kept, evicted)
         };
-        for pool in pools {
+        for pool in kept_pools {
             if !pool.is_closed() {
                 let _ = sqlx::query("PRAGMA shrink_memory;").execute(&pool).await;
             }
         }
-        // 同时释放主库连接池中未使用的缓存页
+        // 同时释放主库连接池中未使用的缓存页与归档 WAL
+        let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE);")
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query("PRAGMA shrink_memory;")
             .execute(&self.pool)
             .await;
+        // 同步清空任何滞留的全量节点摘要内存缓存，确保闲置/托盘时不常驻节点副本
+        self.invalidate_node_cache().await;
     }
 
     pub(crate) async fn find_node_pool(&self, id: &str) -> Result<Option<SqlitePool>> {

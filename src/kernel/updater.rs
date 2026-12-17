@@ -2754,4 +2754,78 @@ mod source_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(results.len(), 5);
     }
+
+    #[test]
+    fn cleanup_stale_kernel_backups_removes_timestamped_keeps_primary_and_rollback() {
+        let dir =
+            std::env::temp_dir().join(format!("vproxy-cleanup-backups-{}", uuid::Uuid::new_v4()));
+        let vp_dir = dir.join("vpcore");
+        std::fs::create_dir_all(&vp_dir).unwrap();
+        let exe = vp_dir.join("vpcore.exe");
+        let single_backup = vp_dir.join("vpcore.exe.backup");
+        let stale_ts = vp_dir.join("vpcore.exe.backup-20261116");
+        let stale_tmp = vp_dir.join(".vpcore.exe.staging");
+
+        std::fs::write(&exe, b"main").unwrap();
+        std::fs::write(&single_backup, b"bak").unwrap();
+        std::fs::write(&stale_ts, b"old-ts").unwrap();
+        std::fs::write(&stale_tmp, b"tmp").unwrap();
+
+        let removed = cleanup_stale_kernel_backups(&dir);
+        assert_eq!(removed, 2);
+        assert!(exe.exists());
+        assert!(single_backup.exists());
+        assert!(!stale_ts.exists());
+        assert!(!stale_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 清理 `data/kernels` 各子目录下历史遗留的带时间戳备份与未完成暂存文件（如 `*.backup-2026...`、`*.tmp`、`*.staging*`），
+/// 保留主可执行文件及最近 1 份回滚用的 `*.backup` 不动。返回清理的文件数。
+pub fn cleanup_stale_kernel_backups(root: &Path) -> usize {
+    let mut removed = 0usize;
+    let Ok(sub_dirs) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for dir_entry in sub_dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let entries: Vec<std::path::PathBuf> = files.flatten().map(|e| e.path()).collect();
+        let has_primary = entries.iter().any(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    !name.contains(".backup")
+                        && !name.contains(".staging")
+                        && !name.ends_with(".tmp")
+                        && !name.ends_with(".dat")
+                        && !name.ends_with(".mmdb")
+                        && !name.ends_with(".db")
+                        && !name.ends_with(".json")
+                })
+        });
+        if !has_primary {
+            continue;
+        }
+        for file_path in entries {
+            if !file_path.is_file() {
+                continue;
+            }
+            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if (name.contains(".backup-") || name.contains(".staging") || name.ends_with(".tmp"))
+                && std::fs::remove_file(&file_path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }

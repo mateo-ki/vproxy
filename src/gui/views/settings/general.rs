@@ -119,8 +119,35 @@ impl VpnApp {
             );
         });
 
+        let live_cfg_path = crate::config_file::active_controller()
+            .map(|c| c.path().to_path_buf())
+            .unwrap_or_else(crate::config_file::default_config_file_path);
+        let live_cfg_hint = format!(
+            "单文件修改即可控制所有配置（支持局部改写与自动热重载）：{}",
+            live_cfg_path.display()
+        );
         let backup_status_hint = self.profile_status.clone();
         settings_group(ui, "配置备份与迁移", None, |ui| {
+            settings_row(
+                ui,
+                "general_live_config_file",
+                "实时主配置文件",
+                Some(&live_cfg_hint),
+                |ui| {
+                    if ui.button("打开配置").clicked() {
+                        if !live_cfg_path.exists() {
+                            crate::config_file::spawn_sync_from_db(self.db.clone());
+                        }
+                        let _ = crate::platform::shell_open(&live_cfg_path);
+                    }
+                    if ui.button("立即重载").clicked() {
+                        self.reload_from_live_config_file();
+                    }
+                },
+            );
+
+            settings_divider(ui);
+
             settings_row(
                 ui,
                 "general_backup_local",

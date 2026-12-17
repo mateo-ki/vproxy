@@ -649,20 +649,12 @@ impl BackendCompiler for MihomoCompiler {
             }
         }
 
-        // UDP 端口跳跃
-        if plan.outbounds.udp_port_hopping && !plan.outbounds.hop_ports.trim().is_empty() {
-            let ports_str = plan.outbounds.hop_ports.trim().to_string();
-            for p in &mut candidate_proxies {
-                if let Some(obj) = p.as_object_mut() {
-                    let p_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(p_type, "hysteria" | "hysteria2" | "tuic")
-                        && !obj.contains_key("ports")
-                    {
-                        obj.insert("ports".into(), Value::String(ports_str.clone()));
-                    }
-                }
-            }
-        }
+        // UDP 端口跳跃（仅 Hysteria / Hysteria2；共用格式化与过滤实现）
+        crate::proxy::mihomo::inject_mihomo_hop_ports(
+            &mut candidate_proxies,
+            plan.outbounds.udp_port_hopping,
+            &plan.outbounds.hop_ports,
+        );
 
         let candidate_names: Vec<String> = candidate_proxies
             .iter()

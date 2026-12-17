@@ -152,6 +152,27 @@ impl VpnApp {
 
     pub(crate) fn poll_bg(&mut self, ctx: &egui::Context) {
         let mut need_repaint = false;
+        let config_changed =
+            self.config_reload_rx
+                .as_mut()
+                .is_some_and(|rx| match rx.has_changed() {
+                    Ok(true) => {
+                        let _ = rx.borrow_and_update();
+                        true
+                    }
+                    _ => false,
+                });
+        if config_changed {
+            let db = self.db.clone();
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                if let (Ok(settings), Ok(routing)) =
+                    (db.get_settings().await, db.get_proxy_config().await)
+                {
+                    let _ = tx.send(BgMsg::ConfigFileSynced { settings, routing });
+                }
+            });
+        }
         // API actions also revoke GUI work. They have no GUI completion message,
         // so reconcile the request owner even when old preparation returns early.
         if let Some(request) = self.proxy_busy_request {
@@ -171,14 +192,17 @@ impl VpnApp {
             self.switching_node_id = None;
             need_repaint = true;
         }
-        // 服务连通性检测的自动刷新（每 60s 一轮；代理运行走代理、未运行走直连）
-        self.maybe_check_services();
-        // 本软件 CPU/内存/磁盘 占用采样（500ms 一次差分）
-        self.update_perf_stats();
-        // 局域网 IP 每 60 秒刷新一次（切换网络后能跟上）
-        if self.last_lan_ip_check.elapsed() > std::time::Duration::from_secs(60) {
-            self.last_lan_ip_check = std::time::Instant::now();
-            self.lan_ip = crate::gui::views::proxy::charts::detect_lan_ip();
+        let window_hidden = self.parked || self.was_minimized;
+        if !window_hidden {
+            // 服务连通性检测的自动刷新（每 60s 一轮；代理运行走代理、未运行走直连）
+            self.maybe_check_services();
+            // 本软件 CPU/内存/磁盘 占用采样（500ms 一次差分）
+            self.update_perf_stats();
+            // 局域网 IP 每 60 秒刷新一次（切换网络后能跟上）
+            if self.last_lan_ip_check.elapsed() > std::time::Duration::from_secs(60) {
+                self.last_lan_ip_check = std::time::Instant::now();
+                self.lan_ip = crate::gui::views::proxy::charts::detect_lan_ip();
+            }
         }
         loop {
             match self.rx.try_recv() {
@@ -546,6 +570,7 @@ impl VpnApp {
                         },
                         BgMsg::ProfileImported(res) => match res {
                             Ok(summary) => {
+                                crate::config_file::spawn_sync_from_db(self.db.clone());
                                 self.profile_status = Some((
                                         format!(
                                             "配置恢复成功：新增 {} 个源，更新 {} 个源，导入 {} 个自建节点",
@@ -573,6 +598,25 @@ impl VpnApp {
                                 self.profile_status = Some((format!("导入配置失败: {err}"), true));
                             }
                         },
+                        BgMsg::ConfigFileSynced { settings, routing } => {
+                            self.settings = settings;
+                            self.auto_failover = self.settings.auto_failover;
+                            self.sync_edit_settings();
+                            self.set_proxy_config(routing);
+                            self.selected_proxy_node_id =
+                                self.proxy_config.selected_node_id.clone();
+                            self.selected_proxy_node_name =
+                                self.proxy_config.selected_node_name.clone();
+                            self.selected_proxy_node_snapshot = self
+                                .proxy_config
+                                .selected_node_snapshot
+                                .as_ref()
+                                .map(crate::models::Node::summary);
+                            self.request_full_reload();
+                            self.status = "检测到主配置文件更新，已自动重载生效".into();
+                            self.profile_status =
+                                Some(("已从 vproxy.yaml 自动同步最新配置".into(), false));
+                        }
                         BgMsg::FetchHistory(rows) => {
                             let mut buckets: std::collections::HashMap<
                                 String,
@@ -1764,11 +1808,41 @@ impl VpnApp {
                                 prec.download_rate += (delta_down as f64 / dt_val) as u64;
                             }
 
-                            // 清理已经断开关闭的连接记录
+                            // 清理已经断开关闭的连接记录，并限制内存统计表规模防止长期运行膨胀
                             self.conn_prev_traffic
                                 .retain(|id, _| active_conn_ids.contains(id));
                             self.conn_process_cache
                                 .retain(|id, _| active_conn_ids.contains(id));
+                            prune_map_by_score(&mut self.node_traffic_records, 250, 150, |r| {
+                                (
+                                    r.active_conns > 0,
+                                    r.upload_bytes.saturating_add(r.download_bytes),
+                                )
+                            });
+                            prune_map_by_score(&mut self.domain_traffic_records, 600, 400, |r| {
+                                (
+                                    r.active_conns > 0,
+                                    r.upload_bytes.saturating_add(r.download_bytes),
+                                )
+                            });
+                            prune_map_by_score(&mut self.process_traffic_records, 250, 150, |r| {
+                                (
+                                    r.active_conns > 0,
+                                    r.upload_bytes.saturating_add(r.download_bytes),
+                                )
+                            });
+                            prune_map_by_score(&mut self.rule_tally, 4000, 2000, |count| {
+                                (false, (*count).max(0) as u64)
+                            });
+                            prune_map_by_score(&mut self.recent_rule_hit_details, 300, 200, |q| {
+                                (
+                                    false,
+                                    q.iter()
+                                        .map(|d| d.hits as u64)
+                                        .sum::<u64>()
+                                        .max(q.len() as u64),
+                                )
+                            });
 
                             let down_kb = self.traffic_down_rate as f32 / 1024.0;
                             let up_kb = self.traffic_up_rate as f32 / 1024.0;
@@ -1964,6 +2038,33 @@ impl VpnApp {
     }
 }
 
+/// 按活跃状态与累计指标裁剪内存统计表，防止长期运行后无限增长。
+pub(crate) fn prune_map_by_score<K, V>(
+    map: &mut std::collections::HashMap<K, V>,
+    trigger_len: usize,
+    target_len: usize,
+    score_fn: impl Fn(&V) -> (bool, u64),
+) where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if map.len() <= trigger_len {
+        return;
+    }
+    let mut scored: Vec<(K, bool, u64)> = map
+        .iter()
+        .map(|(k, v)| {
+            let (active, metric) = score_fn(v);
+            (k.clone(), active, metric)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let active_count = scored.iter().filter(|x| x.1).count();
+    let keep_count = target_len.max(active_count);
+    let keep_keys: std::collections::HashSet<K> =
+        scored.into_iter().take(keep_count).map(|x| x.0).collect();
+    map.retain(|k, _| keep_keys.contains(k));
+}
+
 #[cfg(test)]
 mod system_proxy_callback_tests {
     use super::*;
@@ -2137,5 +2238,42 @@ mod system_proxy_callback_tests {
         assert!(!app.kernel_member_switching);
         assert!(app.service_checks_running);
         assert_eq!(app.status, "已切换 PROXY → 日本-1");
+    }
+
+    #[test]
+    fn window_hidden_skips_service_and_perf_polling() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.rx = rx;
+        app.last_service_check = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        app.last_lan_ip_check = std::time::Instant::now();
+
+        app.was_minimized = true;
+        app.poll_bg(&egui::Context::default());
+        assert!(!app.service_checks_running);
+
+        app.was_minimized = false;
+        app.parked = true;
+        app.poll_bg(&egui::Context::default());
+        assert!(!app.service_checks_running);
+
+        app.parked = false;
+        app.poll_bg(&egui::Context::default());
+        assert!(app.service_checks_running);
+    }
+
+    #[test]
+    fn prune_map_by_score_keeps_active_and_top_entries() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("small_idle", (false, 10_u64));
+        map.insert("mid_idle", (false, 50_u64));
+        map.insert("top_idle", (false, 100_u64));
+        map.insert("low_active", (true, 1_u64));
+
+        prune_map_by_score(&mut map, 3, 2, |v| *v);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("low_active"));
+        assert!(map.contains_key("top_idle"));
     }
 }

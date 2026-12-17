@@ -49,10 +49,10 @@ pub use widgets::*;
 #[allow(dead_code)]
 const GIST_PAGE_RETRIES: usize = 2;
 
-/// 侧栏两种宽度：收起 = 只有图标（64，和以前一模一样），展开 = 图标 + 短名。
-/// 展开那档 = 图标区 44 + 文字位 86 + 右内边距 10；判据直接引这两个常量，不各写各的数。
+/// 侧栏两种宽度：收起 = 只有图标（64），展开 = 图标 + 正文同字号短名。
+/// 展开档 = 外边距 16 + 图标区 44 + 正文文字位 66 + 右内边距 10 = 136。
 pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
-pub(crate) const SIDEBAR_EXPANDED_WIDTH: f32 = 110.0;
+pub(crate) const SIDEBAR_EXPANDED_WIDTH: f32 = 136.0;
 
 struct ProxyMaintenanceTask(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -433,6 +433,8 @@ pub struct VpnApp {
     pub(crate) node_traffic_search: String,
     /// 流量统计抽屉当前标签页（节点 / 域名 / 软件进程）
     pub(crate) traffic_stat_tab: crate::gui::types::TrafficStatTab,
+    /// 控制台首页「流量排行」卡片当前展示维度：false = 域名，true = 软件进程
+    pub(crate) dash_top_by_process: bool,
     /// 域名 / 进程页各自的排序与搜索状态
     pub(crate) domain_traffic_sort: crate::gui::types::NodeTrafficSort,
     pub(crate) domain_traffic_search: String,
@@ -641,6 +643,7 @@ pub struct VpnApp {
     pub(crate) settings_seeded: bool,
     /// 系统设置页当前分区（通用 / 外观 / 清理等），只活在这次运行里。
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) config_reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
     pub(crate) cleanup_state: crate::gui::views::settings::cleanup::CleanupState,
     pub(crate) frame_count: u64,
     pub(crate) logo_texture: Option<egui::TextureHandle>,
@@ -944,6 +947,7 @@ impl VpnApp {
             node_traffic_sort: crate::gui::types::NodeTrafficSort::default(),
             node_traffic_search: String::new(),
             traffic_stat_tab: crate::gui::types::TrafficStatTab::default(),
+            dash_top_by_process: false,
             domain_traffic_sort: crate::gui::types::NodeTrafficSort::default(),
             domain_traffic_search: String::new(),
             process_traffic_sort: crate::gui::types::NodeTrafficSort::default(),
@@ -1102,6 +1106,7 @@ impl VpnApp {
             applied_ui_dark: false,
             settings_seeded: false,
             settings_tab: SettingsTab::default(),
+            config_reload_rx: crate::config_file::active_controller().map(|c| c.subscribe()),
             cleanup_state: crate::gui::views::settings::cleanup::CleanupState::default(),
             frame_count: 0,
             logo_texture: None,
@@ -1336,7 +1341,7 @@ impl VpnApp {
                 }
             }
         }
-        if self.last_service_check.elapsed() < std::time::Duration::from_secs(30) {
+        if self.last_service_check.elapsed() < std::time::Duration::from_secs(60) {
             return;
         }
         self.check_services_now();
@@ -1629,13 +1634,17 @@ impl VpnApp {
     pub(crate) fn reload_proxy_nodes(&mut self) {
         let Some(source_id) = self.selected_proxy_source_id.clone() else {
             self.proxy_nodes.clear();
+            self.proxy_view = None;
+            self.proxy_nodes_rev = self.proxy_nodes_rev.wrapping_add(1);
             return;
         };
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            // 只保留前 200 个最优延迟候选节点在内存中（用于状态栏、故障转移、命令面板等），
+            // 完整节点列表翻页走独立真 SQL 分页 `reload_nodes()`，不再把数千条节点全部常驻界面内存。
             let result = db
-                .list_available_nodes_for_source(&source_id)
+                .list_available_nodes_for_source_limited(&source_id, 200)
                 .await
                 .map_err(|error| error.to_string());
             let _ = tx.send(BgMsg::ProxyNodes(result));
@@ -3056,6 +3065,7 @@ impl VpnApp {
                 Err(rollback_error) => format!("{error}；恢复原生效配置失败: {rollback_error:#}"),
             });
         }
+        crate::config_file::spawn_sync_from_db(db.clone());
         Ok(ProxyConfigSaveResult {
             config: options,
             applied,
@@ -3819,7 +3829,7 @@ impl VpnApp {
         Some(client)
     }
 
-    pub(crate) fn poll_traffic_snapshot(&mut self) {
+    pub(crate) fn poll_traffic_snapshot(&mut self, skip_socket_lookup: bool) {
         let port = self.proxy_status.controller_port;
         let secret = self.proxy_status.controller_secret.clone();
         let tx = self.tx.clone();
@@ -3858,7 +3868,7 @@ impl VpnApp {
                                             m.process.as_deref(),
                                             m.process_path.as_deref(),
                                         );
-                                    let local_sock = if proc_opt.is_none() {
+                                    let local_sock = if proc_opt.is_none() && !skip_socket_lookup {
                                         crate::gui::widgets::parse_local_source_socket(&m, &net)
                                     } else {
                                         None
@@ -5076,6 +5086,9 @@ impl VpnApp {
         let input = self.build_update_settings();
         self.rt.spawn(async move {
             let res = db.update_settings(input).await.map_err(|e| e.to_string());
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::SettingsSaved(res));
         });
     }
@@ -5093,6 +5106,9 @@ impl VpnApp {
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string());
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::PublisherSaved(res));
         });
     }
@@ -5198,8 +5214,16 @@ impl VpnApp {
             );
             crate::platform::restore_and_repaint_main_window();
             self.restore_cooldown_frames = 12;
+        } else if !self.was_minimized && is_minimized {
+            self.last_auto_trim = std::time::Instant::now();
+            let db = self.db.clone();
+            self.rt.spawn(async move {
+                db.trim_cached_pools().await;
+            });
+            crate::platform::trim_working_set();
         }
         self.was_minimized = is_minimized;
+        let window_hidden = self.parked || self.was_minimized;
 
         // 恢复窗口后的前若干帧持续请求重绘，确保 OpenGL/DirectX surface 与 DWM 顺利交换
         if self.restore_cooldown_frames > 0 {
@@ -5303,14 +5327,22 @@ impl VpnApp {
             self.poll_proxy_status();
         }
         if self.proxy_status.state != ProxyState::Stopped {
-            if !self.traffic_polling
-                && self.last_traffic_poll.elapsed() >= std::time::Duration::from_millis(1000)
-            {
+            let traffic_interval = if window_hidden {
+                std::time::Duration::from_secs(15)
+            } else {
+                std::time::Duration::from_millis(1000)
+            };
+            if !self.traffic_polling && self.last_traffic_poll.elapsed() >= traffic_interval {
                 self.traffic_polling = true;
                 self.last_traffic_poll = std::time::Instant::now();
-                self.poll_traffic_snapshot();
+                self.poll_traffic_snapshot(window_hidden);
             }
-            if self.last_groups_poll.elapsed() >= std::time::Duration::from_secs(5) {
+            let groups_interval = if window_hidden {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            if self.last_groups_poll.elapsed() >= groups_interval {
                 self.last_groups_poll = std::time::Instant::now();
                 self.poll_kernel_groups();
             }
@@ -5373,7 +5405,7 @@ impl VpnApp {
         // 停放在托盘里时降到 5 秒一拍：这一拍只是"别让后台结果永远没人取"，不是刷新动画。
         // 注意不能省掉 —— eframe 的延后重绘到期会把 ControlFlow 设成 Poll，但窗口现在仍可绘制，
         // 所以到期时会真跑一帧、由这一帧重新登记下一拍，泵不会退化成空转。
-        let heartbeat = if self.parked {
+        let heartbeat = if window_hidden {
             std::time::Duration::from_millis(5000)
         } else {
             std::time::Duration::from_millis(1000)

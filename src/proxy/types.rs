@@ -9,6 +9,82 @@ fn default_hop_ports() -> String {
     "20000-40000".to_string()
 }
 
+/// 解析并校验 UDP 端口跳跃范围（如 `20000-40000`、`20000:40000` 或多段 `20000-30000,40000-50000`）。
+pub fn parse_hop_port_ranges(raw: &str) -> Result<Vec<(u16, u16)>> {
+    let normalized = raw
+        .trim()
+        .replace(['–', '—', '－', '~'], "-")
+        .replace(['，', ';', '；'], ",");
+    if normalized.is_empty() {
+        return Err(anyhow!("端口跳跃范围不能为空，格式如 20000-40000"));
+    }
+    let mut ranges = Vec::new();
+    for segment in normalized.split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let pair = seg.split_once('-').or_else(|| seg.split_once(':'));
+        let (start, end) = match pair {
+            Some((a, b)) => {
+                let s = a
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("端口范围格式无效: {seg}"))?;
+                let e = b
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("端口范围格式无效: {seg}"))?;
+                if s == 0 || e == 0 || s > e {
+                    return Err(anyhow!(
+                        "端口范围无效（起始端口不能大于结束端口或为 0）: {seg}"
+                    ));
+                }
+                (s, e)
+            }
+            None => {
+                let p = seg
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("端口格式无效: {seg}"))?;
+                if p == 0 {
+                    return Err(anyhow!("端口号不能为 0"));
+                }
+                (p, p)
+            }
+        };
+        ranges.push((start, end));
+    }
+    if ranges.is_empty() {
+        return Err(anyhow!("端口跳跃范围不能为空，格式如 20000-40000"));
+    }
+    Ok(ranges)
+}
+
+/// 格式化为 Mihomo `ports` 语法（如 `20000-40000`）。
+pub fn format_mihomo_hop_ports(raw: &str) -> Result<String> {
+    let ranges = parse_hop_port_ranges(raw)?;
+    Ok(ranges
+        .into_iter()
+        .map(|(s, e)| {
+            if s == e {
+                s.to_string()
+            } else {
+                format!("{s}-{e}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// 格式化为 sing-box `server_ports` 语法（冒号区间，如 `["20000:40000"]`）。
+pub fn format_sing_box_hop_ports(raw: &str) -> Result<Vec<String>> {
+    let ranges = parse_hop_port_ranges(raw)?;
+    Ok(ranges
+        .into_iter()
+        .map(|(s, e)| format!("{s}:{e}"))
+        .collect())
+}
+
 pub fn is_node_connectivity_failure(message: &str) -> bool {
     message.contains("节点连通性验证失败") || message.contains("节点连通性验证未通过")
 }
@@ -391,6 +467,9 @@ impl MihomoConfigOptions {
             if !mapped_ports.insert(mapping.port) {
                 return Err(anyhow!("存在重复的映射端口: {}", mapping.port));
             }
+        }
+        if self.udp_port_hopping {
+            parse_hop_port_ranges(&self.hop_ports)?;
         }
         self.dns.validate()?;
         for rule in &self.rules {

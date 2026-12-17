@@ -37,9 +37,9 @@ impl CleanupCategory {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::LegacyExe => "版本升级或覆盖安装时操作系统保留的旧版执行文件镜像（.old / .bak）及向导临时文件（is-*.tmp），安全可清理。",
-            Self::UpdateCache => "从 GitHub Releases 下载完成的更新安装包（.exe / .deb / .rpm）及校验文件，更新完成后无需保留。",
-            Self::LogAndTemp => "系统历史滚动的旧日志文件（startup.log.1 等）及运行时生成的非关键临时缓存（不影响当前运行日志）。",
+            Self::LegacyExe => "版本升级、热更新内核或覆盖安装时保留的旧版镜像（.old / .old2 / .bak / .backup）、残留内核压缩包（如 vpcore.zip）及向导临时文件（is-*.tmp），安全可清理。",
+            Self::UpdateCache => "从 GitHub Releases 下载完成的应用安装包及版本缓存（.release-cache），更新完成后无需保留。",
+            Self::LogAndTemp => "历史滚动旧日志、运行时临时交接文件与已退出的代理运行残留目录（run/proxy-*、run/validate-*），会自动跳过当前活跃会话。",
             Self::Backups => "本地生成的旧配置文件备份及数据快照，若已无需回退历史配置可安全清理。",
         }
     }
@@ -97,8 +97,8 @@ impl CleanupState {
         self.items.iter().filter(|i| i.category == cat).collect()
     }
 
-    /// 扫描全系统可清理的历史文件与多余缓存
-    pub fn scan(&mut self) {
+    /// 扫描全系统可清理的历史文件与多余缓存，并显式跳过当前正在运行的代理工作目录
+    pub fn scan_with_active(&mut self, active_work_root: Option<&Path>) {
         let mut found = Vec::new();
         let current_exe = std::env::current_exe().ok();
 
@@ -123,10 +123,10 @@ impl CleanupState {
             }
         }
 
-        // 3. 扫描 data/run 下的运行时临时残留
+        // 3. 扫描 data/run 下的运行时临时残留与僵尸 proxy-* 目录
         let data_run = crate::data_root().join("run");
         if data_run.is_dir() {
-            scan_run_temp(&data_run, &mut found);
+            scan_run_temp(&data_run, active_work_root, &mut found);
         }
 
         // 4. 扫描 data/backups 下的历史备份
@@ -148,17 +148,19 @@ impl CleanupState {
         self.scanned = true;
     }
 
-    /// 清理全部已扫描出的项目
-    pub fn clean_all(&mut self) -> (usize, u64) {
+    pub fn clean_all_with_active(&mut self, active_work_root: Option<&Path>) -> (usize, u64) {
         let to_remove: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
         let (count, freed) = remove_targets(&to_remove);
-        self.scan();
+        self.scan_with_active(active_work_root);
         self.last_cleaned_summary = Some((count, freed, std::time::Instant::now()));
         (count, freed)
     }
 
-    /// 按分类清理项目
-    pub fn clean_category(&mut self, cat: CleanupCategory) -> (usize, u64) {
+    pub fn clean_category_with_active(
+        &mut self,
+        cat: CleanupCategory,
+        active_work_root: Option<&Path>,
+    ) -> (usize, u64) {
         let to_remove: Vec<PathBuf> = self
             .items
             .iter()
@@ -166,15 +168,18 @@ impl CleanupState {
             .map(|i| i.path.clone())
             .collect();
         let (count, freed) = remove_targets(&to_remove);
-        self.scan();
+        self.scan_with_active(active_work_root);
         self.last_cleaned_summary = Some((count, freed, std::time::Instant::now()));
         (count, freed)
     }
 
-    /// 清理单个文件/目录
-    pub fn clean_single(&mut self, path: &Path) -> bool {
+    pub fn clean_single_with_active(
+        &mut self,
+        path: &Path,
+        active_work_root: Option<&Path>,
+    ) -> bool {
         let (count, freed) = remove_targets(&[path.to_path_buf()]);
-        self.scan();
+        self.scan_with_active(active_work_root);
         if count > 0 {
             self.last_cleaned_summary = Some((count, freed, std::time::Instant::now()));
             true
@@ -272,23 +277,31 @@ fn scan_directory_all(dir: &Path, category: CleanupCategory, found: &mut Vec<Cle
     }
 }
 
-/// 扫描 data/run 下的临时残留
-fn scan_run_temp(run_dir: &Path, found: &mut Vec<CleanupItem>) {
+/// 扫描 data/run 下的临时文件与已退出的代理运行残留目录（跳过活跃实例）
+fn scan_run_temp(run_dir: &Path, active_work_root: Option<&Path>, found: &mut Vec<CleanupItem>) {
     let Ok(entries) = std::fs::read_dir(run_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_lower = file_name.to_ascii_lowercase();
         if path.is_file() {
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            let name_lower = file_name.to_ascii_lowercase();
-            if name_lower.ends_with(".tmp")
-                || name_lower.ends_with(".bak")
-                || name_lower.ends_with(".old")
-            {
+            let is_elevated_handoff =
+                name_lower.starts_with("vproxy-elevated-") && name_lower.ends_with(".json");
+            let elevated_is_recent = is_elevated_handoff
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() < 60);
+            if elevated_is_recent {
+                continue;
+            }
+            if crate::proxy::manager::is_stale_run_file_name(&name_lower) {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 found.push(CleanupItem {
                     path: path.clone(),
@@ -297,6 +310,17 @@ fn scan_run_temp(run_dir: &Path, found: &mut Vec<CleanupItem>) {
                     category: CleanupCategory::LogAndTemp,
                 });
             }
+        } else if path.is_dir()
+            && crate::proxy::manager::is_stale_run_dir_name(&name_lower)
+            && !crate::proxy::manager::is_run_dir_busy(&path, active_work_root)
+        {
+            let size = calculate_dir_size(&path);
+            found.push(CleanupItem {
+                path: path.clone(),
+                name: format!("run/{file_name} [运行残留]"),
+                size,
+                category: CleanupCategory::LogAndTemp,
+            });
         }
     }
 }
@@ -335,7 +359,33 @@ fn scan_backups_dir(backups_dir: &Path, found: &mut Vec<CleanupItem>) {
     }
 }
 
-/// 扫描 data/kernels 下的缓存
+fn is_kernel_archive_name(name_lower: &str) -> bool {
+    name_lower.ends_with(".zip")
+        || name_lower.ends_with(".tar.gz")
+        || name_lower.ends_with(".tgz")
+        || name_lower.ends_with(".gz")
+}
+
+fn is_kernel_temp_download(name_lower: &str) -> bool {
+    name_lower.ends_with(".tmp")
+        || name_lower.ends_with(".part")
+        || name_lower.ends_with(".download")
+}
+
+fn is_kernel_backup_name(name_lower: &str) -> bool {
+    if name_lower.ends_with(".bak")
+        || name_lower.ends_with(".old")
+        || name_lower.ends_with(".backup")
+    {
+        return true;
+    }
+    if let Some((_, suffix)) = name_lower.rsplit_once(".old") {
+        return !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// 扫描 data/kernels 下的缓存、热更新旧镜像（.backup / .old2 / .bak）与下载压缩包
 fn scan_kernel_caches(kernels_dir: &Path, found: &mut Vec<CleanupItem>) {
     let release_cache = kernels_dir.join(".release-cache");
     if release_cache.is_dir() {
@@ -350,11 +400,35 @@ fn scan_kernel_caches(kernels_dir: &Path, found: &mut Vec<CleanupItem>) {
         }
     }
 
-    // 扫描每个内核子目录下的 .bak / .old
+    // 扫描顶层残留内核压缩包（如 vpcore.zip）及每个内核子目录下的 .bak / .old / .backup / .old2
     if let Ok(entries) = std::fs::read_dir(kernels_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let dir_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let dir_lower = dir_name.to_ascii_lowercase();
+            if path.is_file() {
+                if is_kernel_archive_name(&dir_lower) || is_kernel_backup_name(&dir_lower) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    found.push(CleanupItem {
+                        path,
+                        name: format!("kernels/{dir_name}"),
+                        size,
+                        category: CleanupCategory::LegacyExe,
+                    });
+                } else if is_kernel_temp_download(&dir_lower) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    found.push(CleanupItem {
+                        path,
+                        name: format!("kernels/{dir_name}"),
+                        size,
+                        category: CleanupCategory::LogAndTemp,
+                    });
+                }
+            } else if path.is_dir() {
                 if let Ok(sub_entries) = std::fs::read_dir(&path) {
                     for sub in sub_entries.flatten() {
                         let sub_path = sub.path();
@@ -365,13 +439,23 @@ fn scan_kernel_caches(kernels_dir: &Path, found: &mut Vec<CleanupItem>) {
                                 .unwrap_or_default()
                                 .to_string();
                             let name_lower = name.to_ascii_lowercase();
-                            if name_lower.ends_with(".bak") || name_lower.ends_with(".old") {
+                            if is_kernel_backup_name(&name_lower)
+                                || is_kernel_archive_name(&name_lower)
+                            {
                                 let size = sub.metadata().map(|m| m.len()).unwrap_or(0);
                                 found.push(CleanupItem {
                                     path: sub_path,
-                                    name: format!("kernels/{name}"),
+                                    name: format!("kernels/{dir_name}/{name}"),
                                     size,
                                     category: CleanupCategory::LegacyExe,
+                                });
+                            } else if is_kernel_temp_download(&name_lower) {
+                                let size = sub.metadata().map(|m| m.len()).unwrap_or(0);
+                                found.push(CleanupItem {
+                                    path: sub_path,
+                                    name: format!("kernels/{dir_name}/{name}"),
+                                    size,
+                                    category: CleanupCategory::LogAndTemp,
                                 });
                             }
                         }
@@ -427,7 +511,9 @@ impl VpnApp {
     pub(crate) fn ui_settings_cleanup(&mut self, ui: &mut Ui) {
         // 首次打开自动执行一次全量扫描
         if !self.cleanup_state.scanned {
-            self.cleanup_state.scan();
+            let active_work_root = self.rt.block_on(self.proxy_manager.current_work_root());
+            self.cleanup_state
+                .scan_with_active(active_work_root.as_deref());
         }
 
         let total_size = self.cleanup_state.total_size();
@@ -472,7 +558,11 @@ impl VpnApp {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("安全清理旧程序镜像、更新包与临时缓存");
                         if clean_resp.clicked() {
-                            let (cnt, bytes) = self.cleanup_state.clean_all();
+                            let active_work_root =
+                                self.rt.block_on(self.proxy_manager.current_work_root());
+                            let (cnt, bytes) = self
+                                .cleanup_state
+                                .clean_all_with_active(active_work_root.as_deref());
                             self.status = format!(
                                 "清理完成：成功删除 {cnt} 个历史文件，释放了 {}",
                                 format_bytes(bytes)
@@ -485,7 +575,10 @@ impl VpnApp {
                         .on_hover_text("重新扫描可清理文件")
                         .clicked()
                     {
-                        self.cleanup_state.scan();
+                        let active_work_root =
+                            self.rt.block_on(self.proxy_manager.current_work_root());
+                        self.cleanup_state
+                            .scan_with_active(active_work_root.as_deref());
                     }
                 },
             );
@@ -611,7 +704,11 @@ impl VpnApp {
                     ui.add_space(6.0);
 
                     if clean_category_clicked {
-                        let (cnt, bytes) = self.cleanup_state.clean_category(category);
+                        let active_work_root =
+                            self.rt.block_on(self.proxy_manager.current_work_root());
+                        let (cnt, bytes) = self
+                            .cleanup_state
+                            .clean_category_with_active(category, active_work_root.as_deref());
                         self.status = format!(
                             "已清理 {} 项「{}」，释放了 {}",
                             cnt,
@@ -620,7 +717,12 @@ impl VpnApp {
                         );
                     }
                     if let Some(target) = delete_target {
-                        if self.cleanup_state.clean_single(&target) {
+                        let active_work_root =
+                            self.rt.block_on(self.proxy_manager.current_work_root());
+                        if self
+                            .cleanup_state
+                            .clean_single_with_active(&target, active_work_root.as_deref())
+                        {
                             self.status = format!("已删除：{}", target.display());
                         }
                     }
@@ -703,5 +805,92 @@ mod tests {
         assert!(live_log.exists());
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn scan_run_temp_catches_stale_proxy_dirs_and_protects_active() {
+        let run_dir = std::env::temp_dir().join(format!(
+            "vpn_cleanup_run_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let active_dir = run_dir.join("proxy-active");
+        let live_other = run_dir.join("proxy-other-live");
+        let stale_proxy = run_dir.join("proxy-stale");
+        let stale_val = run_dir.join("val-sing-box-stale");
+        let stale_validate = run_dir.join("validate-vpcore-stale");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&live_other).unwrap();
+        std::fs::create_dir_all(&stale_proxy).unwrap();
+        std::fs::create_dir_all(&stale_val).unwrap();
+        std::fs::create_dir_all(&stale_validate).unwrap();
+
+        std::fs::write(
+            live_other.join(".owner.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        std::fs::write(stale_proxy.join(".owner.pid"), "99999999").unwrap();
+        std::fs::write(stale_proxy.join("vpcore.log"), vec![b'x'; 2048]).unwrap();
+        std::fs::write(stale_val.join("config.json"), b"{}").unwrap();
+        std::fs::write(stale_validate.join("config.yaml"), b"{}").unwrap();
+        let dns_guard = run_dir.join("dns-guard.json");
+        std::fs::write(&dns_guard, b"{}").unwrap();
+
+        let mut found = Vec::new();
+        scan_run_temp(&run_dir, Some(&active_dir), &mut found);
+
+        assert!(!found.iter().any(|i| i.path == active_dir));
+        assert!(!found.iter().any(|i| i.path == live_other));
+        assert!(!found.iter().any(|i| i.path == dns_guard));
+        assert!(found
+            .iter()
+            .any(|i| i.path == stale_proxy && i.category == CleanupCategory::LogAndTemp));
+        assert!(found
+            .iter()
+            .any(|i| i.path == stale_val && i.category == CleanupCategory::LogAndTemp));
+        assert!(found
+            .iter()
+            .any(|i| i.path == stale_validate && i.category == CleanupCategory::LogAndTemp));
+
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn scan_kernel_caches_catches_backup_old2_and_zip_archives() {
+        let kernels_dir = std::env::temp_dir().join(format!(
+            "vpn_cleanup_kernels_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let vpcore_dir = kernels_dir.join("vpcore");
+        let sb_dir = kernels_dir.join("sing-box");
+        std::fs::create_dir_all(&vpcore_dir).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+
+        let active_exe = vpcore_dir.join("vpcore.exe");
+        let backup_exe = sb_dir.join("sing-box.exe.backup");
+        let old2_exe = vpcore_dir.join("vpcore.exe.old2");
+        let zip_pkg = kernels_dir.join("vpcore.zip");
+        std::fs::write(&active_exe, b"live").unwrap();
+        std::fs::write(&backup_exe, b"backup").unwrap();
+        std::fs::write(&old2_exe, b"old2").unwrap();
+        std::fs::write(&zip_pkg, b"zipbytes").unwrap();
+
+        let mut found = Vec::new();
+        scan_kernel_caches(&kernels_dir, &mut found);
+
+        assert!(!found.iter().any(|i| i.path == active_exe));
+        assert!(found
+            .iter()
+            .any(|i| i.path == backup_exe && i.category == CleanupCategory::LegacyExe));
+        assert!(found
+            .iter()
+            .any(|i| i.path == old2_exe && i.category == CleanupCategory::LegacyExe));
+        assert!(found
+            .iter()
+            .any(|i| i.path == zip_pkg && i.category == CleanupCategory::LegacyExe));
+
+        let _ = std::fs::remove_dir_all(&kernels_dir);
     }
 }

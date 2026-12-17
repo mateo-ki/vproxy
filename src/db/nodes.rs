@@ -227,22 +227,34 @@ impl Database {
     async fn load_available_scope_node_summaries(
         &self,
         scope: Option<&str>,
+        limit: usize,
     ) -> Result<Vec<NodeSummary>> {
         let path = self.node_db_path(scope);
         if !path.exists() {
             return Ok(Vec::new());
         }
         let pool = self.open_node_pool(scope).await?;
-        let rows = sqlx::query(
+        let sql = if limit < usize::MAX {
+            format!(
+                r#"SELECT id, source_id, protocol, name, server, port, country,
+                          latency_ms, latency_ok, download_kbps, latency_kernel,
+                          latency_test_kind, latency_tested_at, updated_at
+                   FROM nodes
+                   WHERE latency_ok = 1
+                   ORDER BY (latency_test_kind = 'google_proxy') DESC, (latency_ms IS NULL) ASC, latency_ms ASC
+                   LIMIT {}"#,
+                limit.max(1)
+            )
+        } else {
             r#"SELECT id, source_id, protocol, name, server, port, country,
                       latency_ms, latency_ok, download_kbps, latency_kernel,
                       latency_test_kind, latency_tested_at, updated_at
                FROM nodes
                WHERE latency_ok = 1
-               ORDER BY (latency_test_kind = 'google_proxy') DESC, (latency_ms IS NULL) ASC, latency_ms ASC"#,
-        )
-        .fetch_all(&pool)
-        .await?;
+               ORDER BY (latency_test_kind = 'google_proxy') DESC, (latency_ms IS NULL) ASC, latency_ms ASC"#
+                .to_string()
+        };
+        let rows = sqlx::query(&sql).fetch_all(&pool).await?;
         let summaries: Vec<NodeSummary> =
             rows.into_iter().map(super::row_to_node_summary).collect();
         if !summaries.is_empty() {
@@ -268,31 +280,23 @@ impl Database {
             .collect())
     }
 
-    /// 单节点库的 SQL 分页查询：过滤/排序/分页全部在库内完成，且只加载元数据。
-    #[allow(clippy::too_many_arguments)]
-    async fn list_nodes_page(
-        &self,
-        scope: &str,
+    fn build_node_filter_sql(
         protocol: Option<&str>,
         keyword: Option<&str>,
         latency: Option<&str>,
         country: Option<&str>,
-        page: u32,
-        page_size: u32,
         sort: Option<&str>,
-    ) -> Result<Page<NodeSummary>> {
-        let scope = if scope == UNGROUPED_SOURCE_ID {
-            None
-        } else {
-            Some(scope)
-        };
+    ) -> (String, Vec<String>, &'static str) {
         let mut where_sql = String::from("WHERE 1=1");
         let mut binds: Vec<String> = Vec::new();
-        if let Some(value) = protocol {
-            where_sql.push_str(" AND protocol = ?");
+        if let Some(value) = protocol
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            where_sql.push_str(" AND lower(protocol) = lower(?)");
             binds.push(value.to_string());
         }
-        if let Some(value) = keyword {
+        if let Some(value) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
             let pattern = format!("%{}%", value.to_ascii_lowercase());
             where_sql.push_str(" AND (lower(name) LIKE ? OR lower(server) LIKE ?)");
             binds.push(pattern.clone());
@@ -323,10 +327,107 @@ impl Database {
             "latency" => {
                 "ORDER BY (latency_ok = 1) DESC, (latency_ms IS NULL) ASC, latency_ms ASC, name ASC"
             }
-            "download" => "ORDER BY (download_kbps IS NULL) ASC, download_kbps DESC",
+            "download" => {
+                "ORDER BY (download_kbps IS NULL) ASC, download_kbps DESC, updated_at DESC"
+            }
             "name" => "ORDER BY name ASC",
             _ => "ORDER BY updated_at DESC",
         };
+        (where_sql, binds, order_by)
+    }
+
+    fn sort_node_summaries(items: &mut [NodeSummary], sort: Option<&str>) {
+        match sort.unwrap_or("updated").to_ascii_lowercase().as_str() {
+            "latency" => items.sort_by(|a, b| {
+                (
+                    a.latency_ok != Some(true),
+                    a.latency_ms.is_none(),
+                    a.latency_ms.unwrap_or(i64::MAX),
+                    &a.name,
+                )
+                    .cmp(&(
+                        b.latency_ok != Some(true),
+                        b.latency_ms.is_none(),
+                        b.latency_ms.unwrap_or(i64::MAX),
+                        &b.name,
+                    ))
+            }),
+            "download" => items.sort_by(|a, b| {
+                (a.download_kbps.is_none())
+                    .cmp(&(b.download_kbps.is_none()))
+                    .then_with(|| {
+                        b.download_kbps
+                            .partial_cmp(&a.download_kbps)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            }),
+            "name" => items.sort_by(|a, b| a.name.cmp(&b.name)),
+            _ => items.sort_by_key(|node| std::cmp::Reverse(node.updated_at)),
+        }
+    }
+
+    /// 跨分片真 SQL 分页查询：各分库仅查询 COUNT(*) 与当前页所需 Top-K（limit = page * page_size），
+    /// 绝不把全库数千条节点全部加载并常驻内存缓存。
+    #[allow(clippy::too_many_arguments)]
+    async fn query_scope_top_k(
+        &self,
+        scope: Option<&str>,
+        where_sql: &str,
+        binds: &[String],
+        order_by: &str,
+        fetch_limit: i64,
+    ) -> Result<(i64, Vec<NodeSummary>)> {
+        if !self.node_db_path(scope).exists() {
+            return Ok((0, Vec::new()));
+        }
+        let pool = self.open_node_pool(scope).await?;
+        let count_sql = format!("SELECT COUNT(*) AS total FROM nodes {where_sql}");
+        let mut count_query = sqlx::query(&count_sql);
+        for bind in binds {
+            count_query = count_query.bind(bind);
+        }
+        let total: i64 = count_query.fetch_one(&pool).await?.get("total");
+        if total == 0 || fetch_limit <= 0 {
+            return Ok((total, Vec::new()));
+        }
+        let rows_sql = format!(
+            r#"SELECT id, source_id, protocol, name, server, port, country,
+                      latency_ms, latency_ok, download_kbps, latency_kernel,
+                      latency_test_kind, latency_tested_at, updated_at
+               FROM nodes {where_sql} {order_by} LIMIT ?"#
+        );
+        let mut rows_query = sqlx::query(&rows_sql);
+        for bind in binds {
+            rows_query = rows_query.bind(bind);
+        }
+        let rows = rows_query.bind(fetch_limit).fetch_all(&pool).await?;
+        Ok((
+            total,
+            rows.into_iter().map(super::row_to_node_summary).collect(),
+        ))
+    }
+
+    /// 单节点库的 SQL 分页查询：过滤/排序/分页全部在库内完成，且只加载元数据。
+    #[allow(clippy::too_many_arguments)]
+    async fn list_nodes_page(
+        &self,
+        scope: &str,
+        protocol: Option<&str>,
+        keyword: Option<&str>,
+        latency: Option<&str>,
+        country: Option<&str>,
+        page: u32,
+        page_size: u32,
+        sort: Option<&str>,
+    ) -> Result<Page<NodeSummary>> {
+        let scope = if scope == UNGROUPED_SOURCE_ID {
+            None
+        } else {
+            Some(scope)
+        };
+        let (where_sql, binds, order_by) =
+            Self::build_node_filter_sql(protocol, keyword, latency, country, sort);
         if !self.node_db_path(scope).exists() {
             // 不存在的分库直接返回空页：走 open_node_pool 会因 mode=rwc 建库。
             return Ok(Page {
@@ -511,59 +612,50 @@ impl Database {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 500);
 
-        // 如果全局摘要缓存未热且明确指定了单个 source_id，优先走单分库快速 SQL 分页
-        if source_id.is_some() && self.get_cached_node_summaries().await.is_none() {
-            if let Some(scope) = source_id {
-                return self
-                    .list_nodes_page(
-                        scope, protocol, keyword, latency, country, page, page_size, sort,
-                    )
-                    .await;
+        // 指定单订阅源时直接走单分库 SQL 分页
+        if let Some(scope) = source_id {
+            return self
+                .list_nodes_page(
+                    scope, protocol, keyword, latency, country, page, page_size, sort,
+                )
+                .await;
+        }
+
+        // 全订阅源查询：并发向各分库做 SQL Top-K 分页合并，不再把全库节点灌入常驻内存缓存
+        let scopes = self.node_scopes(None).await?;
+        let (where_sql, binds, order_by) =
+            Self::build_node_filter_sql(protocol, keyword, latency, country, sort);
+        let fetch_limit = (page as i64).saturating_mul(page_size as i64);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for scope in scopes {
+            if !self.node_db_path(scope.as_deref()).exists() {
+                continue;
             }
+            let this = self.clone();
+            let where_sql = where_sql.clone();
+            let binds = binds.clone();
+            tasks.spawn(async move {
+                this.query_scope_top_k(scope.as_deref(), &where_sql, &binds, order_by, fetch_limit)
+                    .await
+            });
         }
 
-        let all_nodes = self.load_all_node_summaries().await?;
-        let keyword_trimmed = keyword.map(str::trim).filter(|s| !s.is_empty());
-        let latency_lower = latency.map(|v| v.to_ascii_lowercase());
-
-        let mut matched: Vec<&NodeSummary> = all_nodes
-            .iter()
-            .filter(|node| {
-                Self::node_matches_filter(
-                    node,
-                    source_id,
-                    protocol,
-                    keyword_trimmed,
-                    latency_lower.as_deref(),
-                    country,
-                )
-            })
-            .collect();
-
-        match sort.unwrap_or("updated").to_ascii_lowercase().as_str() {
-            "latency" => matched.sort_by_key(|node| {
-                (
-                    node.latency_ok != Some(true),
-                    node.latency_ms.unwrap_or(i64::MAX),
-                    &node.name,
-                )
-            }),
-            "download" => matched.sort_by(|a, b| {
-                b.download_kbps
-                    .partial_cmp(&a.download_kbps)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            "name" => matched.sort_by(|a, b| a.name.cmp(&b.name)),
-            _ => matched.sort_by_key(|node| std::cmp::Reverse(node.updated_at)),
+        let mut total = 0i64;
+        let mut merged = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            let (shard_total, shard_items) =
+                joined.map_err(|error| anyhow!(error.to_string()))??;
+            total += shard_total;
+            merged.extend(shard_items);
         }
 
-        let total = matched.len() as i64;
-        let start = ((page - 1) * page_size) as usize;
-        let items = matched
+        Self::sort_node_summaries(&mut merged, sort);
+        let start = ((page - 1) as usize).saturating_mul(page_size as usize);
+        let items = merged
             .into_iter()
             .skip(start)
             .take(page_size as usize)
-            .cloned()
             .collect();
 
         Ok(Page {
@@ -574,7 +666,7 @@ impl Database {
         })
     }
 
-    /// 检索符合当前多维筛选条件（订阅源、协议、关键词、延迟状态、国家地区）的所有节点 ID 列表（跨分页）
+    /// 检索符合当前多维筛选条件（订阅源、协议、关键词、延迟状态、国家地区）的所有节点 ID 列表（跨分页，仅拉 ID 列）
     pub async fn list_filtered_node_ids(
         &self,
         source_id: Option<&str>,
@@ -583,25 +675,33 @@ impl Database {
         latency: Option<&str>,
         country: Option<&str>,
     ) -> Result<Vec<String>> {
-        let all_nodes = self.load_all_node_summaries().await?;
-        let keyword_trimmed = keyword.map(str::trim).filter(|s| !s.is_empty());
-        let latency_lower = latency.map(|v| v.to_ascii_lowercase());
+        let scopes = self.node_scopes(source_id).await?;
+        let (where_sql, binds, _) =
+            Self::build_node_filter_sql(protocol, keyword, latency, country, None);
+        let sql = format!("SELECT id FROM nodes {where_sql}");
 
-        let ids = all_nodes
-            .iter()
-            .filter(|node| {
-                Self::node_matches_filter(
-                    node,
-                    source_id,
-                    protocol,
-                    keyword_trimmed,
-                    latency_lower.as_deref(),
-                    country,
-                )
-            })
-            .map(|node| node.id.clone())
-            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for scope in scopes {
+            if !self.node_db_path(scope.as_deref()).exists() {
+                continue;
+            }
+            let this = self.clone();
+            let sql = sql.clone();
+            let binds = binds.clone();
+            tasks.spawn(async move {
+                let pool = this.open_node_pool(scope.as_deref()).await?;
+                let mut query = sqlx::query_scalar::<_, String>(&sql);
+                for bind in &binds {
+                    query = query.bind(bind);
+                }
+                Ok::<Vec<String>, anyhow::Error>(query.fetch_all(&pool).await?)
+            });
+        }
 
+        let mut ids = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            ids.extend(joined.map_err(|error| anyhow!(error.to_string()))??);
+        }
         Ok(ids)
     }
 
@@ -622,20 +722,58 @@ impl Database {
         if name.is_empty() {
             return Ok(None);
         }
-        let summaries = self.load_all_node_summaries().await?;
-        let mut candidates: Vec<&crate::models::NodeSummary> = summaries
-            .iter()
-            .filter(|node| {
-                node.name == name
-                    && match source_id {
-                        Some(sid) => node.source_id.as_deref() == Some(sid),
-                        None => true,
+        let scopes = self.node_scopes(source_id).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for scope in scopes {
+            if !self.node_db_path(scope.as_deref()).exists() {
+                continue;
+            }
+            let this = self.clone();
+            let name = name.to_string();
+            let src_filter = source_id.map(str::to_string);
+            tasks.spawn(async move {
+                let pool = this.open_node_pool(scope.as_deref()).await?;
+                let row: Option<(String, String)> = match src_filter.as_deref() {
+                    Some(UNGROUPED_SOURCE_ID) => {
+                        sqlx::query_as(
+                            "SELECT id, updated_at FROM nodes WHERE name = ? AND source_id IS NULL ORDER BY updated_at DESC LIMIT 1",
+                        )
+                        .bind(&name)
+                        .fetch_optional(&pool)
+                        .await?
                     }
-            })
-            .collect();
-        candidates.sort_by_key(|node| std::cmp::Reverse(node.updated_at));
-        match candidates.first() {
-            Some(summary) => self.get_node(&summary.id).await,
+                    Some(sid) => {
+                        sqlx::query_as(
+                            "SELECT id, updated_at FROM nodes WHERE name = ? AND source_id = ? ORDER BY updated_at DESC LIMIT 1",
+                        )
+                        .bind(&name)
+                        .bind(sid)
+                        .fetch_optional(&pool)
+                        .await?
+                    }
+                    None => {
+                        sqlx::query_as(
+                            "SELECT id, updated_at FROM nodes WHERE name = ? ORDER BY updated_at DESC LIMIT 1",
+                        )
+                        .bind(&name)
+                        .fetch_optional(&pool)
+                        .await?
+                    }
+                };
+                Ok::<_, anyhow::Error>(row)
+            });
+        }
+        let mut best: Option<(String, chrono::DateTime<Utc>)> = None;
+        while let Some(joined) = tasks.join_next().await {
+            if let Some((id, updated_str)) = joined.map_err(|e| anyhow!(e.to_string()))?? {
+                let ts = super::parse_dt(&updated_str);
+                if best.as_ref().is_none_or(|(_, best_ts)| ts > *best_ts) {
+                    best = Some((id, ts));
+                }
+            }
+        }
+        match best {
+            Some((id, _)) => self.get_node(&id).await,
             None => Ok(None),
         }
     }
@@ -646,13 +784,35 @@ impl Database {
         if name.is_empty() {
             return Ok(Vec::new());
         }
-        let summaries = self.load_all_node_summaries().await?;
-        let mut matching: Vec<&crate::models::NodeSummary> =
-            summaries.iter().filter(|node| node.name == name).collect();
-        matching.sort_by_key(|node| std::cmp::Reverse(node.updated_at));
-        let mut result = Vec::new();
-        for summary in matching {
-            if let Some(node) = self.get_node(&summary.id).await? {
+        let scopes = self.node_scopes(None).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for scope in scopes {
+            if !self.node_db_path(scope.as_deref()).exists() {
+                continue;
+            }
+            let this = self.clone();
+            let name = name.to_string();
+            tasks.spawn(async move {
+                let pool = this.open_node_pool(scope.as_deref()).await?;
+                let rows: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT id, updated_at FROM nodes WHERE name = ? ORDER BY updated_at DESC",
+                )
+                .bind(&name)
+                .fetch_all(&pool)
+                .await?;
+                Ok::<_, anyhow::Error>(rows)
+            });
+        }
+        let mut candidates: Vec<(String, chrono::DateTime<Utc>)> = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            for (id, updated_str) in joined.map_err(|e| anyhow!(e.to_string()))?? {
+                candidates.push((id, super::parse_dt(&updated_str)));
+            }
+        }
+        candidates.sort_by_key(|(_, ts)| std::cmp::Reverse(*ts));
+        let mut result = Vec::with_capacity(candidates.len());
+        for (id, _) in candidates {
+            if let Some(node) = self.get_node(&id).await? {
                 result.push(node);
             }
         }
@@ -1025,6 +1185,16 @@ impl Database {
         &self,
         source_id: &str,
     ) -> Result<Vec<NodeSummary>> {
+        self.list_available_nodes_for_source_limited(source_id, usize::MAX)
+            .await
+    }
+
+    /// 按延迟优劣加载某订阅源（或 `"all"`）的可用候选节点，支持传入上限防止数千条节点全部常驻界面内存。
+    pub async fn list_available_nodes_for_source_limited(
+        &self,
+        source_id: &str,
+        limit: usize,
+    ) -> Result<Vec<NodeSummary>> {
         let source_filter = if source_id == "all" {
             None
         } else {
@@ -1034,15 +1204,17 @@ impl Database {
         if scopes.len() <= 1 {
             let scope = scopes.into_iter().next().flatten();
             let summaries = self
-                .load_available_scope_node_summaries(scope.as_deref())
+                .load_available_scope_node_summaries(scope.as_deref(), limit)
                 .await?;
-            return self.collapse_duplicate_nodes(summaries).await;
+            let mut deduped = self.collapse_duplicate_nodes(summaries).await?;
+            deduped.truncate(limit);
+            return Ok(deduped);
         }
         let mut tasks = tokio::task::JoinSet::new();
         for scope in scopes {
             let this = self.clone();
             tasks.spawn(async move {
-                this.load_available_scope_node_summaries(scope.as_deref())
+                this.load_available_scope_node_summaries(scope.as_deref(), limit)
                     .await
             });
         }
@@ -1051,7 +1223,9 @@ impl Database {
             summaries.extend(joined.map_err(|error| anyhow!(error.to_string()))??);
         }
         summaries.sort_by_key(|node| (node.latency_ms.unwrap_or(i64::MAX), node.name.clone()));
-        self.collapse_duplicate_nodes(summaries).await
+        let mut deduped = self.collapse_duplicate_nodes(summaries).await?;
+        deduped.truncate(limit);
+        Ok(deduped)
     }
 
     /// 同一颗节点被几份订阅同时供着时，可用节点页会各出一行（名字各异，测速是同一次）。
@@ -2098,10 +2272,10 @@ mod tests {
             .collect();
         db.replace_source_nodes(&s2, &nodes2).await.unwrap();
 
-        // 此时写完节点，缓存已被标记失效
+        // 此时写完节点，全量缓存为空
         assert!(db.get_cached_node_summaries().await.is_none());
 
-        // 第一次读：冷读，应自动预热缓存
+        // 第一次读：跨分库真 SQL 分页，只取当前页，绝不把全量节点缓存常驻内存
         let t0 = std::time::Instant::now();
         let page_cold = db
             .list_nodes(None, None, None, None, None, 1, 24, None)
@@ -2111,11 +2285,11 @@ mod tests {
         assert_eq!(page_cold.total, 1000);
         assert_eq!(page_cold.items.len(), 24);
         assert!(
-            db.get_cached_node_summaries().await.is_some(),
-            "冷读后应已缓存全量节点摘要"
+            db.get_cached_node_summaries().await.is_none(),
+            "真分页不应把全量节点摘要常驻在 node_summaries_cache"
         );
 
-        // 第二次读：热读（多维组合筛选 + 排序 + 分页），应达到亚毫秒/极速响应
+        // 第二次读：多维组合筛选 + 排序 + 跨页分页
         let t1 = std::time::Instant::now();
         let page_warm = db
             .list_nodes(
@@ -2132,25 +2306,58 @@ mod tests {
             .unwrap();
         let elapsed_warm = t1.elapsed();
         println!(
-            "冷读耗时: {:.2?}，热读过滤耗时: {:.2?}",
+            "跨分库真分页耗时: {:.2?}，组合筛选分页耗时: {:.2?}",
             elapsed_cold, elapsed_warm
         );
         assert!(!page_warm.items.is_empty());
         assert!(
-            elapsed_warm.as_millis() < 20,
-            "热缓存多维组合筛选应在 20ms 内完成，实际: {:.2?}",
+            elapsed_warm.as_millis() < 500,
+            "跨分库 SQL 筛选分页应在 500ms 内完成，实际: {:.2?}",
             elapsed_warm
         );
+        assert!(db.get_cached_node_summaries().await.is_none());
 
-        // 测试单订阅源过滤在热缓存下同样极速
+        // 验证第 2 页和第 1 页无重叠且排序一致
+        let page2 = db
+            .list_nodes(None, None, None, None, None, 2, 24, Some("latency"))
+            .await
+            .unwrap();
+        assert_eq!(page2.items.len(), 24);
+        let p1_lat = db
+            .list_nodes(None, None, None, None, None, 1, 24, Some("latency"))
+            .await
+            .unwrap();
+        let p1_ids: std::collections::HashSet<&str> =
+            p1_lat.items.iter().map(|n| n.id.as_str()).collect();
+        assert!(page2.items.iter().all(|n| !p1_ids.contains(n.id.as_str())));
+
+        // 测试 list_filtered_node_ids 不写全量缓存且计数精确
+        let ids = db
+            .list_filtered_node_ids(None, Some("vless"), None, Some("alive"), Some("HK"))
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 200);
+        assert!(db.get_cached_node_summaries().await.is_none());
+
+        // 测试 list_available_nodes_for_source_limited 严格封顶
+        let limited = db
+            .list_available_nodes_for_source_limited("all", 30)
+            .await
+            .unwrap();
+        assert!(limited.len() <= 30);
+
+        // 测试单订阅源过滤同样直接 SQL 分页
         let page_source = db
             .list_nodes(None, Some(&s2), None, None, None, 1, 50, None)
             .await
             .unwrap();
         assert_eq!(page_source.total, 500);
+        assert!(db.get_cached_node_summaries().await.is_none());
 
-        // 测试缓存失效机制：写操作应瞬间失效缓存
-        db.invalidate_node_index().await;
+        // 测试显式预热后，invalidate_node_index / trim_cached_pools 均能立即清零
+        let _ = db.load_all_node_summaries().await.unwrap();
+        assert!(db.get_cached_node_summaries().await.is_some());
+        db.trim_cached_pools().await;
         assert!(db.get_cached_node_summaries().await.is_none());
 
         drop(db);

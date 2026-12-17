@@ -174,37 +174,7 @@ fn node_to_clash_proxy(node: &Node) -> Option<Value> {
             }
             Some(cfg)
         }
-        "anytls" => {
-            set_type(&mut cfg, "anytls");
-            ensure_server_port_name(&mut cfg, node);
-            if let Some(obj) = cfg.as_object_mut() {
-                let security = first_str(obj, &["security", "tls"]).unwrap_or_default();
-                let sec_l = security.to_ascii_lowercase();
-                let is_reality = sec_l == "reality"
-                    || obj.contains_key("reality-opts")
-                    || obj.contains_key("pbk");
-                if is_reality {
-                    let mut ro = Map::new();
-                    if let Some(pbk) =
-                        first_str(obj, &["pbk", "public-key"]).filter(|s| !s.is_empty())
-                    {
-                        ro.insert("public-key".into(), json!(pbk));
-                    }
-                    if let Some(sid) =
-                        first_str(obj, &["sid", "short-id"]).filter(|s| !s.is_empty())
-                    {
-                        ro.insert("short-id".into(), json!(sid));
-                    }
-                    if let Some(spx) =
-                        first_str(obj, &["spx", "spider-x"]).filter(|s| !s.is_empty())
-                    {
-                        ro.insert("spider-x".into(), json!(spx));
-                    }
-                    obj.insert("reality-opts".into(), Value::Object(ro));
-                }
-            }
-            Some(cfg)
-        }
+        "anytls" => Some(normalize_anytls(&mut cfg, node)),
         "mieru" => {
             set_type(&mut cfg, "mieru");
             ensure_server_port_name(&mut cfg, node);
@@ -339,7 +309,6 @@ fn normalize_vmess(cfg: &mut Value, node: &Node) -> Value {
 
     let path = first_str(obj, &["path"]).unwrap_or_default();
     let host = first_str(obj, &["host"]).unwrap_or_default();
-    let alpn = first_str(obj, &["alpn"]).unwrap_or_default();
 
     match network.as_str() {
         "ws" | "websocket" => {
@@ -382,27 +351,7 @@ fn normalize_vmess(cfg: &mut Value, node: &Node) -> Value {
         _ => {}
     }
 
-    if let Some(Value::String(s)) = obj.get("alpn").cloned() {
-        let list: Vec<String> = s
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
-        if list.is_empty() {
-            obj.remove("alpn");
-        } else {
-            obj.insert("alpn".into(), json!(list));
-        }
-    } else if !alpn.is_empty() {
-        let list: Vec<String> = alpn
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !list.is_empty() {
-            obj.insert("alpn".into(), json!(list));
-        }
-    }
+    normalize_alpn_list(obj);
 
     for k in [
         "add",
@@ -526,18 +475,7 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
         _ => {}
     }
 
-    if let Some(Value::String(s)) = obj.get("alpn").cloned() {
-        let list: Vec<String> = s
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
-        if list.is_empty() {
-            obj.remove("alpn");
-        } else {
-            obj.insert("alpn".into(), json!(list));
-        }
-    }
+    normalize_alpn_list(obj);
 
     let insecure = extract_skip_cert_verify(obj, node);
     obj.remove("allowInsecure");
@@ -590,14 +528,7 @@ fn normalize_trojan(cfg: &mut Value, node: &Node) -> Value {
         obj.insert("network".into(), json!(network.clone()));
     }
 
-    let sni_val = first_str(obj, &["sni", "servername", "server_name", "server-name"])
-        .filter(|s| !s.is_empty());
-    obj.remove("servername");
-    obj.remove("server_name");
-    obj.remove("server-name");
-    if let Some(sni) = sni_val {
-        obj.insert("sni".into(), json!(sni));
-    }
+    normalize_sni_aliases(obj);
 
     // ECH：分享链接 `ech=<查询名>+<DoH URL>` / 裸查询名 → 内核 ech-opts
     if let Some(ech) = first_str(obj, &["ech"]).filter(|s| !s.is_empty()) {
@@ -659,18 +590,7 @@ fn normalize_trojan(cfg: &mut Value, node: &Node) -> Value {
     obj.remove("insecure");
     obj.insert("skip-cert-verify".into(), json!(insecure));
 
-    if let Some(Value::String(s)) = obj.get("alpn").cloned() {
-        let list: Vec<String> = s
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
-        if list.is_empty() {
-            obj.remove("alpn");
-        } else {
-            obj.insert("alpn".into(), json!(list));
-        }
-    }
+    normalize_alpn_list(obj);
 
     for k in [
         "security",
@@ -719,14 +639,7 @@ fn normalize_hysteria2(cfg: &mut Value, node: &Node) -> Value {
         obj.insert("ports".into(), json!(p));
     }
 
-    let sni_val = first_str(obj, &["sni", "servername", "server_name", "server-name"])
-        .filter(|s| !s.is_empty());
-    obj.remove("servername");
-    obj.remove("server_name");
-    obj.remove("server-name");
-    if let Some(sni) = sni_val {
-        obj.insert("sni".into(), json!(sni));
-    }
+    normalize_sni_aliases(obj);
     let insecure = extract_skip_cert_verify(obj, node);
     obj.remove("allowInsecure");
     obj.remove("insecure");
@@ -814,6 +727,161 @@ fn normalize_hysteria(cfg: &mut Value, node: &Node) -> Value {
     cfg.clone()
 }
 
+fn normalize_sni_aliases(obj: &mut Map<String, Value>) {
+    let sni_val = first_str(obj, &["sni", "servername", "server_name", "server-name"])
+        .filter(|s| !s.is_empty());
+    obj.remove("servername");
+    obj.remove("server_name");
+    obj.remove("server-name");
+    if let Some(sni) = sni_val {
+        obj.insert("sni".into(), json!(sni));
+    }
+}
+
+fn normalize_alpn_list(obj: &mut Map<String, Value>) {
+    match obj.get("alpn").cloned() {
+        Some(Value::String(s)) => {
+            let list: Vec<String> = s
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if list.is_empty() {
+                obj.remove("alpn");
+            } else {
+                obj.insert("alpn".into(), json!(list));
+            }
+        }
+        Some(Value::Array(arr)) => {
+            let list: Vec<String> = arr
+                .into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if list.is_empty() {
+                obj.remove("alpn");
+            } else {
+                obj.insert("alpn".into(), json!(list));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 归一化 AnyTLS 节点字段以兼容 Mihomo (`alpn` 切片、`client-fingerprint`、`sni`、`skip-cert-verify` 及 Sing-box 嵌套 `tls`)。
+fn normalize_anytls(cfg: &mut Value, node: &Node) -> Value {
+    set_type(cfg, "anytls");
+    ensure_server_port_name(cfg, node);
+    let Some(obj) = cfg.as_object_mut() else {
+        return cfg.clone();
+    };
+
+    if let Some(Value::Object(tls_obj)) = obj.get("tls").cloned() {
+        obj.remove("tls");
+        if !obj.contains_key("sni") {
+            if let Some(sni) = tls_obj
+                .get("server_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("sni".into(), json!(sni));
+            }
+        }
+        if !obj.contains_key("skip-cert-verify") {
+            if let Some(insecure) = tls_obj.get("insecure").and_then(|v| v.as_bool()) {
+                obj.insert("skip-cert-verify".into(), json!(insecure));
+            }
+        }
+        if !obj.contains_key("alpn") {
+            if let Some(alpn) = tls_obj.get("alpn") {
+                obj.insert("alpn".into(), alpn.clone());
+            }
+        }
+        if !obj.contains_key("client-fingerprint") {
+            if let Some(fp) = tls_obj
+                .get("utls")
+                .and_then(|v| v.get("fingerprint"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("client-fingerprint".into(), json!(fp));
+            }
+        }
+        if !obj.contains_key("reality-opts") {
+            if let Some(Value::Object(r)) = tls_obj.get("reality") {
+                let mut ro = Map::new();
+                if let Some(pbk) = r
+                    .get("public_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    ro.insert("public-key".into(), json!(pbk));
+                }
+                if let Some(sid) = r
+                    .get("short_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    ro.insert("short-id".into(), json!(sid));
+                }
+                if !ro.is_empty() {
+                    obj.insert("reality-opts".into(), Value::Object(ro));
+                }
+            }
+        }
+    }
+
+    normalize_sni_aliases(obj);
+    normalize_alpn_list(obj);
+
+    let insecure = extract_skip_cert_verify(obj, node);
+    for k in [
+        "allowInsecure",
+        "allow_insecure",
+        "insecure",
+        "skip_cert_verify",
+    ] {
+        obj.remove(k);
+    }
+    obj.insert("skip-cert-verify".into(), json!(insecure));
+
+    if let Some(fp) = first_str(obj, &["client-fingerprint", "fp", "client_fingerprint"])
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("client-fingerprint".into(), json!(fp));
+    }
+    obj.remove("fp");
+    obj.remove("client_fingerprint");
+
+    let security = first_str(obj, &["security"]).unwrap_or_default();
+    let is_reality = security.eq_ignore_ascii_case("reality")
+        || obj.contains_key("reality-opts")
+        || obj.contains_key("pbk");
+    if is_reality {
+        let mut ro = match obj.get("reality-opts").cloned() {
+            Some(Value::Object(existing)) => existing,
+            _ => Map::new(),
+        };
+        if let Some(pbk) = first_str(obj, &["pbk", "public-key"]).filter(|s| !s.is_empty()) {
+            ro.entry("public-key").or_insert_with(|| json!(pbk));
+        }
+        if let Some(sid) = first_str(obj, &["sid", "short-id"]).filter(|s| !s.is_empty()) {
+            ro.entry("short-id").or_insert_with(|| json!(sid));
+        }
+        if let Some(spx) = first_str(obj, &["spx", "spider-x"]).filter(|s| !s.is_empty()) {
+            ro.entry("spider-x").or_insert_with(|| json!(spx));
+        }
+        obj.insert("reality-opts".into(), Value::Object(ro));
+    }
+    for k in ["security", "pbk", "sid", "spx"] {
+        obj.remove(k);
+    }
+    strip_empty_strings(obj, &["sni", "client-fingerprint", "fingerprint"]);
+    cfg.clone()
+}
+
 fn node_to_share_uri(node: &Node) -> Option<String> {
     // Always rebuild from parsed config. Many free subs mislabel vless as ss://;
     // re-emitting raw would break v2rayN import / connection.
@@ -824,6 +892,7 @@ fn node_to_share_uri(node: &Node) -> Option<String> {
         "vmess" => rebuild_vmess_uri(cfg, node),
         "vless" => rebuild_vless_uri(cfg, node),
         "trojan" => rebuild_trojan_uri(cfg, node),
+        "anytls" => rebuild_anytls_uri(cfg, node),
         "hysteria" => rebuild_hysteria1_uri(cfg, node),
         "hysteria2" | "hy2" => rebuild_hysteria2_uri(cfg, node),
         "socks5" | "socks" => rebuild_socks_uri(cfg, node),
@@ -860,6 +929,7 @@ fn raw_scheme_matches_protocol(raw: &str, protocol: &str) -> bool {
         "vmess" => lower.starts_with("vmess://"),
         "vless" => lower.starts_with("vless://"),
         "trojan" => lower.starts_with("trojan://"),
+        "anytls" => lower.starts_with("anytls://"),
         "tuic" => lower.starts_with("tuic://"),
         "wireguard" | "wg" => {
             lower.starts_with("wireguard://")
@@ -883,6 +953,7 @@ fn looks_like_share_uri(raw: &str) -> bool {
         || lower.starts_with("vmess://")
         || lower.starts_with("vless://")
         || lower.starts_with("trojan://")
+        || lower.starts_with("anytls://")
         || lower.starts_with("tuic://")
         || lower.starts_with("wireguard://")
         || lower.starts_with("wg://")
@@ -1438,6 +1509,66 @@ fn rebuild_trojan_uri(cfg: &Value, node: &Node) -> Option<String> {
         .join("&");
     let mut uri = format!("trojan://{password}@{server}:{port}");
     if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(&query);
+    }
+    if !name.is_empty() {
+        uri.push('#');
+        uri.push_str(&urlencoding_lite(&name));
+    }
+    Some(uri)
+}
+
+fn rebuild_anytls_uri(cfg: &Value, node: &Node) -> Option<String> {
+    let password = str_field(cfg, &["password"])?;
+    let server = str_field(cfg, &["server"]).unwrap_or_else(|| node.server.clone());
+    let port = port_field(cfg).unwrap_or(node.port);
+    let name = str_field(cfg, &["name"]).unwrap_or_else(|| node.name.clone());
+    let mut q: Vec<(String, String)> = Vec::new();
+    if let Some(sni) =
+        str_field(cfg, &["sni", "servername", "server_name"]).filter(|s| !s.is_empty())
+    {
+        q.push(("sni".into(), sni));
+    }
+    if let Some(fp) = str_field(cfg, &["client-fingerprint", "fp"]).filter(|s| !s.is_empty()) {
+        q.push(("fp".into(), fp));
+    }
+    if let Some(alpn) = match cfg.get("alpn") {
+        Some(Value::Array(arr)) => {
+            let items: Vec<&str> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!items.is_empty()).then(|| items.join(","))
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    } {
+        q.push(("alpn".into(), alpn));
+    }
+    let insecure = cfg
+        .as_object()
+        .is_some_and(|obj| extract_skip_cert_verify(obj, node));
+    if insecure {
+        q.push(("insecure".into(), "1".into()));
+    }
+    let host_part = if server.contains(':') && !server.starts_with('[') {
+        format!("[{server}]")
+    } else {
+        server
+    };
+    let mut uri = format!(
+        "anytls://{}@{host_part}:{port}",
+        urlencoding_lite(&password)
+    );
+    if !q.is_empty() {
+        let query = q
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", k, urlencoding_lite(&v)))
+            .collect::<Vec<_>>()
+            .join("&");
         uri.push('?');
         uri.push_str(&query);
     }
@@ -2150,5 +2281,74 @@ MIIBkey
             parsed.config.get("password").and_then(|v| v.as_str()),
             Some("sspass")
         );
+    }
+
+    #[test]
+    fn normalizes_anytls_for_clash_and_roundtrips_share_uri() {
+        let sb_node = sample_node(
+            "anytls",
+            json!({
+                "type": "anytls",
+                "server": "any.example.com",
+                "port": 443,
+                "password": "pw",
+                "fingerprint": "",
+                "fp": "chrome",
+                "alpn": "h2, http/1.1",
+                "insecure": 1,
+                "tls": {
+                    "server_name": "cdn.example.com"
+                },
+                "name": "any-test"
+            }),
+            "",
+        );
+        let p = &nodes_to_clash_proxies(&[sb_node])[0];
+        assert_eq!(p["type"], "anytls");
+        assert_eq!(p["sni"], "cdn.example.com");
+        assert_eq!(p["skip-cert-verify"], true);
+        assert_eq!(p["client-fingerprint"], "chrome");
+        assert_eq!(p["alpn"], json!(["h2", "http/1.1"]));
+        assert!(p.get("fingerprint").is_none());
+        assert!(p.get("fp").is_none());
+        assert!(p.get("insecure").is_none());
+
+        let uris = nodes_to_share_uris(&[sample_node(
+            "anytls",
+            json!({
+                "type": "anytls",
+                "server": "any.example.com",
+                "port": 443,
+                "password": "pw",
+                "sni": "cdn.example.com",
+                "client-fingerprint": "chrome",
+                "alpn": ["h2", "http/1.1"],
+                "skip-cert-verify": true,
+                "name": "any-test"
+            }),
+            "",
+        )]);
+        assert_eq!(uris.len(), 1);
+        assert!(uris[0].starts_with("anytls://pw@any.example.com:443?"));
+        let reparsed = crate::parser::parse_uri(&uris[0], None).expect("anytls roundtrip");
+        assert_eq!(reparsed.protocol, "anytls");
+        assert_eq!(reparsed.config["sni"], "cdn.example.com");
+        assert_eq!(reparsed.config["skip-cert-verify"], true);
+        assert_eq!(reparsed.config["alpn"], json!(["h2", "http/1.1"]));
+
+        let v6_uris = nodes_to_share_uris(&[sample_node(
+            "anytls",
+            json!({
+                "type": "anytls",
+                "server": "2001:db8::1",
+                "port": 443,
+                "password": "pw",
+                "name": "v6-any"
+            }),
+            "",
+        )]);
+        assert_eq!(v6_uris[0], "anytls://pw@[2001:db8::1]:443#v6-any");
+        let parsed_v6 = crate::parser::parse_uri(&v6_uris[0], None).expect("v6 roundtrip");
+        assert_eq!(parsed_v6.server, "2001:db8::1");
     }
 }

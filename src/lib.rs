@@ -4,6 +4,7 @@
 pub mod api;
 pub mod app_update;
 pub mod collector;
+pub mod config_file;
 pub mod constants;
 pub mod db;
 pub mod diag;

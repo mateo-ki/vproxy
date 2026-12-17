@@ -613,6 +613,59 @@ pub struct UpdateSettings {
     pub dashboard_ui_mode: Option<String>,
 }
 
+impl From<&AppSettings> for UpdateSettings {
+    fn from(s: &AppSettings) -> Self {
+        Self {
+            auto_fetch_enabled: Some(s.auto_fetch_enabled),
+            auto_fetch_interval_min: Some(s.auto_fetch_interval_min),
+            auto_speedtest_enabled: Some(s.auto_speedtest_enabled),
+            fetch_concurrency: Some(s.fetch_concurrency),
+            fetch_timeout_secs: Some(s.fetch_timeout_secs),
+            speedtest_concurrency: Some(s.speedtest_concurrency),
+            speedtest_timeout_ms: Some(s.speedtest_timeout_ms),
+            speedtest_download: Some(s.speedtest_download),
+            download_test_ms: Some(s.download_test_ms),
+            http_server_enabled: Some(s.http_server_enabled),
+            close_to_tray: Some(s.close_to_tray),
+            exclude_keywords: Some(s.exclude_keywords.clone()),
+            failover_latency_ms: Some(s.failover_latency_ms),
+            speedtest_parallel_kernels: Some(s.speedtest_parallel_kernels),
+            speedtest_persistent_kernel: Some(s.speedtest_persistent_kernel),
+            speedtest_reuse_minutes: Some(s.speedtest_reuse_minutes),
+            speedtest_conditional_isolation: Some(s.speedtest_conditional_isolation),
+            speedtest_download_top_n: Some(s.speedtest_download_top_n),
+            speedtest_dedup_egress: Some(s.speedtest_dedup_egress),
+            speedtest_tcp_ping_only: Some(s.speedtest_tcp_ping_only),
+            speedtest_url: Some(s.speedtest_url.clone()),
+            bandwidth_guard: Some(s.bandwidth_guard),
+            bandwidth_min_kbps: Some(s.bandwidth_min_kbps),
+            publisher_api: Some(s.publisher_api.clone()),
+            publisher_token: Some(s.publisher_token.clone()),
+            ui_theme: Some(s.ui_theme.clone()),
+            app_icon_style: Some(s.app_icon_style.clone()),
+            ui_language: Some(s.ui_language.clone()),
+            ui_scale: Some(s.ui_scale),
+            ui_dark: Some(s.ui_dark),
+            sidebar_expanded: Some(s.sidebar_expanded),
+            kernel_source: Some(s.kernel_source.clone()),
+            firewall_auto_allow: Some(s.firewall_auto_allow),
+            auto_failover: Some(s.auto_failover),
+            insider_channel: Some(s.insider_channel),
+            speedtest_auto_refill: Some(s.speedtest_auto_refill),
+            auto_rearm_system_proxy: Some(s.auto_rearm_system_proxy),
+            auto_prepare_kernel: Some(s.auto_prepare_kernel),
+            launch_as_admin: Some(s.launch_as_admin),
+            launch_at_startup: Some(s.launch_at_startup),
+            speedtest_added_source: Some(s.speedtest_added_source),
+            gist_pages: Some(s.gist_pages),
+            gist_queries: Some(s.gist_queries.clone()),
+            window_size: Some(s.window_size.clone()),
+            console_tabs: Some(s.console_tabs.clone()),
+            dashboard_ui_mode: Some(s.dashboard_ui_mode.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeQuery {
     pub protocol: Option<String>,

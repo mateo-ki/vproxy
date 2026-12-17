@@ -180,19 +180,12 @@ fn build_mihomo_config_legacy(node: &Node, options: MihomoConfigOptions) -> Resu
         }
     }
 
-    // 如果启用了 UDP 端口跳跃，针对 Hysteria/Hysteria2/TUIC 注入端口范围
-    if options.udp_port_hopping && !options.hop_ports.trim().is_empty() {
-        let ports_str = options.hop_ports.trim().to_string();
-        for p in &mut candidate_proxies {
-            if let Some(obj) = p.as_object_mut() {
-                let p_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(p_type, "hysteria" | "hysteria2" | "tuic") && !obj.contains_key("ports")
-                {
-                    obj.insert("ports".into(), Value::String(ports_str.clone()));
-                }
-            }
-        }
-    }
+    // 如果启用了 UDP 端口跳跃，仅针对支持的 Hysteria/Hysteria2 注入已校验的端口范围
+    inject_mihomo_hop_ports(
+        &mut candidate_proxies,
+        options.udp_port_hopping,
+        &options.hop_ports,
+    );
 
     let candidate_names: Vec<String> = candidate_proxies
         .iter()
@@ -720,4 +713,23 @@ fn build_mihomo_config_legacy(node: &Node, options: MihomoConfigOptions) -> Resu
     }
 
     Ok(config)
+}
+
+/// 若全局 UDP 端口跳跃已启用且范围合法，为尚未自带 `ports` 的 Hysteria / Hysteria2 节点注入跳跃范围。
+/// TUIC 协议不支持多端口跳跃，禁止对其注入以免造成连通异常。
+pub(crate) fn inject_mihomo_hop_ports(proxies: &mut [Value], enabled: bool, hop_ports: &str) {
+    if !enabled {
+        return;
+    }
+    let Ok(ports_str) = crate::proxy::types::format_mihomo_hop_ports(hop_ports) else {
+        return;
+    };
+    for p in proxies {
+        if let Some(obj) = p.as_object_mut() {
+            let p_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(p_type, "hysteria" | "hysteria2") && !obj.contains_key("ports") {
+                obj.insert("ports".into(), Value::String(ports_str.clone()));
+            }
+        }
+    }
 }

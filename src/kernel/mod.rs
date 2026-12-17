@@ -10,9 +10,9 @@ use crate::models::Node;
 mod updater;
 
 pub use updater::{
-    proxy_candidates, source_from_id, KernelHistoryEntry, KernelReleaseInfo, KernelSource,
-    KernelUpdateProgress, KernelUpdateResult, KernelUpdateStage, ASSET_MIRROR_PREFIXES,
-    SOURCE_OPTIONS,
+    cleanup_stale_kernel_backups, proxy_candidates, source_from_id, KernelHistoryEntry,
+    KernelReleaseInfo, KernelSource, KernelUpdateProgress, KernelUpdateResult, KernelUpdateStage,
+    ASSET_MIRROR_PREFIXES, SOURCE_OPTIONS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

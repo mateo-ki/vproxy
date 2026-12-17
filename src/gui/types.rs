@@ -537,6 +537,11 @@ pub enum BgMsg {
     ProfileExported(Result<String, String>),
     /// 全量配置文件导入结果
     ProfileImported(Result<crate::profile::ImportSummary, String>),
+    /// 外部修改主配置文件（data/vproxy.yaml）并应用后，刷新界面状态
+    ConfigFileSynced {
+        settings: crate::models::AppSettings,
+        routing: crate::proxy::types::MihomoConfigOptions,
+    },
     Status(String),
     GistDiscoveryDone(Result<String, String>),
     FetchOneDone {

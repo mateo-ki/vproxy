@@ -418,6 +418,7 @@ mod update_marker_probe_tests {
         row_right: f32,
         text_left: f32,
         text_right: f32,
+        font_size: f32,
         painted: String,
     }
 
@@ -435,6 +436,7 @@ mod update_marker_probe_tests {
             row_right: 0.0,
             text_left: f32::MAX,
             text_right: 0.0,
+            font_size: 0.0,
             painted: String::new(),
         };
         let _ = crate::gui::run_test_ui(&ctx, input, |ui| {
@@ -460,9 +462,10 @@ mod update_marker_probe_tests {
                     let row = ui.min_rect();
                     probe.row_left = row.min.x;
                     probe.row_right = row.max.x;
-                    let (left, right, text) = ui.ctx().graphics(|g| {
+                    let (left, right, font_size, text) = ui.ctx().graphics(|g| {
                         let mut left = f32::MAX;
                         let mut right = 0.0_f32;
+                        let mut font_size = 0.0_f32;
                         let mut text = String::new();
                         if let Some(list) = g.get(layer) {
                             for shape in list.all_entries() {
@@ -471,19 +474,35 @@ mod update_marker_probe_tests {
                                     // 量墨迹位置只能用 pos + galley 尺寸。
                                     left = left.min(t.pos.x);
                                     right = right.max(t.pos.x + t.galley.size().x);
+                                    if let Some(sec) = t.galley.job.sections.first() {
+                                        font_size = font_size.max(sec.format.font_id.size);
+                                    }
                                     text.push_str(t.galley.text());
                                     text.push(' ');
                                 }
                             }
                         }
-                        (left, right, text)
+                        (left, right, font_size, text)
                     });
                     probe.text_left = left;
                     probe.text_right = right;
+                    probe.font_size = font_size;
                     probe.painted = text;
                 });
         });
         probe
+    }
+
+    /// 展开菜单字体必须与内容正文（TextStyle::Body）一致，不能用偏小的 Small。
+    #[test]
+    fn nav_label_uses_body_font_size() {
+        let body_size = egui::TextStyle::Body.resolve(&egui::Style::default()).size;
+        let probe = nav_probe(crate::gui::SIDEBAR_EXPANDED_WIDTH, Some("控制台"));
+        assert!(
+            (probe.font_size - body_size).abs() < 0.01,
+            "菜单字号应等于内容正文字号 {body_size}，实际为 {}",
+            probe.font_size
+        );
     }
 
     /// 展开 = 图标右边真的多出一段文字，而且文字落在图标留出的位置之后、不越过行右界；

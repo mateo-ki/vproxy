@@ -80,6 +80,7 @@ impl ProxyWorkDir {
             std::env::temp_dir().join(format!("vproxy-proxy-{}", Uuid::new_v4()))
         };
         tokio::fs::create_dir_all(&root).await?;
+        let _ = tokio::fs::write(root.join(".owner.pid"), std::process::id().to_string()).await;
         let data_root = match kernel {
             KernelKind::Mihomo | KernelKind::Meow | KernelKind::VpCore => {
                 managed_kernel_root().join(kernel.directory_name())
@@ -162,6 +163,150 @@ impl ProxyWorkDir {
         }
         Ok(())
     }
+}
+
+/// 判断 `data/run/` 下的目录名是否属于可回收的临时运行目录（如 `proxy-*`、`val-*`、`validate-*`）。
+pub fn is_stale_run_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("proxy-") || lower.starts_with("val-") || lower.starts_with("validate-")
+}
+
+/// 判断 `data/run/` 下的散落文件名是否属于可回收的临时残留文件。
+pub fn is_stale_run_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tmp")
+        || lower.ends_with(".bak")
+        || lower.ends_with(".old")
+        || (lower.starts_with("vproxy-elevated-") && lower.ends_with(".json"))
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 判断一个 `data/run/proxy-*` 或 `val-*` 目录是否正被本进程或其它活跃内核进程使用。
+pub fn is_run_dir_busy(dir: &Path, active_work_root: Option<&Path>) -> bool {
+    if active_work_root.is_some_and(|active| paths_match(dir, active)) {
+        return true;
+    }
+    if let Ok(pid_text) = std::fs::read_to_string(dir.join(".owner.pid")) {
+        if let Ok(pid) = pid_text.trim().parse::<u32>() {
+            if crate::platform::is_pid_alive(pid) {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                {
+                    if let Err(err) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&p)
+                    {
+                        if err.raw_os_error() == Some(32) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn entry_age_at_least(path: &Path, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    modified.elapsed().is_ok_and(|elapsed| elapsed >= min_age)
+}
+
+fn path_byte_size(path: &Path) -> u64 {
+    if path.is_file() {
+        return path.metadata().map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else if p.is_dir() {
+                total = total.saturating_add(path_byte_size(&p));
+            }
+        }
+    }
+    total
+}
+
+/// 清理指定 `run` 目录中已无活进程占用的过期 `proxy-*` / `val-*` 目录与临时交接文件。
+pub fn prune_stale_run_entries_in(
+    run_dir: &Path,
+    active_work_root: Option<&Path>,
+    min_age: Duration,
+) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if !is_stale_run_dir_name(name)
+                || is_run_dir_busy(&path, active_work_root)
+                || !entry_age_at_least(&path, min_age)
+            {
+                continue;
+            }
+            let size = path_byte_size(&path);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+                freed = freed.saturating_add(size);
+            }
+        } else if path.is_file()
+            && is_stale_run_file_name(name)
+            && entry_age_at_least(&path, min_age)
+        {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                freed = freed.saturating_add(size);
+            }
+        }
+    }
+    (removed, freed)
+}
+
+/// 清理默认 `data/run/` 目录下的历史僵尸运行目录与临时文件。
+pub fn prune_stale_run_entries(active_work_root: Option<&Path>, min_age: Duration) -> (usize, u64) {
+    let run_dir = crate::data_root().join("run");
+    prune_stale_run_entries_in(&run_dir, active_work_root, min_age)
 }
 
 pub(crate) enum ProxyChild {
@@ -1126,6 +1271,15 @@ impl ProxyManager {
             tracing::info!("系统代理免停热关闭成功");
             Ok("系统代理已即时关闭，未重启内核".to_string())
         }
+    }
+
+    pub async fn current_work_root(&self) -> Option<PathBuf> {
+        self.runtime
+            .lock()
+            .await
+            .work_dir
+            .as_ref()
+            .map(|w| w.root().to_path_buf())
     }
 
     pub async fn status(&self) -> ProxyRuntimeStatus {
@@ -6223,5 +6377,46 @@ mod outbound_alive_tests {
         let result =
             verify_selected_outbound_alive(port, "s", &[PROXY_CONNECTIVITY_TEST_URL], false).await;
         assert!(result.is_ok(), "API 不可达时保守放行: {result:?}");
+    }
+
+    #[test]
+    fn prune_stale_run_entries_keeps_active_and_live_owner_and_removes_dead() {
+        let root = std::env::temp_dir().join(format!("vproxy-prune-run-{}", Uuid::new_v4()));
+        let active = root.join("proxy-active");
+        let live_other = root.join("proxy-live-other");
+        let dead = root.join("proxy-dead-old");
+        let val_dead = root.join("val-vpcore-dead");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&live_other).unwrap();
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::create_dir_all(&val_dead).unwrap();
+
+        // 另一个存活进程（当前测试进程 PID）持有的目录不可删
+        std::fs::write(
+            live_other.join(".owner.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        // 不存在的 PID + 无锁日志 -> 可安全清理
+        std::fs::write(dead.join(".owner.pid"), "99999999").unwrap();
+        std::fs::write(dead.join("vpcore.log"), b"stale log payload").unwrap();
+        std::fs::write(val_dead.join("config.yaml"), b"mixed-port: 0").unwrap();
+        // 状态文件与无关文件必须保留
+        let dns_guard = root.join("dns-guard.json");
+        std::fs::write(&dns_guard, b"{}").unwrap();
+        let stale_elevated = root.join("vproxy-elevated-test.json");
+        std::fs::write(&stale_elevated, b"{}").unwrap();
+
+        let (removed, freed) = prune_stale_run_entries_in(&root, Some(&active), Duration::ZERO);
+        assert_eq!(removed, 3, "应清理 dead / val_dead / vproxy-elevated");
+        assert!(freed > 0);
+        assert!(active.exists(), "当前活跃工作目录必须保留");
+        assert!(live_other.exists(), "含存活 .owner.pid 的目录必须保留");
+        assert!(dns_guard.exists(), "dns-guard.json 必须保留");
+        assert!(!dead.exists());
+        assert!(!val_dead.exists());
+        assert!(!stale_elevated.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

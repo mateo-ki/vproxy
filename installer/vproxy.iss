@@ -77,6 +77,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldAppDir: String;
+  NewAppDir: String;
   OldDataDir: String;
   NewDataDir: String;
   ResultCode: Integer;
@@ -93,18 +94,22 @@ begin
 
   if CurStep = ssPostInstall then
   begin
-    NewDataDir := ExpandConstant('{app}\data');
+    NewAppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    NewDataDir := AddBackslash(NewAppDir) + 'data';
 
     // 智能获取历史安装目录：优先从历史卸载注册表读取真实路径（覆盖自定义安装盘符情况）
+    // 注意：Inno Setup 写入注册表的 InstallLocation 末尾带 `\`，而 `{app}` 不带；
+    // 必须先用 RemoveBackslashUnlessRoot 规范化再比对，否则覆盖同目录安装也会误删新生成 的 unins000.exe！
     OldAppDir := '';
     if not RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A660CFA2-3897-4D78-9C52-47D90B9B27F7}_is1', 'InstallLocation', OldAppDir) then
     begin
       RegQueryStringValue(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A660CFA2-3897-4D78-9C52-47D90B9B27F7}_is1', 'InstallLocation', OldAppDir);
     end;
+    OldAppDir := RemoveBackslashUnlessRoot(Trim(OldAppDir));
 
-    if (OldAppDir <> '') and DirExists(OldAppDir + '\data') then
+    if (OldAppDir <> '') and DirExists(AddBackslash(OldAppDir) + 'data') then
     begin
-      OldDataDir := OldAppDir + '\data';
+      OldDataDir := AddBackslash(OldAppDir) + 'data';
     end
     else
     begin
@@ -120,12 +125,12 @@ begin
     // 清理历史残留：旧桌面快捷方式、旧开始菜单项、同目录下的旧可执行文件
     DeleteFile(ExpandConstant('{autodesktop}\VPN Parser.lnk'));
     DeleteFile(ExpandConstant('{group}\VPN Parser.lnk'));
-    DeleteFile(ExpandConstant('{app}\vpn-parser.exe'));
-    if (OldAppDir <> '') and (CompareText(OldAppDir, ExpandConstant('{app}')) <> 0) then
+    DeleteFile(AddBackslash(NewAppDir) + 'vpn-parser.exe');
+    if (OldAppDir <> '') and (CompareText(OldAppDir, NewAppDir) <> 0) then
     begin
-      DeleteFile(OldAppDir + '\vpn-parser.exe');
-      DeleteFile(OldAppDir + '\unins000.exe');
-      DeleteFile(OldAppDir + '\unins000.dat');
+      DeleteFile(AddBackslash(OldAppDir) + 'vpn-parser.exe');
+      DeleteFile(AddBackslash(OldAppDir) + 'unins000.exe');
+      DeleteFile(AddBackslash(OldAppDir) + 'unins000.dat');
     end;
 
     // 清理旧注册表开机自启项 (VPN Parser -> VProxy 由程序启动自动接管)

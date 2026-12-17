@@ -48,6 +48,11 @@ pub fn router(state: AppState, api_token: Option<String>) -> Router {
         .route("/api/tasks", get(list_tasks))
         .route("/api/stats", get(stats))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route(
+            "/api/config-file",
+            get(get_config_file).put(put_config_file),
+        )
+        .route("/api/config-file/reload", post(reload_config_file))
         .route("/api/sources", get(list_sources).post(create_source))
         .route(
             "/api/sources/{id}",
@@ -387,7 +392,10 @@ async fn update_proxy_config(
             .into_response();
     }
     match st.db.update_proxy_config(&body).await {
-        Ok(()) => Json(ApiResponse::ok(body)).into_response(),
+        Ok(()) => {
+            crate::config_file::spawn_sync_from_db(st.db.clone());
+            Json(ApiResponse::ok(body)).into_response()
+        }
         Err(error) => {
             let _ = st.proxy_manager.update_config(previous).await;
             error_resp(error)
@@ -524,7 +532,64 @@ async fn update_settings(
     Json(body): Json<UpdateSettings>,
 ) -> impl IntoResponse {
     match st.db.update_settings(body).await {
-        Ok(s) => Json(ApiResponse::ok(s)).into_response(),
+        Ok(s) => {
+            crate::config_file::spawn_sync_from_db(st.db.clone());
+            Json(ApiResponse::ok(s)).into_response()
+        }
+        Err(e) => error_resp(e),
+    }
+}
+
+async fn get_config_file(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = crate::config_file::active_controller()
+        .map(|c| c.path().to_path_buf())
+        .unwrap_or_else(crate::config_file::default_config_file_path);
+    match crate::config_file::export_config_yaml_from_db(&st.db).await {
+        Ok(yaml) => Json(ApiResponse::ok(json!({
+            "path": path.display().to_string(),
+            "yaml": yaml,
+        })))
+        .into_response(),
+        Err(e) => error_resp(e),
+    }
+}
+
+async fn put_config_file(State(st): State<Arc<AppState>>, body: String) -> impl IntoResponse {
+    let content = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(s) = v.get("content").and_then(|c| c.as_str()) {
+            s.to_string()
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    let result = if let Some(ctrl) = crate::config_file::active_controller() {
+        ctrl.replace_and_apply(&st.db, Some(&st.proxy_manager), &content)
+            .await
+    } else {
+        crate::config_file::apply_config_str_to_db(&st.db, Some(&st.proxy_manager), &content).await
+    };
+    match result {
+        Ok(report) => Json(ApiResponse::ok(report)).into_response(),
+        Err(e) => error_resp(e),
+    }
+}
+
+async fn reload_config_file(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let Some(ctrl) = crate::config_file::active_controller() else {
+        return error_resp(anyhow::anyhow!("当前实例未启用主配置文件监听"));
+    };
+    match ctrl
+        .reload_if_changed(&st.db, Some(&st.proxy_manager), true)
+        .await
+    {
+        Ok(Some(report)) => Json(ApiResponse::ok(report)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<()>::err("配置文件尚不存在")),
+        )
+            .into_response(),
         Err(e) => error_resp(e),
     }
 }
@@ -560,7 +625,10 @@ async fn create_source(
             .into_response();
     }
     match st.db.create_source(body).await {
-        Ok(s) => (StatusCode::CREATED, Json(ApiResponse::ok(s))).into_response(),
+        Ok(s) => {
+            crate::config_file::spawn_sync_from_db(st.db.clone());
+            (StatusCode::CREATED, Json(ApiResponse::ok(s))).into_response()
+        }
         Err(e) => error_resp(e),
     }
 }
@@ -571,7 +639,10 @@ async fn update_source(
     Json(body): Json<UpdateSource>,
 ) -> impl IntoResponse {
     match st.db.update_source(&id, body).await {
-        Ok(s) => Json(ApiResponse::ok(s)).into_response(),
+        Ok(s) => {
+            crate::config_file::spawn_sync_from_db(st.db.clone());
+            Json(ApiResponse::ok(s)).into_response()
+        }
         Err(e) => error_resp(e),
     }
 }
@@ -581,7 +652,10 @@ async fn delete_source(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match st.db.delete_source(&id).await {
-        Ok(true) => Json(ApiResponse::ok(json!({"deleted": true}))).into_response(),
+        Ok(true) => {
+            crate::config_file::spawn_sync_from_db(st.db.clone());
+            Json(ApiResponse::ok(json!({"deleted": true}))).into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::<()>::err("not found")),

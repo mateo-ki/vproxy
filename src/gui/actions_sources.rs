@@ -123,6 +123,9 @@ impl VpnApp {
                 })
                 .map_err(|e| e.to_string())
             };
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
                 unlock: true,
@@ -162,6 +165,9 @@ impl VpnApp {
                 }
                 Err(e) => Err(e.to_string()),
             };
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
                 unlock: true,
@@ -253,6 +259,9 @@ impl VpnApp {
                 )),
             };
 
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
                 unlock: true,
@@ -325,6 +334,7 @@ impl VpnApp {
             if res.is_ok() {
                 let _save = manager.lock_configuration_save().await;
                 let _ = db.clear_selected_node_if(Some(&id), None).await;
+                crate::config_file::spawn_sync_from_db(db);
             }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
@@ -397,6 +407,9 @@ impl VpnApp {
                 }
                 Err(e) => Err(e.to_string()),
             };
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
                 unlock: true,
@@ -415,6 +428,9 @@ impl VpnApp {
                 .await
                 .map(|count| format!("已清空导入节点（共清理 {count} 个）"))
                 .map_err(|e| e.to_string());
+            if res.is_ok() {
+                crate::config_file::spawn_sync_from_db(db);
+            }
             let _ = tx.send(BgMsg::OpDone {
                 result: res,
                 unlock: true,
@@ -587,6 +603,52 @@ impl VpnApp {
                 result,
                 unlock: true,
             });
+        });
+    }
+
+    /// 从默认主配置文件（data/vproxy.yaml）立即读取并重载全部配置
+    pub(crate) fn reload_from_live_config_file(&mut self) {
+        let path = crate::config_file::active_controller()
+            .map(|c| c.path().to_path_buf())
+            .unwrap_or_else(crate::config_file::default_config_file_path);
+        let db = self.db.clone();
+        let manager = self.proxy_manager.clone();
+        let tx = self.tx.clone();
+        self.profile_status = Some(("正在读取主配置文件并应用...".to_string(), false));
+        self.rt.spawn(async move {
+            let res = if let Some(ctrl) = crate::config_file::active_controller() {
+                ctrl.reload_if_changed(&db, Some(&manager), true)
+                    .await
+                    .map(|opt| opt.unwrap_or_default())
+            } else {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        crate::config_file::apply_config_str_to_db(&db, Some(&manager), &content)
+                            .await
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            };
+            match res {
+                Ok(report) => {
+                    if let (Ok(settings), Ok(routing)) =
+                        (db.get_settings().await, db.get_proxy_config().await)
+                    {
+                        let _ = tx.send(BgMsg::ConfigFileSynced { settings, routing });
+                    }
+                    let summary = crate::profile::ImportSummary {
+                        sources_added: report.sources_added,
+                        sources_updated: report.sources_updated,
+                        custom_nodes_imported: report.custom_nodes_imported,
+                        routing_updated: report.routing_updated,
+                        settings_updated: report.settings_updated,
+                    };
+                    let _ = tx.send(BgMsg::ProfileImported(Ok(summary)));
+                }
+                Err(error) => {
+                    let _ = tx.send(BgMsg::ProfileImported(Err(format!("{error:#}"))));
+                }
+            }
         });
     }
 

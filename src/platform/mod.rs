@@ -735,8 +735,17 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 pub fn trim_working_set() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // 先触发 mimalloc 将空闲 slab/arena 归还操作系统（直接降低 Private 提交内存），
+    // Windows 下再收紧 WorkingSet。
+    let _ = core::mem::size_of::<mimalloc::MiMalloc>();
+    unsafe {
+        mi_collect(true);
+    }
+    #[cfg(windows)]
     unsafe {
         let handle = windows_sys::Win32::System::Threading::GetCurrentProcess();
         windows_sys::Win32::System::Threading::SetProcessWorkingSetSize(
@@ -746,9 +755,6 @@ pub fn trim_working_set() {
         );
     }
 }
-
-#[cfg(not(windows))]
-pub fn trim_working_set() {}
 
 #[cfg(windows)]
 pub struct JobObjectGuard {
@@ -881,6 +887,9 @@ pub fn kill_orphan_proxy_cores() -> usize {
 
     let mut killed_count = 0;
 
+    let mut alive_vproxy_pids = std::collections::HashSet::new();
+    let mut candidate_cores: Vec<(u32, u32, String)> = Vec::new();
+
     if unsafe { Process32FirstW(snapshot, &mut entry) } != FALSE {
         loop {
             let len = entry
@@ -891,48 +900,57 @@ pub fn kill_orphan_proxy_cores() -> usize {
             let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             let exe_lower = exe_name.to_ascii_lowercase();
 
-            if is_proxy_core_name(&exe_lower) {
-                unsafe {
-                    let proc_handle = OpenProcess(
-                        windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
-                            | PROCESS_TERMINATE,
-                        FALSE,
-                        entry.th32ProcessID,
-                    );
-                    if !proc_handle.is_null() {
-                        let mut full_path: [u16; 1024] = [0; 1024];
-                        let mut size = full_path.len() as u32;
-                        let is_ours =
-                            if windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
-                                proc_handle,
-                                0,
-                                full_path.as_mut_ptr(),
-                                &mut size,
-                            ) != 0
-                            {
-                                let path_str =
-                                    String::from_utf16_lossy(&full_path[..size as usize]);
-                                is_our_proxy_core_path(&path_str)
-                            } else {
-                                // 无法查询路径（可能受权限保护），为安全起见不盲杀第三方进程
-                                false
-                            };
-
-                        if is_ours && TerminateProcess(proc_handle, 1) != 0 {
-                            killed_count += 1;
-                            tracing::info!(
-                                pid = entry.th32ProcessID,
-                                exe = %exe_lower,
-                                "已成功清理归属于本程序的孤儿代理内核进程"
-                            );
-                        }
-                        CloseHandle(proc_handle);
-                    }
-                }
+            if exe_lower == "vproxy.exe" || exe_lower == "vpn-parser.exe" {
+                alive_vproxy_pids.insert(entry.th32ProcessID);
+            } else if is_proxy_core_name(&exe_lower) {
+                candidate_cores.push((entry.th32ProcessID, entry.th32ParentProcessID, exe_lower));
             }
 
             if unsafe { Process32NextW(snapshot, &mut entry) } == FALSE {
                 break;
+            }
+        }
+    }
+
+    for (pid, parent_pid, exe_lower) in candidate_cores {
+        // 如果父进程 vproxy.exe 仍然存活，说明该内核正在被同机另一实例正常托管，绝不误杀。
+        if alive_vproxy_pids.contains(&parent_pid) {
+            continue;
+        }
+        unsafe {
+            let proc_handle = OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+                    | PROCESS_TERMINATE,
+                FALSE,
+                pid,
+            );
+            if !proc_handle.is_null() {
+                let mut full_path: [u16; 1024] = [0; 1024];
+                let mut size = full_path.len() as u32;
+                let is_ours = if windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+                    proc_handle,
+                    0,
+                    full_path.as_mut_ptr(),
+                    &mut size,
+                ) != 0
+                {
+                    let path_str = String::from_utf16_lossy(&full_path[..size as usize]);
+                    is_our_proxy_core_path(&path_str)
+                } else {
+                    // 无法查询路径（可能受权限保护），为安全起见不盲杀第三方进程
+                    false
+                };
+
+                if is_ours && TerminateProcess(proc_handle, 1) != 0 {
+                    killed_count += 1;
+                    tracing::info!(
+                        pid = pid,
+                        parent_pid = parent_pid,
+                        exe = %exe_lower,
+                        "已成功清理归属于本程序的孤儿代理内核进程"
+                    );
+                }
+                CloseHandle(proc_handle);
             }
         }
     }
@@ -1252,6 +1270,41 @@ pub fn count_orphan_proxy_cores() -> usize {
         }
     }
     count
+}
+
+/// 跨平台探测指定 PID 的进程是否仍处于存活状态。
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 };
+    unsafe { CloseHandle(handle) };
+    ok && exit_code == STILL_ACTIVE as u32
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// 第二个 GUI 实例：在 Linux 上通过 Unix Domain Socket 进行优雅探测并唤醒已有窗口，

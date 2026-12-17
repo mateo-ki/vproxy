@@ -460,6 +460,22 @@ impl Database {
         .bind(FETCH_HISTORY_KEEP)
         .execute(&self.pool)
         .await?;
+
+        // 若裁剪历史遥测后空闲页累计超过 4 MB，则自动 VACUUM 压缩主库磁盘文件体积。
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size;")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(4096);
+        let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count;")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        if freelist_count.saturating_mul(page_size) >= 4 * 1024 * 1024 {
+            let _ = sqlx::query("VACUUM;").execute(&self.pool).await;
+        }
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await;
         Ok(())
     }
 }

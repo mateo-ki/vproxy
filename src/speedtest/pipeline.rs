@@ -159,17 +159,18 @@ pub async fn run_speedtest_pipeline(
     let concurrency = opts.concurrency.clamp(1, 512) as usize;
     let (prefilter_timeout_ms, proxy_timeout_duration) = match opts.intensity {
         SpeedtestIntensity::Fast => (
-            (opts.timeout_ms / 2).clamp(500, 1500),
+            (opts.timeout_ms * 2 / 3).clamp(1000, 2200),
             Duration::from_millis(opts.timeout_ms.clamp(800, 3000) as u64),
         ),
         // 用户设置的超时时间（例如 5000ms）在标准模式下真实生效，不再被硬编码截断；
-        // TCP 预筛超时按比例自适应（opts.timeout_ms / 3），放宽至 3000ms，避免 P2P 住宅节点在 TCP 阶段被误杀。
+        // TCP 预筛超时至少留出一次 Windows SYN 重传（InitialRTO=1000ms）+ 跨境握手 RTT，
+        // 避免高抖动 TLS/AnyTLS 节点在预筛阶段被 `timeout/3` 过早误杀。
         SpeedtestIntensity::Standard => (
-            (opts.timeout_ms / 3).clamp(800, 3000),
+            (opts.timeout_ms * 2 / 3).clamp(2000, 4000),
             Duration::from_millis(opts.timeout_ms.clamp(1000, 15000) as u64),
         ),
         SpeedtestIntensity::Deep => (
-            (opts.timeout_ms / 2).clamp(1200, 5000),
+            opts.timeout_ms.clamp(2500, 6000),
             Duration::from_millis(opts.timeout_ms.clamp(1500, 15000) as u64),
         ),
     };
@@ -195,7 +196,7 @@ pub async fn run_speedtest_pipeline(
         resolve_targets_parallel(
             dns_targets,
             network_limit.clone(),
-            Duration::from_millis(2500),
+            Duration::from_millis(3500),
             progress.map(|cb| {
                 move |done: usize, total: usize| {
                     cb(SpeedTestProgress {

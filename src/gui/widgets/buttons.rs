@@ -154,7 +154,7 @@ pub fn nav_item_icon_only(
     crate::gui::icons::draw_icon(&painter, icon_rect, icon, active_icon_color);
 
     if let Some(text) = label {
-        let font = egui::TextStyle::Small.resolve(ui.style());
+        let font = egui::TextStyle::Body.resolve(ui.style());
         let left = rect.min.x + 44.0;
         let room = (rect.max.x - 10.0 - left).max(24.0);
         let shown = crate::gui::widgets::ellipsize(ui, text, room, font.clone());

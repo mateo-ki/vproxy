@@ -1896,3 +1896,65 @@ async fn ungrouped_source_is_first_class_editable_and_exempt_from_fetch() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
+
+#[tokio::test]
+async fn trim_cached_pools_evicts_idle_and_excess_pools() {
+    let dir = std::env::temp_dir().join(format!("vproxy-trim-pools-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("main.db");
+    let db = Database::connect(db_path.to_str().unwrap()).await.unwrap();
+
+    let held_s1 = db.open_node_pool(Some("s1")).await.unwrap();
+    let p2 = db.open_node_pool(Some("s2")).await.unwrap();
+    let p3 = db.open_node_pool(Some("s3")).await.unwrap();
+    assert_eq!(db.node_pools.lock().unwrap().len(), 3);
+
+    {
+        let mut pools = db.node_pools.lock().unwrap();
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(120);
+        if let Some((_, ts)) = pools.get_mut("s1") {
+            *ts = old;
+        }
+        if let Some((_, ts)) = pools.get_mut("s2") {
+            *ts = std::time::Instant::now() - std::time::Duration::from_secs(20);
+        }
+        if let Some((_, ts)) = pools.get_mut("s3") {
+            *ts = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        }
+    }
+
+    db.trim_cached_pools_with_limits(std::time::Duration::from_secs(90), 6)
+        .await;
+    {
+        let pools = db.node_pools.lock().unwrap();
+        assert_eq!(pools.len(), 2);
+        assert!(!pools.contains_key("s1"));
+        assert!(pools.contains_key("s2"));
+        assert!(pools.contains_key("s3"));
+    }
+
+    // 已经持有克隆引用的调用方仍可安全执行查询，不会被强制 close 报错。
+    let alive: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&held_s1)
+        .await
+        .unwrap();
+    assert_eq!(alive, 1);
+
+    db.trim_cached_pools_with_limits(std::time::Duration::from_secs(90), 1)
+        .await;
+    {
+        let pools = db.node_pools.lock().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert!(pools.contains_key("s3"));
+    }
+
+    let reopened_s1 = db.open_node_pool(Some("s1")).await.unwrap();
+    assert!(!reopened_s1.is_closed());
+
+    drop(held_s1);
+    drop(reopened_s1);
+    drop(p2);
+    drop(p3);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

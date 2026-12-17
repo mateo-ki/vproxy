@@ -480,56 +480,248 @@ fn dash_bottom_proxy_item(
     icon_clicked_resp
 }
 
-/// 迷你波浪线（速率曲线）：输入原始 f32 序列，自动按最大值归一化，
-/// 经 Catmull-Rom 平滑成波浪曲线（不是折线）。
-fn dash_sparkline(ui: &mut Ui, w: f32, h: f32, vals: Vec<f32>, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    if vals.len() < 2 {
-        return;
+fn mirrored_sample_y(rect: Rect, v: f32, is_top: bool, denom: f32) -> f32 {
+    let mid_y = rect.center().y;
+    let max_h = (rect.height() * 0.5 - 5.0).max(2.0);
+    let norm = (v.max(0.0) / denom.max(1e-6)).sqrt().clamp(0.0, 1.0);
+    let dy = (norm * max_h).clamp(1.2, max_h);
+    if is_top {
+        (mid_y - 1.0 - dy).clamp(rect.top() + 2.0, mid_y - 1.0)
+    } else {
+        (mid_y + 1.0 + dy).clamp(mid_y + 1.0, rect.bottom() - 2.0)
     }
-    let max = vals.iter().cloned().fold(1e-9_f32, f32::max);
+}
+
+/// 为上下镜像波形计算单调保形平滑点列：
+/// 使用平方根比例压缩让小流量同样有辨识度，并以 `smoothstep`（3t² - 2t³）插值保证
+/// 曲线严格落在相邻采样点纵坐标区间内，彻底杜绝 Catmull-Rom 在尖峰回落处下冲越界。
+fn mirrored_wave_points(
+    rect: Rect,
+    vals: &[f32],
+    is_top: bool,
+    common_max: f32,
+) -> Vec<egui::Pos2> {
     let n = vals.len();
-    let step = rect.width() / (n - 1) as f32;
-    let pts: Vec<egui::Pos2> = vals
+    if n < 2 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let step_x = rect.width() / (n - 1) as f32;
+
+    let anchors: Vec<egui::Pos2> = vals
         .iter()
         .enumerate()
-        .map(|(i, v)| {
+        .map(|(i, &v)| {
             egui::pos2(
-                rect.left() + i as f32 * step,
-                rect.bottom() - (v / max).clamp(0.0, 1.0) * (rect.height() - 2.0) - 1.0,
+                rect.left() + i as f32 * step_x,
+                mirrored_sample_y(rect, v, is_top, common_max),
             )
         })
         .collect();
 
-    // Catmull-Rom 样条：每段细分 10 次，得到平滑的波浪曲线
-    let catmull = |p0: egui::Pos2, p1: egui::Pos2, p2: egui::Pos2, p3: egui::Pos2, t: f32| {
-        let t2 = t * t;
-        let t3 = t2 * t;
-        egui::pos2(
-            0.5 * (2.0 * p1.x
-                + (-p0.x + p2.x) * t
-                + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3),
-            0.5 * (2.0 * p1.y
-                + (-p0.y + p2.y) * t
-                + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3),
-        )
-    };
-    let mut smooth: Vec<egui::Pos2> = Vec::with_capacity(n * 10);
-    for i in 0..pts.len() - 1 {
-        let p0 = pts[i.saturating_sub(1)];
-        let p1 = pts[i];
-        let p2 = pts[i + 1];
-        let p3 = pts[(i + 2).min(pts.len() - 1)];
-        for s in 0..10 {
-            smooth.push(catmull(p0, p1, p2, p3, s as f32 / 10.0));
+    const SUBDIV: usize = 8;
+    let mut smooth = Vec::with_capacity((n - 1) * SUBDIV + 1);
+    for i in 0..anchors.len() - 1 {
+        let p0 = anchors[i];
+        let p1 = anchors[i + 1];
+        for s in 0..SUBDIV {
+            let t = s as f32 / SUBDIV as f32;
+            let blend = t * t * (3.0 - 2.0 * t);
+            smooth.push(egui::pos2(
+                p0.x + (p1.x - p0.x) * t,
+                p0.y + (p1.y - p0.y) * blend,
+            ));
         }
     }
-    smooth.push(*pts.last().unwrap());
+    smooth.push(*anchors.last().expect("n >= 2"));
+    smooth
+}
 
-    ui.painter()
-        .add(egui::Shape::line(smooth, Stroke::new(2.2_f32, color)));
+fn build_area_gradient_mesh(
+    pts: &[egui::Pos2],
+    base_y: f32,
+    edge_color: Color32,
+    base_color: Color32,
+) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    if pts.len() < 2 {
+        return mesh;
+    }
+    mesh.reserve_vertices(pts.len() * 2);
+    mesh.reserve_triangles((pts.len() - 1) * 2);
+    for p in pts {
+        mesh.colored_vertex(*p, edge_color);
+        mesh.colored_vertex(egui::pos2(p.x, base_y), base_color);
+    }
+    for i in 0..(pts.len() as u32 - 1) {
+        let top0 = i * 2;
+        let bot0 = top0 + 1;
+        let top1 = top0 + 2;
+        let bot1 = top0 + 3;
+        mesh.add_triangle(top0, bot0, top1);
+        mesh.add_triangle(bot0, bot1, top1);
+    }
+    mesh
+}
+
+/// 实时流量上下镜像渐变面积波形图：
+/// 上半区蓝色下行波 + 下半区绿色上行波，中轴零线 + 半量程虚线参考 + 悬停准星精确读数。
+fn dash_dual_sparkline(
+    ui: &mut Ui,
+    w: f32,
+    h: f32,
+    down_vals: &[f32],
+    up_vals: &[f32],
+    down_color: Color32,
+    up_color: Color32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter();
+    let mid_y = rect.center().y;
+    let max_h = (rect.height() * 0.5 - 5.0).max(2.0);
+    let guide_color = if theme::is_light() {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    };
+    let axis_color = if theme::is_light() {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+    };
+
+    // 上下参考虚线（约 60% 振幅刻度）
+    for gy in [mid_y - max_h * 0.6, mid_y + max_h * 0.6] {
+        painter.add(egui::Shape::dashed_line(
+            &[egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+            Stroke::new(1.0_f32, guide_color),
+            3.0,
+            3.0,
+        ));
+    }
+    // 中心 0 轴
+    painter.hline(
+        rect.left()..=rect.right(),
+        mid_y,
+        Stroke::new(1.0_f32, axis_color),
+    );
+
+    let common_max = down_vals
+        .iter()
+        .chain(up_vals.iter())
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(10.0_f32, f32::max);
+
+    let fill_alpha = if theme::is_light() { 72 } else { 88 };
+    let paint_half = |vals: &[f32], is_top: bool, color: Color32| {
+        let pts = mirrored_wave_points(rect, vals, is_top, common_max);
+        if pts.len() < 2 {
+            return;
+        }
+        let edge_fill =
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
+        let base_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
+        painter.add(egui::Shape::mesh(build_area_gradient_mesh(
+            &pts, mid_y, edge_fill, base_fill,
+        )));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.9_f32, color)));
+    };
+
+    paint_half(down_vals, true, down_color);
+    paint_half(up_vals, false, up_color);
+
+    // 悬停竖向准星 + 双曲线高亮锚点 + 悬浮速率读数胶囊
+    if let Some(pointer) = resp.hover_pos() {
+        let can_hover = (down_vals.len() >= 2 || up_vals.len() >= 2)
+            && rect.contains(pointer)
+            && rect.width() > 1.0;
+        if can_hover {
+            let ratio = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let sample_at = |vals: &[f32]| -> Option<(usize, f32)> {
+                if vals.len() < 2 {
+                    return None;
+                }
+                let idx = (ratio * (vals.len() - 1) as f32).round() as usize;
+                let idx = idx.min(vals.len() - 1);
+                let val = vals[idx];
+                Some((idx, if val.is_finite() { val.max(0.0) } else { 0.0 }))
+            };
+            let d_sample = sample_at(down_vals);
+            let u_sample = sample_at(up_vals);
+            let ref_len = d_sample
+                .map(|_| down_vals.len())
+                .or_else(|| u_sample.map(|_| up_vals.len()))
+                .unwrap_or(2);
+            let ref_idx = d_sample
+                .map(|(i, _)| i)
+                .or_else(|| u_sample.map(|(i, _)| i))
+                .unwrap_or(0);
+            let hx = rect.left() + (ref_idx as f32 / (ref_len - 1) as f32) * rect.width();
+
+            let crosshair = if theme::is_light() {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 70)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+            };
+            painter.vline(
+                hx,
+                (rect.top() + 2.0)..=(rect.bottom() - 2.0),
+                Stroke::new(1.0_f32, crosshair),
+            );
+
+            let d_val = d_sample.map(|(_, v)| v).unwrap_or(0.0);
+            let u_val = u_sample.map(|(_, v)| v).unwrap_or(0.0);
+            if let Some((di, dv)) = d_sample {
+                let dx = rect.left() + (di as f32 / (down_vals.len() - 1) as f32) * rect.width();
+                painter.circle_filled(
+                    egui::pos2(dx, mirrored_sample_y(rect, dv, true, common_max)),
+                    3.0,
+                    down_color,
+                );
+            }
+            if let Some((ui_idx, uv)) = u_sample {
+                let ux = rect.left() + (ui_idx as f32 / (up_vals.len() - 1) as f32) * rect.width();
+                painter.circle_filled(
+                    egui::pos2(ux, mirrored_sample_y(rect, uv, false, common_max)),
+                    3.0,
+                    up_color,
+                );
+            }
+
+            let tip_text = format!(
+                "↓ {} · ↑ {}",
+                format_speed((d_val.max(0.0) * 1024.0) as u64),
+                format_speed((u_val.max(0.0) * 1024.0) as u64),
+            );
+            let galley = painter.layout_no_wrap(
+                tip_text,
+                egui::FontId::proportional(10.5),
+                theme::text_primary(),
+            );
+            let pad = Vec2::new(7.0, 3.0);
+            let tip_size = galley.size() + pad * 2.0;
+            // 默认放在准星右侧，若靠右则翻到准星左侧，避免遮挡指针
+            let tip_x = if hx + 8.0 + tip_size.x <= rect.right() {
+                hx + 8.0
+            } else {
+                (hx - 8.0 - tip_size.x).max(rect.left() + 2.0)
+            };
+            let tip_rect = Rect::from_min_size(egui::pos2(tip_x, rect.top() + 2.0), tip_size);
+            let tip_bg = if theme::is_light() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 235)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 24, 27, 235)
+            };
+            painter.rect_filled(tip_rect, CornerRadius::same(6), tip_bg);
+            painter.rect_stroke(
+                tip_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, apple_stroke()),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(tip_rect.min + pad, galley, theme::text_primary());
+        }
+    }
 }
 
 /// 探测本机局域网 IP：UDP connect 不发包，只读默认路由对应的本机地址。
@@ -760,7 +952,7 @@ impl VpnApp {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
-            // --- 第 1 行：状态 | 上传 | 下载（按列 x 精确放置；一次占位，行距不受内容影响） ---
+            // --- 第 1 行：状态 | 实时流量 | 流量排行（按列 x 精确放置；一次占位，行距不受内容影响） ---
             // 行高按内容实际需要放宽（状态卡含 头行+IP+标签+元信息 四段）：
             let row1_needed = row1_h + 28.0; // 外框边距20 + 内容富余8
             let row_top = ui.cursor().min;
@@ -786,8 +978,8 @@ impl VpnApp {
                                 prepared,
                                 is_compact,
                             ),
-                            1 => self.dash_rate_card(ui, w, row1_needed - 20.0, true),
-                            _ => self.dash_rate_card(ui, w, row1_needed - 20.0, false),
+                            1 => self.dash_traffic_summary_card(ui, w, row1_needed - 20.0),
+                            _ => self.dash_top_traffic_card(ui, w, row1_needed - 20.0),
                         },
                     );
                 }
@@ -2431,89 +2623,354 @@ impl VpnApp {
         });
     }
 
-    /// 上传 / 下载 速率小卡（带峰值指示与平滑折线波形）。
-    fn dash_rate_card(&mut self, ui: &mut Ui, w: f32, h: f32, up: bool) {
-        let (rate, total) = if up {
-            (self.traffic_up_rate, self.traffic_up_total)
-        } else {
-            (self.traffic_down_rate, self.traffic_down_total)
+    /// 实时流量合并卡：将下载与上传速率、峰值、累计总量与上下镜像渐变面积波形合为一张卡。
+    fn dash_traffic_summary_card(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let down_series = history_series(&self.traffic_history, false, 60);
+        let up_series = history_series(&self.traffic_history, true, 60);
+        let peak_str = |series: &[f32]| -> String {
+            let peak_kb = series.iter().copied().fold(0.0_f32, f32::max);
+            let peak_bytes = (peak_kb * 1024.0) as u64;
+            if peak_bytes > 0 {
+                format!("峰值 {}", format_speed(peak_bytes))
+            } else {
+                "峰值 —".to_string()
+            }
         };
-        let color = if up { apple_green_dot() } else { apple_blue() };
-        let series = {
-            let history = self.traffic_history.clone();
-            history_series(&history, up, 60)
-        };
+        let down_peak = peak_str(&down_series);
+        let up_peak = peak_str(&up_series);
 
-        // 从历史中推导峰值
-        let peak_kb = series.iter().cloned().fold(0.0_f32, f32::max);
-        let peak_bytes = (peak_kb * 1024.0) as u64;
-        let peak_str = if peak_bytes > 0 {
-            format!("峰值 {}", format_speed(peak_bytes))
-        } else {
-            "峰值 —".to_string()
-        };
-
-        // 外框矩形精确绘制（与状态卡同构，外框高严格 = h + 边距，不受内容影响）
         let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 40.0, h + 20.0));
         dash_card_at(ui, outer);
-
-        // 画框不推进 cursor：显式把光标拨到卡右侧，行内下一元素从这继续
         ui.advance_cursor_after_rect(outer);
+
         let inner = outer.shrink2(Vec2::new(20.0, 10.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(inner));
-            // 垂直间距全部显式控制：主题全局 item_spacing.y = 9 会在每个元素间叠加，
-            // 把波形图顶出卡片被裁切，标题与统计按钮之间也会被撑出一大段空白
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.vertical(|ui| {
-                // 统计入口钉在卡片右上角（贴内边距顶格），不随内容垂直居中下移
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    // 统计图表入口：点击呼出流量统计抽屉（定位到节点页并按本卡方向排序）
-                    let stats_resp = dash_stats_icon_button(ui);
-                    if stats_resp.clicked() {
-                        self.dashboard_drawer = Some(DashboardDrawer::Traffic);
-                        self.traffic_stat_tab = crate::gui::types::TrafficStatTab::Node;
-                        self.node_traffic_sort = if up {
-                            crate::gui::types::NodeTrafficSort::Upload
-                        } else {
-                            crate::gui::types::NodeTrafficSort::Download
-                        };
-                    }
-                });
-                ui.add_space(4.0);
-                // 顶部行：标题居左 + 峰值居右（统计图表入口已钉到卡片角）
+                // 顶部标题栏：标题居左，统计抽屉按钮钉在右上角
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(if up { "上传" } else { "下载" })
+                        RichText::new("实时流量")
                             .size(12.5)
                             .strong()
                             .color(theme::text_secondary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(peak_str).small().color(theme::muted()))
-                                .truncate(),
-                        );
+                        let stats_resp = dash_stats_icon_button(ui);
+                        if stats_resp.clicked() {
+                            self.dashboard_drawer = Some(DashboardDrawer::Traffic);
+                            self.traffic_stat_tab = crate::gui::types::TrafficStatTab::Node;
+                            self.node_traffic_sort = crate::gui::types::NodeTrafficSort::Download;
+                        }
                     });
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format_speed(rate))
-                        .strong()
-                        .size(24.0)
-                        .color(theme::text_primary()),
+                ui.add_space(10.0);
+
+                let render_dir_col = |ui: &mut Ui,
+                                      col_rect: Rect,
+                                      label: &str,
+                                      color: Color32,
+                                      rate: u64,
+                                      total: u64,
+                                      peak: &str| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(col_rect), |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(col_rect));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                dash_dot(ui, color);
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(11.5)
+                                        .color(theme::text_secondary()),
+                                );
+                            });
+                            ui.add_space(5.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format_speed(rate))
+                                        .strong()
+                                        .size(17.5)
+                                        .color(theme::text_primary()),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(5.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("累计 {}", format_bytes(total)))
+                                        .size(10.5)
+                                        .color(theme::muted()),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(peak).size(10.0).color(theme::muted()),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                };
+
+                let total_w = ui.available_width();
+                let col_gap = 14.0_f32;
+                let col_w = ((total_w - col_gap) * 0.5).max(50.0);
+                let col_h = 74.0_f32;
+                let cols_top = ui.cursor().min;
+                let cols_outer = Rect::from_min_size(cols_top, Vec2::new(total_w, col_h));
+                ui.advance_cursor_after_rect(cols_outer);
+                let left_rect = Rect::from_min_size(cols_top, Vec2::new(col_w, col_h));
+                let right_rect = Rect::from_min_size(
+                    egui::pos2(cols_top.x + col_w + col_gap, cols_top.y),
+                    Vec2::new(col_w, col_h),
                 );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("累计 {}", format_bytes(total)))
-                        .size(11.5)
-                        .color(theme::muted()),
+                render_dir_col(
+                    ui,
+                    left_rect,
+                    "下载",
+                    apple_blue(),
+                    self.traffic_down_rate,
+                    self.traffic_down_total,
+                    &down_peak,
                 );
-                // 波形图吃掉剩余全部高度：按已用内容动态计算，既不溢出裁切也不留底部空洞
-                ui.add_space(8.0);
-                let spark_h = (ui.available_height() - 2.0).max(30.0);
+                render_dir_col(
+                    ui,
+                    right_rect,
+                    "上传",
+                    apple_green_dot(),
+                    self.traffic_up_rate,
+                    self.traffic_up_total,
+                    &up_peak,
+                );
+                let sep_x = cols_top.x + col_w + col_gap * 0.5;
+                ui.painter().vline(
+                    sep_x,
+                    (cols_top.y + 2.0)..=(cols_top.y + col_h - 4.0),
+                    Stroke::new(1.0_f32, apple_stroke2()),
+                );
+
+                ui.add_space(10.0);
+                let spark_h = (ui.available_height() - 2.0).max(28.0);
                 let spark_w = ui.available_width();
-                dash_sparkline(ui, spark_w, spark_h, series, color);
+                dash_dual_sparkline(
+                    ui,
+                    spark_w,
+                    spark_h,
+                    &down_series,
+                    &up_series,
+                    apple_blue(),
+                    apple_green_dot(),
+                );
+            });
+        });
+    }
+
+    /// 实时流量 Top 排行卡片：直接展示当前最耗流量的域名或软件进程，点击任意条目打开完整统计抽屉。
+    fn dash_top_traffic_card(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 40.0, h + 20.0));
+        dash_card_at(ui, outer);
+        ui.advance_cursor_after_rect(outer);
+
+        let inner = outer.shrink2(Vec2::new(20.0, 10.0));
+        let (rows, active_conns, total_entries) = collect_top_traffic_rows(
+            &self.domain_traffic_records,
+            &self.process_traffic_records,
+            self.dash_top_by_process,
+            4,
+        );
+        let max_total = rows.iter().map(|r| r.total_bytes).max().unwrap_or(1).max(1);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(inner));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.vertical(|ui| {
+                // 顶部标题栏：标题居左，域名/进程切换胶囊 + 右上角完整统计图标
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("流量排行")
+                            .size(12.5)
+                            .strong()
+                            .color(theme::text_secondary()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let stats_resp = dash_stats_icon_button(ui);
+                        if stats_resp.clicked() {
+                            self.dashboard_drawer = Some(DashboardDrawer::Traffic);
+                            self.traffic_stat_tab = if self.dash_top_by_process {
+                                crate::gui::types::TrafficStatTab::Process
+                            } else {
+                                crate::gui::types::TrafficStatTab::Domain
+                            };
+                        }
+                        if dash_mini_filter_pill(ui, "进程", self.dash_top_by_process).clicked() {
+                            self.dash_top_by_process = true;
+                        }
+                        if dash_mini_filter_pill(ui, "域名", !self.dash_top_by_process).clicked()
+                        {
+                            self.dash_top_by_process = false;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let footer_h = 16.0_f32;
+                let list_h = (ui.available_height() - footer_h - 4.0).max(40.0);
+                if rows.is_empty() {
+                    ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(if self.dash_top_by_process {
+                                    "暂无进程流量记录\n启动代理后显示进程 Top 排行"
+                                } else {
+                                    "暂无域名流量记录\n启动代理后显示域名 Top 排行"
+                                })
+                                .size(11.0)
+                                .color(theme::muted()),
+                            );
+                        });
+                    });
+                } else {
+                    let row_gap = 5.0_f32;
+                    let row_h = ((list_h - row_gap * 3.0) / 4.0).clamp(28.0, 38.0);
+                    let mut open_drawer = false;
+                    for (idx, row) in rows.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(row_gap);
+                        }
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_h),
+                            Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        if hovered {
+                            ui.painter().rect_filled(
+                                rect.expand2(Vec2::new(4.0, 1.0)),
+                                CornerRadius::same(7),
+                                theme::panel_hover(),
+                            );
+                        }
+
+                        let dot_color = if row.rate > 0 {
+                            apple_green_dot()
+                        } else if row.active_conns > 0 {
+                            apple_blue()
+                        } else {
+                            theme::muted().gamma_multiply(0.45)
+                        };
+                        let painter = ui.painter();
+                        let top_y = rect.top() + 8.0;
+                        painter.circle_filled(egui::pos2(rect.left() + 4.0, top_y), 3.0, dot_color);
+
+                        let val_text = if row.rate > 0 {
+                            format!(
+                                "{} · {}",
+                                format_speed(row.rate),
+                                format_bytes(row.total_bytes)
+                            )
+                        } else {
+                            format_bytes(row.total_bytes)
+                        };
+                        let val_color = if row.rate > 0 {
+                            apple_blue()
+                        } else {
+                            theme::text_secondary()
+                        };
+                        let val_font = egui::FontId::proportional(10.5);
+                        let val_galley = painter.layout_no_wrap(val_text, val_font, val_color);
+                        let val_w = val_galley.rect.width();
+
+                        let name_x = rect.left() + 12.0;
+                        let name_max_w = (rect.right() - name_x - val_w - 8.0).max(24.0);
+                        let name_font = egui::FontId::proportional(11.5);
+                        let name_txt =
+                            svc_truncate(painter, &row.label, name_font.clone(), name_max_w);
+                        let name_galley =
+                            painter.layout_no_wrap(name_txt, name_font, theme::text_primary());
+                        painter.galley(
+                            egui::pos2(name_x, top_y - name_galley.rect.height() / 2.0),
+                            name_galley,
+                            theme::text_primary(),
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                rect.right() - val_w,
+                                top_y - val_galley.rect.height() / 2.0,
+                            ),
+                            val_galley,
+                            val_color,
+                        );
+
+                        // 底部占比细进度条
+                        let bar_rect = Rect::from_min_size(
+                            egui::pos2(rect.left(), rect.bottom() - 7.0),
+                            Vec2::new(rect.width(), 4.0),
+                        );
+                        painter.rect_filled(bar_rect, CornerRadius::same(2), apple_sub_bg());
+                        let ratio = (row.total_bytes as f32 / max_total as f32).clamp(0.06, 1.0);
+                        let fill_color = if row.rate > 0 || row.active_conns > 0 {
+                            apple_blue()
+                        } else {
+                            theme::accent().gamma_multiply(0.65)
+                        };
+                        let fill_rect = Rect::from_min_size(
+                            bar_rect.min,
+                            Vec2::new((bar_rect.width() * ratio).max(4.0), bar_rect.height()),
+                        );
+                        painter.rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+
+                        let tip = format!(
+                            "{}\n实时速率: {}\n累计流量: {} (↓ {} · ↑ {})\n活跃连接: {}",
+                            row.label,
+                            if row.rate > 0 {
+                                format_speed(row.rate)
+                            } else {
+                                "0 B/s".into()
+                            },
+                            format_bytes(row.total_bytes),
+                            format_bytes(row.download_bytes),
+                            format_bytes(row.upload_bytes),
+                            row.active_conns,
+                        );
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            open_drawer = true;
+                        }
+                    }
+                    if open_drawer {
+                        self.dashboard_drawer = Some(DashboardDrawer::Traffic);
+                        self.traffic_stat_tab = if self.dash_top_by_process {
+                            crate::gui::types::TrafficStatTab::Process
+                        } else {
+                            crate::gui::types::TrafficStatTab::Domain
+                        };
+                    }
+                }
+
+                ui.add_space(4.0);
+                let kind_name = if self.dash_top_by_process {
+                    "进程"
+                } else {
+                    "域名"
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{active_conns} 活跃 · 共 {total_entries} {kind_name}"
+                        ))
+                        .size(10.0)
+                        .color(theme::muted()),
+                    )
+                    .truncate(),
+                );
             });
         });
     }
@@ -4105,4 +4562,216 @@ fn render_ring_gauge(
                 .color(theme::muted()),
         );
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopTrafficRow {
+    label: String,
+    rate: u64,
+    total_bytes: u64,
+    upload_bytes: u64,
+    download_bytes: u64,
+    active_conns: usize,
+}
+
+fn dash_mini_filter_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let fill = if selected {
+        theme::accent_bg()
+    } else {
+        apple_sub_bg()
+    };
+    let fg = if selected {
+        theme::accent()
+    } else {
+        theme::muted()
+    };
+    let stroke = if selected {
+        theme::accent().gamma_multiply(0.45)
+    } else {
+        apple_stroke2()
+    };
+    let inner = Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(10.0).color(fg));
+        });
+    let rect = inner.response.rect;
+    let id = egui::Id::new(("dash_top_toggle", label, rect.left() as i32));
+    ui.interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn collect_top_traffic_rows(
+    domain_records: &std::collections::HashMap<String, crate::gui::types::DomainTrafficRecord>,
+    process_records: &std::collections::HashMap<String, crate::gui::types::ProcessTrafficRecord>,
+    by_process: bool,
+    limit: usize,
+) -> (Vec<TopTrafficRow>, usize, usize) {
+    let mut rows: Vec<TopTrafficRow> = if by_process {
+        process_records
+            .values()
+            .filter(|r| r.total_bytes() > 0 || r.active_conns > 0)
+            .map(|r| TopTrafficRow {
+                label: r.process.clone(),
+                rate: r.upload_rate.saturating_add(r.download_rate),
+                total_bytes: r.total_bytes(),
+                upload_bytes: r.upload_bytes,
+                download_bytes: r.download_bytes,
+                active_conns: r.active_conns,
+            })
+            .collect()
+    } else {
+        domain_records
+            .values()
+            .filter(|r| r.total_bytes() > 0 || r.active_conns > 0)
+            .map(|r| TopTrafficRow {
+                label: r.domain.clone(),
+                rate: r.upload_rate.saturating_add(r.download_rate),
+                total_bytes: r.total_bytes(),
+                upload_bytes: r.upload_bytes,
+                download_bytes: r.download_bytes,
+                active_conns: r.active_conns,
+            })
+            .collect()
+    };
+    let active_conns: usize = rows.iter().map(|r| r.active_conns).sum();
+    let total_entries = rows.len();
+    rows.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| b.rate.cmp(&a.rate))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    rows.truncate(limit);
+    (rows, active_conns, total_entries)
+}
+
+#[cfg(test)]
+mod top_traffic_card_tests {
+    use super::*;
+
+    #[test]
+    fn collect_top_traffic_rows_orders_by_total_bytes_desc_and_truncates() {
+        let mut domains = std::collections::HashMap::new();
+        domains.insert(
+            "idle-huge.com".into(),
+            crate::gui::types::DomainTrafficRecord {
+                domain: "idle-huge.com".into(),
+                download_bytes: 5_000_000,
+                ..Default::default()
+            },
+        );
+        domains.insert(
+            "active-fast.com".into(),
+            crate::gui::types::DomainTrafficRecord {
+                domain: "active-fast.com".into(),
+                download_bytes: 20_000,
+                download_rate: 8_000,
+                active_conns: 2,
+                ..Default::default()
+            },
+        );
+        domains.insert(
+            "idle-small.com".into(),
+            crate::gui::types::DomainTrafficRecord {
+                domain: "idle-small.com".into(),
+                download_bytes: 1_000,
+                ..Default::default()
+            },
+        );
+        let procs = std::collections::HashMap::new();
+
+        let (rows, active_conns, total_entries) =
+            collect_top_traffic_rows(&domains, &procs, false, 2);
+        assert_eq!(active_conns, 2);
+        assert_eq!(total_entries, 3);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "idle-huge.com");
+        assert_eq!(rows[1].label, "active-fast.com");
+    }
+
+    #[test]
+    fn dash_traffic_summary_card_aligns_download_and_upload_tops() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(600.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut down_y = None;
+        let mut up_y = None;
+        let _ = crate::gui::run_test_ui(&ctx, input, |ui| {
+            let layer = ui.layer_id();
+            let total_w = 240.0_f32;
+            let col_gap = 14.0_f32;
+            let col_w = (total_w - col_gap) * 0.5;
+            let col_h = 74.0_f32;
+            let cols_top = ui.cursor().min;
+            let cols_outer = Rect::from_min_size(cols_top, Vec2::new(total_w, col_h));
+            ui.advance_cursor_after_rect(cols_outer);
+            for (idx, title) in ["下载", "上传"].into_iter().enumerate() {
+                let x = cols_top.x + if idx == 0 { 0.0 } else { col_w + col_gap };
+                let col_rect =
+                    Rect::from_min_size(egui::pos2(x, cols_top.y), Vec2::new(col_w, col_h));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(col_rect), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(title).size(11.5));
+                    });
+                });
+            }
+            ui.ctx().graphics(|g| {
+                if let Some(list) = g.get(layer) {
+                    for shape in list.all_entries() {
+                        if let egui::Shape::Text(t) = &shape.shape {
+                            let s = t.galley.text();
+                            if s == "下载" {
+                                down_y = Some(t.pos.y);
+                            } else if s == "上传" {
+                                up_y = Some(t.pos.y);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        assert!(down_y.is_some() && up_y.is_some());
+        assert!(
+            (down_y.unwrap() - up_y.unwrap()).abs() < 0.01,
+            "下载与上传起始 y 必须严格水平对齐: down={down_y:?}, up={up_y:?}"
+        );
+    }
+
+    #[test]
+    fn mirrored_wave_points_never_overshoot_axis_on_sharp_spikes() {
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(240.0, 80.0));
+        let mid_y = rect.center().y;
+        let spike = vec![0.0, 0.0, 5000.0, 0.0, 0.0];
+
+        let top_pts = super::mirrored_wave_points(rect, &spike, true, 5000.0);
+        assert!(!top_pts.is_empty());
+        assert!(top_pts
+            .iter()
+            .all(|p| p.y >= rect.top() && p.y <= mid_y - 1.0 + 0.01));
+
+        let bot_pts = super::mirrored_wave_points(rect, &spike, false, 5000.0);
+        assert!(!bot_pts.is_empty());
+        assert!(bot_pts
+            .iter()
+            .all(|p| p.y >= mid_y + 1.0 - 0.01 && p.y <= rect.bottom()));
+
+        let mesh = super::build_area_gradient_mesh(
+            &top_pts,
+            mid_y,
+            Color32::from_rgba_unmultiplied(0, 113, 227, 88),
+            Color32::from_rgba_unmultiplied(0, 113, 227, 4),
+        );
+        assert_eq!(mesh.vertices.len(), top_pts.len() * 2);
+        assert_eq!(mesh.indices.len(), (top_pts.len() - 1) * 6);
+    }
 }

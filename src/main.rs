@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long)]
     db: Option<std::path::PathBuf>,
 
+    /// 统一配置文件路径（默认 `data/vproxy.yaml`，亦可用环境变量 `VPROXY_CONFIG_FILE` 指定）
+    #[arg(long, value_name = "PATH")]
+    config_file: Option<std::path::PathBuf>,
+
     /// Headless mode: only run HTTP API (no GUI)
     #[arg(long, default_value_t = false)]
     headless: bool,
@@ -147,9 +151,39 @@ enum Commands {
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
     },
+    /// 统一配置文件管理（path / export / apply，改一个 YAML/JSON 文件即可控制所有配置）
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
 }
 
-fn handle_command(cmd: Commands) -> Result<()> {
+#[derive(Debug, clap::Subcommand)]
+enum ConfigCommands {
+    /// 打印当前生效的统一配置文件路径（默认 data/vproxy.yaml）
+    Path,
+    /// 将当前数据库全部配置导出为 YAML（默认写入 data/vproxy.yaml，或 --stdout 打印）
+    Export {
+        /// 输出文件路径（默认写入当前主配置文件）
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+        /// 打印到标准输出而非写文件
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// 立即读取并校验应用配置文件（默认读取 data/vproxy.yaml）
+    Apply {
+        /// 要应用的配置文件路径（YAML / JSON，不指定则读取默认主配置文件）
+        #[arg(short, long)]
+        file: Option<std::path::PathBuf>,
+    },
+}
+
+fn handle_command(
+    cmd: Commands,
+    db_override: Option<&std::path::Path>,
+    config_file_override: Option<&std::path::Path>,
+) -> Result<()> {
     match cmd {
         Commands::Parse { target, json } => {
             let content = if target.starts_with("http://") || target.starts_with("https://") {
@@ -325,6 +359,51 @@ fn handle_command(cmd: Commands) -> Result<()> {
                 eprintln!("导出已成功写入至: {}", out_path.display());
             } else {
                 println!("{exported_text}");
+            }
+        }
+        Commands::Config { action } => {
+            let cfg_path = vproxy::config_file::resolve_config_file_path(config_file_override);
+            match action {
+                ConfigCommands::Path => {
+                    println!("{}", cfg_path.display());
+                }
+                ConfigCommands::Export { output, stdout } => {
+                    let db_path = db_override
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(vproxy::default_db_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let rt = Runtime::new()?;
+                    let yaml = rt.block_on(async {
+                        let db = Database::connect(&db_path).await?;
+                        vproxy::config_file::export_config_yaml_from_db(&db).await
+                    })?;
+                    if stdout {
+                        println!("{yaml}");
+                    } else {
+                        let target = output.unwrap_or(cfg_path);
+                        if let Some(parent) = target.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&target, &yaml)?;
+                        println!("已导出全量配置至: {}", target.display());
+                    }
+                }
+                ConfigCommands::Apply { file } => {
+                    let target = file.unwrap_or(cfg_path);
+                    let content = std::fs::read_to_string(&target)?;
+                    let db_path = db_override
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(vproxy::default_db_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let rt = Runtime::new()?;
+                    let report = rt.block_on(async {
+                        let db = Database::connect(&db_path).await?;
+                        vproxy::config_file::apply_config_str_to_db(&db, None, &content).await
+                    })?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
             }
         }
     }
@@ -511,7 +590,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     if let Some(cmd) = cli.command {
-        return handle_command(cmd);
+        return handle_command(cmd, cli.db.as_deref(), cli.config_file.as_deref());
     }
     if cli.run_elevated_kernel {
         let parent_pid = cli.parent_pid.unwrap_or(0);
@@ -615,9 +694,9 @@ fn main() -> Result<()> {
     // 清残留内核**必须排在单实例检查之后**：`kill_orphan_proxy_cores` 是按 exe 名满系统杀的，
     // 排在前面时"第二个实例发现已有人在跑、唤醒并退出"这条路会先把**那个正在跑的实例**挂着的
     // mihomo 干掉（2026-10-16 实测：他从命令行跑了一下自己的 exe，出口瞬断 8 秒）。
-    // 诊断壳同样不许动任何进程。
-    let cleaned_cores = if diag {
-        startup_log("DIAG: 跳过 kill_orphan_proxy_cores（不动任何进程）");
+    // 诊断壳与无头 API 子实例同样不许动任何运行中的代理进程（避免误杀正常 GUI 挂着的内核）。
+    let cleaned_cores = if diag || cli.headless {
+        startup_log("DIAG/Headless: 跳过 kill_orphan_proxy_cores（不动其他实例代理内核）");
         0
     } else {
         platform::kill_orphan_proxy_cores()
@@ -626,6 +705,15 @@ fn main() -> Result<()> {
         startup_log(&format!(
             "Cleaned up {cleaned_cores} orphan proxy core processes."
         ));
+    }
+    if !(diag || cli.headless) {
+        let (pruned_runs, pruned_bytes) =
+            proxy::manager::prune_stale_run_entries(None, std::time::Duration::from_secs(60));
+        if pruned_runs > 0 {
+            startup_log(&format!(
+                "Pruned {pruned_runs} stale data/run entries ({pruned_bytes} bytes)."
+            ));
+        }
     }
 
     // 上次会话被杀/崩溃退出会留下"系统代理仍指向本应用端口、端口却没人监听"
@@ -719,6 +807,12 @@ fn main() -> Result<()> {
         {
             let scrub_db = db.clone();
             rt.spawn(async move {
+                let stale_backups = vproxy::kernel::cleanup_stale_kernel_backups(
+                    &vproxy::kernel::managed_kernel_root(),
+                );
+                if stale_backups > 0 {
+                    info!(count = stale_backups, "cleaned stale kernel backup files");
+                }
                 match scrub_db.scrub_invalid_hosts().await {
                     Ok(n) if n > 0 => info!(count = n, "scrubbed invalid/private host nodes"),
                     Ok(_) => {}
@@ -729,6 +823,9 @@ fn main() -> Result<()> {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "fix misclassified TR nodes failed"),
                 }
+                // 扫描完所有订阅分库后立即缩减闲置连接池与 mimalloc/工作集内存，避免挂在几十个空分库上
+                scrub_db.trim_cached_pools().await;
+                vproxy::platform::trim_working_set();
             });
         }
         // 新安装如果缺少 Geo 分流规则库，在后台异步预先拉取（Fastly CDN 2秒就绪）
@@ -746,6 +843,17 @@ fn main() -> Result<()> {
         let speedtester = SpeedTester::new(db.clone(), tasks.clone());
         Ok::<_, anyhow::Error>((db, collector, speedtester, tasks))
     })?;
+    let config_controller = vproxy::config_file::ConfigFileController::new(
+        vproxy::config_file::resolve_config_file_path(cli.config_file.as_deref()),
+    );
+    vproxy::config_file::set_active_controller(config_controller.clone());
+    if let Err(error) = rt.block_on(config_controller.initialize(&db, None)) {
+        tracing::warn!(
+            path = %config_controller.path().display(),
+            %error,
+            "加载统一配置文件失败，继续使用数据库现有配置"
+        );
+    }
     let mut proxy_options = if let Some(options) = handoff_proxy_options {
         rt.block_on(db.update_proxy_config(&options))?;
         options
@@ -875,6 +983,11 @@ fn main() -> Result<()> {
     } else {
         initial_proxy_node
     };
+
+    // Background config file hot-reload watcher (`data/vproxy.yaml`)
+    {
+        let _watcher = config_controller.spawn_watcher(db.clone(), Some(proxy_manager.clone()));
+    }
 
     // Background scheduler: auto-fetch / auto-speedtest
     {

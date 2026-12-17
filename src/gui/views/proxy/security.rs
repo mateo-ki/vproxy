@@ -228,24 +228,49 @@ impl VpnApp {
                             egui::Button::new(RichText::new(btn_text).size(12.0).color(btn_color))
                                 .fill(btn_fill),
                         )
-                        .on_hover_text("点击切换 UDP 端口跳跃开关")
+                        .on_hover_text("点击切换 UDP 端口跳跃开关（须服务端支持对应端口段转发）")
                         .clicked()
                     {
-                        self.proxy_config.udp_port_hopping = !self.proxy_config.udp_port_hopping;
-                        changed = true;
+                        if !self.proxy_config.udp_port_hopping {
+                            if self.proxy_config.hop_ports.trim().is_empty() {
+                                self.proxy_config.hop_ports = "20000-40000".to_string();
+                            }
+                            if let Ok(norm) =
+                                crate::proxy::format_mihomo_hop_ports(&self.proxy_config.hop_ports)
+                            {
+                                self.proxy_config.hop_ports = norm;
+                                self.proxy_config.udp_port_hopping = true;
+                                changed = true;
+                            } else {
+                                self.status = "端口跳跃范围格式无效，请先修正为如 20000-40000".into();
+                            }
+                        } else {
+                            self.proxy_config.udp_port_hopping = false;
+                            changed = true;
+                        }
                     }
                 });
             });
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "用于 Hysteria2 / TUIC 协议的多端口跳跃传输，改善晚高峰单端口限速与丢包。",
+                    "仅适用于已在服务端配置 UDP 多端口转发（DNAT）的 Hysteria / Hysteria2 节点；若节点自带 mport 参数，无需开启此项。",
                 )
                 .small()
                 .color(theme::text_secondary()),
             );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "⚠ 警告：普通单端口节点（及 TUIC）开启后，流量会发往未监听的随机端口导致直接断网。",
+                )
+                .small()
+                .color(theme::warning()),
+            );
             ui.add_space(8.0);
 
+            let hop_validation =
+                crate::proxy::format_mihomo_hop_ports(&self.proxy_config.hop_ports);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("端口跳跃范围:").strong());
                 let edit = ui.add(
@@ -254,14 +279,29 @@ impl VpnApp {
                         .hint_text("如 20000-40000"),
                 );
                 if edit.lost_focus() {
-                    changed = true;
+                    match &hop_validation {
+                        Ok(norm) => {
+                            self.proxy_config.hop_ports = norm.clone();
+                            changed = true;
+                        }
+                        Err(_) if !self.proxy_config.udp_port_hopping => {
+                            changed = true;
+                        }
+                        Err(err) => {
+                            self.status = format!("端口跳跃范围无效：{err}");
+                        }
+                    }
                 }
                 ui.label(
-                    RichText::new("（服务端支持的端口范围，格式如 20000-40000）")
+                    RichText::new("（仅服务端已放行并转发该端口段时填写，格式如 20000-40000）")
                         .small()
                         .color(theme::muted()),
                 );
             });
+            if let Err(err) = hop_validation {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("格式错误：{err}")).small().color(theme::danger()));
+            }
         });
 
         if changed {
