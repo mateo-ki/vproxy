@@ -224,18 +224,18 @@ jobs:
           hdiutil attach -readwrite -noverify -noautoopen /tmp/temp.dmg
           cp -R "${APP_DIR}" "${mount_point}/"
           ln -s /Applications "${mount_point}/Applications"
-          cat > "${mount_point}/安装与打开说明.txt" <<'EOF'
-VProxy macOS 安装说明
-======================
-1. 将 VProxy.app 拖入右侧「Applications (应用程序)」文件夹后再从启动台/应用程序打开（TUN 模式需要从应用程序运行）。
-2. 若未购买 Apple 开发者公证，首次打开系统可能拦截未公证应用，可通过以下任一方式一键放行：
-   - 方式 A（推荐，免手动拖拽与免拦截）：终端执行：
-     curl -fsSL https://raw.githubusercontent.com/mateo-ki/vproxy/main/scripts/install-macos.sh | bash
-   - 方式 B：拖入「应用程序」后在终端执行：
-     xattr -cr /Applications/VProxy.app
-   - 方式 C：「系统设置 -> 隐私与安全性」底部点击「仍要打开」。
-3. 接管全系统流量请开启软件底部「TUN 模式」+ 切换「全局代理」（首次开启 TUN 会弹窗授权一次后台服务）。
-EOF
+          printf '%s\n' \
+            'VProxy macOS 安装说明' \
+            '======================' \
+            '1. 将 VProxy.app 拖入右侧「Applications (应用程序)」文件夹后再从启动台/应用程序打开（TUN 模式需要从应用程序运行）。' \
+            '2. 若未购买 Apple 开发者公证，首次打开系统可能拦截未公证应用，可通过以下任一方式一键放行：' \
+            '   - 方式 A（推荐，免手动拖拽与免拦截）：终端执行：' \
+            '     curl -fsSL https://raw.githubusercontent.com/mateo-ki/vproxy/main/scripts/install-macos.sh | bash' \
+            '   - 方式 B：拖入「应用程序」后在终端执行：' \
+            '     xattr -cr /Applications/VProxy.app' \
+            '   - 方式 C：「系统设置 -> 隐私与安全性」底部点击「仍要打开」。' \
+            '3. 接管全系统流量请开启软件底部「TUN 模式」+ 切换「全局代理」（首次开启 TUN 会弹窗授权一次后台服务）。' \
+            > "${mount_point}/安装与打开说明.txt"
           sync
           hdiutil detach "${mount_point}" -force || (sleep 2 && hdiutil detach "${mount_point}" -force)
           hdiutil convert /tmp/temp.dmg -format UDZO -o "dist/${dmg_name}" -ov
