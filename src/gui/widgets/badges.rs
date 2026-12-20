@@ -9,14 +9,22 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
         .fill(color.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.40)))
         .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
-        .inner_margin(Margin::symmetric(12, 7))
+        .inner_margin(Margin::symmetric(
+            theme::PAD_SUBCARD_X,
+            theme::PAD_COMPACT_Y,
+        ))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter()
                     .circle_filled(rect.center(), 4.0, color.gamma_multiply(0.35));
                 ui.painter().circle_filled(rect.center(), 2.5, color);
-                ui.label(RichText::new(text).strong().color(color).size(13.0));
+                ui.label(
+                    RichText::new(text)
+                        .strong()
+                        .color(color)
+                        .size(theme::TEXT_BODY),
+                );
             });
         })
         .response
@@ -28,10 +36,15 @@ pub fn protocol_pill(ui: &mut Ui, protocol: &str) {
     Frame::NONE
         .fill(color.gamma_multiply(0.14))
         .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.35)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
         .show(ui, |ui| {
-            ui.label(RichText::new(protocol).strong().size(10.5).color(color));
+            ui.label(
+                RichText::new(protocol)
+                    .strong()
+                    .size(theme::TEXT_MICRO)
+                    .color(color),
+            );
         });
 }
 
@@ -44,31 +57,25 @@ pub fn subscription_pill(ui: &mut Ui, source_name: &str, max_text_width: f32) {
     Frame::NONE
         .fill(theme::panel_hover())
         .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(5, 2))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
                 icon_label(ui, Icon::Subscription, 9.0, theme::icon_muted());
-                let font_id = egui::TextStyle::Small.resolve(ui.style());
+                let font_id = egui::FontId::proportional(theme::TEXT_MICRO);
                 let text_w = ui
                     .painter()
-                    .layout_no_wrap(text.to_string(), font_id, theme::text_secondary())
+                    .layout_no_wrap(text.to_string(), font_id.clone(), theme::text_secondary())
                     .size()
                     .x;
                 let alloc_w = text_w.clamp(14.0, max_text_width);
-                let shown_text = crate::gui::widgets::ellipsize(
-                    ui,
-                    text,
-                    alloc_w,
-                    egui::FontId::proportional(10.5),
-                );
+                let shown_text = crate::gui::widgets::ellipsize(ui, text, alloc_w, font_id);
                 ui.add_sized(
                     [alloc_w, 15.0],
                     egui::Label::new(
                         RichText::new(shown_text)
-                            .small()
-                            .size(10.5)
+                            .size(theme::TEXT_MICRO)
                             .color(theme::text_secondary()),
                     ),
                 );
@@ -104,7 +111,10 @@ pub fn stat_chip(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     let label_galley = egui::WidgetText::from(RichText::new(label).small().color(theme::muted()))
         .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
     let value_galley = egui::WidgetText::from(
-        RichText::new(value).strong().color(color).size(13.5),
+        RichText::new(value)
+            .strong()
+            .color(color)
+            .size(theme::TEXT_SUBHEAD),
     )
     .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
     let size = egui::vec2(
@@ -137,8 +147,13 @@ pub fn stat_chip(ui: &mut Ui, label: &str, value: &str, color: Color32) {
 pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     const PAD_X: f32 = 10.0;
     const PAD_Y: f32 = 5.0;
-    let galley = egui::WidgetText::from(RichText::new(text).strong().size(11.5).color(fg))
-        .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
+    let galley = egui::WidgetText::from(
+        RichText::new(text)
+            .strong()
+            .size(theme::TEXT_CAPTION)
+            .color(fg),
+    )
+    .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
     let size = galley.size() + Vec2::new(PAD_X * 2.0, PAD_Y * 2.0);
     let (rect, _response) = ui.allocate_at_least(size, Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -220,12 +235,12 @@ pub fn protocol_stat_chip(
             } else {
                 theme::text_primary()
             })
-            .size(12.0),
+            .size(theme::TEXT_CAPTION),
     )
     .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
 
     let total_w = PAD_X * 2.0 + badge_w + GAP + count_galley.size().x;
-    let total_h = 27.0_f32;
+    let total_h = theme::CONTROL_H;
     let size = egui::vec2(total_w, total_h);
 
     let (rect, response) = ui.allocate_at_least(size, Sense::click());
@@ -244,7 +259,7 @@ pub fn protocol_stat_chip(
 
         painter.rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(theme::RADIUS_BTN),
             bg,
             stroke,
             egui::StrokeKind::Inside,
@@ -263,9 +278,13 @@ pub fn protocol_stat_chip(
             egui::StrokeKind::Inside,
         );
 
-        let initial_galley =
-            egui::WidgetText::from(RichText::new(code).strong().color(badge_fg).size(10.5))
-                .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
+        let initial_galley = egui::WidgetText::from(
+            RichText::new(code)
+                .strong()
+                .color(badge_fg)
+                .size(theme::TEXT_MICRO),
+        )
+        .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
         let init_pos = egui::pos2(
             badge_rect.center().x - initial_galley.size().x / 2.0,
             badge_rect.center().y - initial_galley.size().y / 2.0,
@@ -361,6 +380,9 @@ pub fn country_code_and_color(code: &str) -> (&'static str, Color32) {
 pub fn render_country_code_badge(ui: &mut Ui, code: &str) -> egui::Response {
     let (code_str, color) = country_code_and_color(code);
     ui.add(egui::Label::new(
-        RichText::new(code_str).strong().size(12.0).color(color),
+        RichText::new(code_str)
+            .strong()
+            .size(theme::TEXT_CAPTION)
+            .color(color),
     ))
 }

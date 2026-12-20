@@ -19,10 +19,17 @@ fi
 
 echo "==> Packaging luci-app-vproxy v${VERSION} for OpenWrt 25.x (Architecture: noarch / all)..."
 
-# Ensure apk with mkpkg is available
+# Ensure apk with mkpkg is available (avoid `pipefail` + `grep -q` SIGPIPE race)
 check_apk() {
     local bin="$1"
-    [ -n "$bin" ] && [ -x "$bin" ] && "$bin" --version >/dev/null 2>&1 && ("$bin" mkpkg --help >/dev/null 2>&1 || "$bin" --help 2>&1 | grep -q "mkpkg")
+    local help_out=""
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    "$bin" --version >/dev/null 2>&1 || return 1
+    if "$bin" mkpkg --help >/dev/null 2>&1; then
+        return 0
+    fi
+    help_out="$("$bin" --help 2>&1)" || true
+    [[ "$help_out" == *mkpkg* ]]
 }
 
 APK_BIN=""
@@ -103,7 +110,7 @@ APK_PATH="$OUTPUT_DIR/$APK_NAME"
     --info "origin:luci-app-vproxy" \
     --info "url:https://github.com/mateo-ki/vproxy" \
     --info "maintainer:mateo-ki <https://github.com/mateo-ki/vproxy>" \
-    --info "depends:vproxy,luci-base,rpcd" \
+    --info "depends:luci-base vproxy rpcd rpcd-mod-luci curl" \
     --script "post-install:$POST_INSTALL" \
     --script "post-upgrade:$POST_UPGRADE" \
     --script "pre-deinstall:$PRE_DEINSTALL" \

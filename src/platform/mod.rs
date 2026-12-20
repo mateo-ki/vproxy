@@ -3081,6 +3081,325 @@ pub fn lookup_local_socket_processes(
     std::collections::HashMap::new()
 }
 
+/// 判断单个显示适配器的注册表元数据是否属于 AMD / ATI 显卡。
+/// 用于 Windows 端自动规避 AMD OpenGL (`atio6axx.dll`) 无边框切换闪烁/无响应问题。
+pub fn is_amd_display_adapter(
+    matching_device_id: &str,
+    provider_name: &str,
+    driver_desc: &str,
+) -> bool {
+    let match_lower = matching_device_id.trim().to_ascii_lowercase();
+    if match_lower.starts_with("root\\") {
+        return false;
+    }
+    if match_lower.contains("ven_1002") {
+        return true;
+    }
+    // 明确带有其它 PCI 厂商编号时，不按名称猜（避免虚拟/副厂设备误判）。
+    if match_lower.contains("ven_") {
+        return false;
+    }
+    let provider_lower = provider_name.trim().to_ascii_lowercase();
+    let desc_lower = driver_desc.trim().to_ascii_lowercase();
+    provider_lower.contains("advanced micro devices")
+        || provider_lower.contains("ati technologies")
+        || desc_lower.contains("radeon")
+        || desc_lower.starts_with("amd ")
+        || desc_lower.starts_with("ati ")
+}
+
+#[cfg(windows)]
+pub fn has_amd_gpu() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+    let read_reg_sz = |hkey: HKEY, name: &str| -> String {
+        let val_w = to_wide(name);
+        let mut type_code: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let st = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut type_code,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if st != 0 || byte_len == 0 || (type_code != REG_SZ && type_code != REG_EXPAND_SZ) {
+            return String::new();
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf: Vec<u16> = vec![0; u16_len + 1];
+        let st2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut type_code,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if st2 != 0 {
+            return String::new();
+        }
+        let actual_u16 = (byte_len as usize / 2).min(buf.len());
+        let nul = buf[..actual_u16]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(actual_u16);
+        String::from_utf16_lossy(&buf[..nul])
+            .trim_end_matches('\0')
+            .to_string()
+    };
+
+    let inspect_adapter_subkey = |subkey: &str| -> bool {
+        let subkey_w = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        } != 0
+            || hkey.is_null()
+        {
+            return false;
+        }
+        let matching_id = read_reg_sz(hkey, "MatchingDeviceId");
+        let provider = read_reg_sz(hkey, "ProviderName");
+        let desc = read_reg_sz(hkey, "DriverDesc");
+        unsafe { RegCloseKey(hkey) };
+        is_amd_display_adapter(&matching_id, &provider, &desc)
+    };
+
+    // 优先读取当前会话活跃的显示设备表 `HARDWARE\DEVICEMAP\VIDEO`，只检查在线硬件，
+    // 避免把未清理干净的历史旧显卡驱动残留误识别成当前显卡。
+    let mut checked_any_active = false;
+    let video_map_w = to_wide(r"HARDWARE\DEVICEMAP\VIDEO");
+    let mut map_key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            video_map_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut map_key,
+        )
+    } == 0
+        && !map_key.is_null()
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type: u32 = 0;
+            let mut data_buf = [0u8; 1024];
+            let mut data_len = data_buf.len() as u32;
+            let st = unsafe {
+                RegEnumValueW(
+                    map_key,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            index += 1;
+            if st != 0 {
+                break;
+            }
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                continue;
+            }
+            let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if !val_name.to_ascii_lowercase().starts_with(r"\device\video") {
+                continue;
+            }
+            let u16_count = (data_len as usize) / 2;
+            let u16_slice: Vec<u16> = data_buf[..u16_count * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .take_while(|&c| c != 0)
+                .collect();
+            let raw_path = String::from_utf16_lossy(&u16_slice);
+            let hklm_prefix = r"\registry\machine\";
+            if raw_path.len() > hklm_prefix.len()
+                && raw_path[..hklm_prefix.len()].eq_ignore_ascii_case(hklm_prefix)
+            {
+                let subkey = &raw_path[hklm_prefix.len()..];
+                if seen.insert(subkey.to_ascii_lowercase()) {
+                    checked_any_active = true;
+                    if inspect_adapter_subkey(subkey) {
+                        unsafe { RegCloseKey(map_key) };
+                        return true;
+                    }
+                }
+            }
+        }
+        unsafe { RegCloseKey(map_key) };
+    }
+
+    if checked_any_active {
+        return false;
+    }
+
+    // 兜底：枚举 Display 设备类键（极少数沙盒/权限受限环境下 DEVICEMAP 不可读）。
+    const DISPLAY_CLASS: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let class_w = to_wide(DISPLAY_CLASS);
+    let mut class_key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            class_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut class_key,
+        )
+    } != 0
+        || class_key.is_null()
+    {
+        return false;
+    }
+    let mut idx = 0u32;
+    loop {
+        let mut sub_buf = [0u16; 128];
+        let mut sub_len = sub_buf.len() as u32;
+        let st = unsafe {
+            RegEnumKeyExW(
+                class_key,
+                idx,
+                sub_buf.as_mut_ptr(),
+                &mut sub_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        idx += 1;
+        if st != 0 {
+            break;
+        }
+        let child = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+        if child.len() == 4 && child.bytes().all(|b| b.is_ascii_digit()) {
+            let full_subkey = format!(r"{DISPLAY_CLASS}\{child}");
+            if inspect_adapter_subkey(&full_subkey) {
+                unsafe { RegCloseKey(class_key) };
+                return true;
+            }
+        }
+    }
+    unsafe { RegCloseKey(class_key) };
+    false
+}
+
+#[cfg(not(windows))]
+pub fn has_amd_gpu() -> bool {
+    false
+}
+
+/// 识别 macOS 可执行文件路径是否处于「未正式移入 /Applications」或受系统隔离/只读镜像限制的位置。
+/// 返回用户可直接看懂的操作建议；位于正常可写 `.app`（非只读 DMG、非 AppTranslocation）时返回 `None`。
+pub fn classify_macos_app_location(exe_path: &std::path::Path) -> Option<&'static str> {
+    let raw = exe_path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("/apptranslocation/") {
+        return Some(
+            "检测到系统正在隔离路径（AppTranslocation）下运行：请将 VProxy.app 拖入「应用程序 (/Applications)」文件夹并从「应用程序」重新打开，或在终端执行 `xattr -cr /Applications/VProxy.app` 后再试。",
+        );
+    }
+    if lower.starts_with("/volumes/") && lower.contains(".app/contents/macos/") {
+        return Some(
+            "检测到你正直接从磁盘映像（DMG）中运行：请先把 VProxy.app 拖入「应用程序 (/Applications)」文件夹，再从「应用程序」打开后再启用 TUN。",
+        );
+    }
+    if !lower.contains(".app/contents/macos/") {
+        return Some(
+            "当前以独立二进制形式运行，macOS TUN 后台服务需要从已签名的 VProxy.app 应用包安装；请使用 DMG/安装包中的 VProxy.app（或切回系统代理模式）。",
+        );
+    }
+    None
+}
+
+#[cfg(test)]
+mod gpu_detection_tests {
+    use super::{classify_macos_app_location, is_amd_display_adapter};
+    use std::path::Path;
+
+    #[test]
+    fn macos_app_location_diagnosis_detects_translocation_dmg_and_bare_binary() {
+        assert!(classify_macos_app_location(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/VProxy.app/Contents/MacOS/vproxy"
+        ))
+        .is_some_and(|m| m.contains("AppTranslocation")));
+        assert!(classify_macos_app_location(Path::new(
+            "/Volumes/VProxy/VProxy.app/Contents/MacOS/vproxy"
+        ))
+        .is_some_and(|m| m.contains("DMG")));
+        assert!(
+            classify_macos_app_location(Path::new("/usr/local/bin/vproxy"))
+                .is_some_and(|m| m.contains("独立二进制"))
+        );
+        assert_eq!(
+            classify_macos_app_location(Path::new(
+                "/Applications/VProxy.app/Contents/MacOS/vproxy"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_amd_by_pci_vendor_id_and_ignores_other_vendors_and_virtual_adapters() {
+        assert!(is_amd_display_adapter(
+            r"PCI\VEN_1002&DEV_73FF&SUBSYS_00000000",
+            "Advanced Micro Devices, Inc.",
+            "AMD Radeon RX 6600"
+        ));
+        assert!(is_amd_display_adapter(
+            r"pci\ven_1002&dev_164e",
+            "",
+            "AMD Radeon(TM) Graphics"
+        ));
+        assert!(is_amd_display_adapter(
+            "",
+            "Advanced Micro Devices, Inc.",
+            "AMD Radeon RX 580"
+        ));
+        assert!(!is_amd_display_adapter(
+            r"PCI\VEN_8086&DEV_7D67",
+            "Intel Corporation",
+            "Intel(R) Graphics"
+        ));
+        assert!(!is_amd_display_adapter(
+            r"PCI\VEN_10DE&DEV_2684",
+            "NVIDIA",
+            "NVIDIA GeForce RTX 4090"
+        ));
+        assert!(!is_amd_display_adapter(
+            r"Root\OrayIddDriver",
+            "Shanghai Best Oray",
+            "OrayIddDriver Device"
+        ));
+    }
+}
+
 #[cfg(all(test, windows))]
 mod socket_lookup_tests {
     #[test]

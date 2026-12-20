@@ -179,6 +179,10 @@ impl Collector {
         })
     }
 
+    pub fn has_active_fetch(&self) -> bool {
+        self.tasks.has_active_fetch()
+    }
+
     pub fn with_proxy(&self, proxy_url: &str) -> Result<Self> {
         Ok(Self {
             client: build_client(Some(proxy_url))?,

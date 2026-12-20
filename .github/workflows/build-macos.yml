@@ -142,6 +142,12 @@ jobs:
           lipo -info target/release/vproxy
 
       - name: 创建 macOS 应用包 (.app)、DMG 安装包 (.dmg) 与归档 (.tar.gz)
+        env:
+          APPLE_SIGNING_CERTIFICATE_P12: ${{ secrets.APPLE_SIGNING_CERTIFICATE_P12 }}
+          APPLE_SIGNING_PASSWORD: ${{ secrets.APPLE_SIGNING_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
@@ -181,7 +187,29 @@ jobs:
 
           # TUN helper 校验连接进程的 CDHash 和 hardened runtime 标志。
           # 必须在 strip、Info.plist 和资源写入完成后签名；复制 helper 时保留此签名。
-          codesign --force --sign - --options runtime "${APP_DIR}"
+          SIGN_IDENTITY="-"
+          if [ -n "${APPLE_SIGNING_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_SIGNING_PASSWORD:-}" ]; then
+            echo "检测到 Apple Developer ID 证书配置，导入临时钥匙串用于签名与公证..."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/vproxy-build.keychain-db"
+            KEYCHAIN_PASS="vproxy-ci-$(date +%s)"
+            echo "${APPLE_SIGNING_CERTIFICATE_P12}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${RUNNER_TEMP}/cert.p12" -P "${APPLE_SIGNING_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}"
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)"
+            if [ -z "${SIGN_IDENTITY}" ]; then
+              echo "未在证书中匹配到 Developer ID Application 身份，退回 ad-hoc 签名"
+              SIGN_IDENTITY="-"
+            fi
+          fi
+          if [ "${SIGN_IDENTITY}" = "-" ]; then
+            codesign --force --sign - --options runtime "${APP_DIR}"
+          else
+            codesign --force --deep --timestamp --options runtime --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+          fi
           codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
           # 5. 生成 DMG 安装包 (预留 80MB 余量并显式使用 HFS+，彻底根除 hdiutil 卷空间不足)
@@ -196,14 +224,44 @@ jobs:
           hdiutil attach -readwrite -noverify -noautoopen /tmp/temp.dmg
           cp -R "${APP_DIR}" "${mount_point}/"
           ln -s /Applications "${mount_point}/Applications"
+          cat > "${mount_point}/安装与打开说明.txt" <<'EOF'
+VProxy macOS 安装说明
+======================
+1. 将 VProxy.app 拖入右侧「Applications (应用程序)」文件夹后再从启动台/应用程序打开（TUN 模式需要从应用程序运行）。
+2. 若未购买 Apple 开发者公证，首次打开系统可能拦截未公证应用，可通过以下任一方式一键放行：
+   - 方式 A（推荐，免手动拖拽与免拦截）：终端执行：
+     curl -fsSL https://raw.githubusercontent.com/mateo-ki/vproxy/main/scripts/install-macos.sh | bash
+   - 方式 B：拖入「应用程序」后在终端执行：
+     xattr -cr /Applications/VProxy.app
+   - 方式 C：「系统设置 -> 隐私与安全性」底部点击「仍要打开」。
+3. 接管全系统流量请开启软件底部「TUN 模式」+ 切换「全局代理」（首次开启 TUN 会弹窗授权一次后台服务）。
+EOF
           sync
           hdiutil detach "${mount_point}" -force || (sleep 2 && hdiutil detach "${mount_point}" -force)
           hdiutil convert /tmp/temp.dmg -format UDZO -o "dist/${dmg_name}" -ov
           rm -f /tmp/temp.dmg
 
+          if [ "${SIGN_IDENTITY}" != "-" ]; then
+            codesign --force --timestamp --sign "${SIGN_IDENTITY}" "dist/${dmg_name}"
+            if [ -n "${APPLE_NOTARY_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+              echo "提交 Apple 公证 (notarytool)..."
+              echo "${APPLE_NOTARY_KEY}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
+              xcrun notarytool submit "dist/${dmg_name}" \
+                --key "${RUNNER_TEMP}/AuthKey.p8" \
+                --key-id "${APPLE_NOTARY_KEY_ID}" \
+                --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+                --wait
+              xcrun stapler staple "dist/${dmg_name}"
+            fi
+          fi
+
           # 6. 生成命令行打包 (.tar.gz)
           strip target/release/vproxy || true
-          codesign --force --sign - --options runtime target/release/vproxy
+          if [ "${SIGN_IDENTITY}" = "-" ]; then
+            codesign --force --sign - --options runtime target/release/vproxy
+          else
+            codesign --force --timestamp --options runtime --sign "${SIGN_IDENTITY}" target/release/vproxy
+          fi
           codesign --verify --strict --verbose=2 target/release/vproxy
           tar_name="vproxy-${version}-darwin-${arch}.tar.gz"
           tar -czf "dist/${tar_name}" -C target/release vproxy

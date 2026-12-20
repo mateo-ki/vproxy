@@ -815,7 +815,7 @@ async fn speedtest_one(
             dedup_egress: s.speedtest_dedup_egress,
             tcp_ping_only: s.speedtest_tcp_ping_only,
             speedtest_url: Some(s.speedtest_url),
-            kernel_preference: crate::kernel::KernelPreference::Auto,
+            kernel_preference: proxy_cfg.speedtest_kernel_preference,
             chain_entry_node_id,
         },
         Err(_) => SpeedTestOptions {
@@ -864,7 +864,7 @@ async fn speedtest_all(
         dedup_egress: settings.speedtest_dedup_egress,
         tcp_ping_only: settings.speedtest_tcp_ping_only,
         speedtest_url: Some(settings.speedtest_url),
-        kernel_preference: crate::kernel::KernelPreference::Auto,
+        kernel_preference: proxy_cfg.speedtest_kernel_preference,
         chain_entry_node_id,
     };
     match st.speedtester.test_many(ids, opts).await {

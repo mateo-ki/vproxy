@@ -380,14 +380,53 @@ token_accessors! {
 // 14 已经是"按钮高度的一半"，视觉上就是胶囊。
 // ---------------------------------------------------------------------------
 
-/// 卡片/弹框容器圆角。
+/// 字号层级（全局只使用这 7 个语义档位，禁止散落硬编码字号）。
+pub const TEXT_HERO: f32 = 20.0;
+pub const TEXT_PAGE_TITLE: f32 = 18.0;
+pub const TEXT_SECTION: f32 = 15.0;
+pub const TEXT_SUBHEAD: f32 = 13.5;
+pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_CAPTION: f32 = 11.5;
+pub const TEXT_MICRO: f32 = 10.5;
+
+/// 容器圆角层级。
 pub const RADIUS_CARD: u8 = 14;
-/// 导航项圆角。
+/// 子卡片 / 工具条 / 节点卡片圆角。
+pub const RADIUS_SUBCARD: u8 = 10;
+/// 导航项 / 分段底座圆角。
 pub const RADIUS_NAV: u8 = 8;
 /// 按钮、标签页、状态胶囊圆角。
 pub const RADIUS_BTN: u8 = 6;
-/// 卡片内边距（`Margin` 在 egui 0.31 是 i8）。
-pub const PAD_CARD: i8 = 22;
+/// 微型协议/状态角标圆角。
+pub const RADIUS_PILL: u8 = 5;
+
+/// 页面与卡片内边距层级（`Margin` 在 egui 0.31 是 i8）。
+pub const PAD_PAGE_X: i8 = 18;
+pub const PAD_PAGE_Y: i8 = 14;
+pub const PAD_CARD: i8 = 20;
+pub const PAD_PANEL_Y: i8 = 16;
+pub const PAD_TOOLBAR_X: i8 = 14;
+pub const PAD_TOOLBAR_Y: i8 = 10;
+pub const PAD_SUBCARD_X: i8 = 12;
+pub const PAD_SUBCARD_Y: i8 = 10;
+pub const PAD_COMPACT_X: i8 = 10;
+pub const PAD_COMPACT_Y: i8 = 6;
+pub const PAD_PILL_X: i8 = 6;
+pub const PAD_PILL_Y: i8 = 2;
+pub const PAD_MODAL: i8 = 16;
+
+/// 统一间距与控件基准尺寸。
+pub const GAP_SECTION: f32 = 12.0;
+pub const GAP_ROW: f32 = 8.0;
+pub const GAP_TIGHT: f32 = 4.0;
+pub const CONTROL_H: f32 = 27.0;
+pub const INPUT_W_XS: f32 = 96.0;
+pub const INPUT_W_SM: f32 = 140.0;
+pub const INPUT_W_MD: f32 = 180.0;
+pub const INPUT_W_LG: f32 = 240.0;
+pub const MODAL_W_SM: f32 = 440.0;
+pub const MODAL_W_MD: f32 = 540.0;
+pub const MODAL_W_LG: f32 = 680.0;
 
 /// 卡片描边：浅色与深色均保留 1px 精细边框，层次分明通透。
 #[inline]
@@ -453,21 +492,21 @@ pub fn apply(ctx: &egui::Context, id: &str, dark: bool) {
     visuals.error_fg_color = pal.danger;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.muted);
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_BTN);
     visuals.widgets.inactive.bg_fill = pal.panel;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_BTN);
     visuals.widgets.hovered.bg_fill = pal.panel_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_BTN);
     visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = pal.panel_hover;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_hover);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_BTN);
     visuals.widgets.active.expansion = 0.0;
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
-    visuals.menu_corner_radius = egui::CornerRadius::same(6);
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(RADIUS_BTN);
+    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_BTN);
+    visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD);
     visuals.selection.bg_fill = pal.accent_bg;
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
@@ -490,11 +529,31 @@ pub fn apply(ctx: &egui::Context, id: &str, dark: bool) {
     visuals.popup_shadow = shadow;
     visuals.window_shadow = shadow;
     visuals.slider_trailing_fill = true;
+    style.text_styles = [
+        (
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(TEXT_PAGE_TITLE),
+        ),
+        (egui::TextStyle::Body, egui::FontId::proportional(TEXT_BODY)),
+        (
+            egui::TextStyle::Button,
+            egui::FontId::proportional(TEXT_BODY),
+        ),
+        (
+            egui::TextStyle::Small,
+            egui::FontId::proportional(TEXT_CAPTION),
+        ),
+        (
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace(TEXT_BODY),
+        ),
+    ]
+    .into();
     style.animation_time = 0.12;
     style.interaction.tooltip_delay = 0.30;
     style.spacing.item_spacing = Vec2::new(10.0, 9.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
-    style.spacing.interact_size.y = 27.0;
+    style.spacing.interact_size.y = CONTROL_H;
     ctx.set_global_style(style);
 }
 

@@ -378,6 +378,8 @@ mod macos_proxy {
         http: Endpoint,
         https: Endpoint,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        socks: Option<Endpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         bypass_domains: Option<Vec<String>>,
     }
 
@@ -535,6 +537,12 @@ mod macos_proxy {
                 }
             }
         }
+        let is_utun = interface.to_ascii_lowercase().starts_with("utun");
+        if is_utun {
+            return Err(anyhow!(
+                "无法将默认接口 {interface} 对应到网络服务，未修改系统代理（检测到其他 VPN/TUN 正在接管路由，请先关闭后重试，或直接使用 VProxy TUN 模式）"
+            ));
+        }
         Err(anyhow!(
             "无法将默认接口 {interface} 对应到网络服务，未修改系统代理"
         ))
@@ -584,14 +592,23 @@ mod macos_proxy {
     }
 
     fn encode(saved: &SavedProxy) -> Result<SystemProxySnapshot> {
-        let server = [(&saved.http, "http"), (&saved.https, "https")]
-            .into_iter()
-            .filter(|(endpoint, _)| endpoint.enabled)
-            .map(|(endpoint, scheme)| format!("{scheme}={}", address(endpoint)))
-            .collect::<Vec<_>>()
-            .join(";");
+        let mut pairs = Vec::new();
+        for (endpoint, scheme) in [(&saved.http, "http"), (&saved.https, "https")] {
+            if endpoint.enabled {
+                pairs.push(format!("{scheme}={}", address(endpoint)));
+            }
+        }
+        if let Some(ref socks) = saved.socks {
+            if socks.enabled {
+                pairs.push(format!("socks={}", address(socks)));
+            }
+        }
+        let server = pairs.join(";");
+        let enabled = saved.http.enabled
+            || saved.https.enabled
+            || saved.socks.as_ref().is_some_and(|s| s.enabled);
         Ok(SystemProxySnapshot {
-            enabled: saved.http.enabled || saved.https.enabled,
+            enabled,
             server: (!server.is_empty()).then_some(server),
             override_list: Some(format!("{METADATA_V1}{}", serde_json::to_string(saved)?)),
         })
@@ -614,6 +631,9 @@ mod macos_proxy {
         }
         validate_endpoint(&saved.http)?;
         validate_endpoint(&saved.https)?;
+        if let Some(ref socks) = saved.socks {
+            validate_endpoint(socks)?;
+        }
         Ok(Some(saved))
     }
 
@@ -629,6 +649,13 @@ mod macos_proxy {
             NETWORKSETUP,
             &["-getsecurewebproxy", &service],
         )?)?;
+        let socks = checked(
+            commands,
+            NETWORKSETUP,
+            &["-getsocksfirewallproxy", &service],
+        )
+        .ok()
+        .and_then(|out| endpoint(&out).ok());
         let bypass_domains = checked(
             commands,
             NETWORKSETUP,
@@ -640,6 +667,7 @@ mod macos_proxy {
             service,
             http,
             https,
+            socks,
             bypass_domains,
         })
     }
@@ -667,10 +695,21 @@ mod macos_proxy {
                 host.clone(),
                 port.clone(),
             ],
-            vec!["-setsecurewebproxy".into(), service.into(), host, port],
+            vec![
+                "-setsecurewebproxy".into(),
+                service.into(),
+                host.clone(),
+                port.clone(),
+            ],
+            vec!["-setsocksfirewallproxy".into(), service.into(), host, port],
             vec!["-setwebproxystate".into(), service.into(), "on".into()],
             vec![
                 "-setsecurewebproxystate".into(),
+                service.into(),
+                "on".into(),
+            ],
+            vec![
+                "-setsocksfirewallproxystate".into(),
                 service.into(),
                 "on".into(),
             ],
@@ -764,6 +803,21 @@ mod macos_proxy {
         if http_cur != saved.http || https_cur != saved.https {
             return false;
         }
+        if let Some(ref expected_socks) = saved.socks {
+            let Ok(socks_out) = checked(
+                commands,
+                NETWORKSETUP,
+                &["-getsocksfirewallproxy", &saved.service],
+            ) else {
+                return false;
+            };
+            let Ok(socks_cur) = endpoint(&socks_out) else {
+                return false;
+            };
+            if socks_cur != *expected_socks {
+                return false;
+            }
+        }
         if let Some(ref expected_bypass) = saved.bypass_domains {
             let Ok(bypass_out) = checked(
                 commands,
@@ -813,7 +867,8 @@ mod macos_proxy {
                 SavedProxy {
                     service: primary_service(commands)?,
                     http: endpoint.clone(),
-                    https: endpoint,
+                    https: endpoint.clone(),
+                    socks: Some(endpoint),
                     bypass_domains: None,
                 },
                 snapshot.enabled,
@@ -833,6 +888,15 @@ mod macos_proxy {
                 ep,
                 set,
                 state,
+                restore_address,
+            ));
+        }
+        if let Some(ref socks) = saved.socks {
+            all_invocations.extend(build_endpoint_restore_invocations(
+                &saved.service,
+                socks,
+                "-setsocksfirewallproxy",
+                "-setsocksfirewallproxystate",
                 restore_address,
             ));
         }
@@ -879,28 +943,37 @@ mod macos_proxy {
     ) -> Option<SystemProxySnapshot> {
         let mut saved = decode(snapshot).ok()??;
         let (host, port) = parse_host_port(server).ok()?;
-        for endpoint in [&mut saved.http, &mut saved.https] {
+        let clear_if_ours = |endpoint: &mut Endpoint| {
             if endpoint.enabled && endpoint.host == host && endpoint.port == port {
                 endpoint.enabled = false;
             }
+        };
+        clear_if_ours(&mut saved.http);
+        clear_if_ours(&mut saved.https);
+        if let Some(ref mut socks) = saved.socks {
+            clear_if_ours(socks);
         }
         encode(&saved).ok()
     }
 
     pub(super) fn drift(snapshot: &SystemProxySnapshot, server: &str) -> Option<Drift> {
         let saved = decode(snapshot).ok()??;
-        if !saved.http.enabled && !saved.https.enabled {
+        let socks_enabled = saved.socks.as_ref().is_some_and(|s| s.enabled);
+        if !saved.http.enabled && !saved.https.enabled && !socks_enabled {
             return Some(Drift::Disabled);
         }
         let matches = |endpoint: &Endpoint| endpoint.enabled && address(endpoint) == server;
-        Some(if matches(&saved.http) && matches(&saved.https) {
-            Drift::InSync
-        } else {
-            Drift::OtherServer {
-                expected: server.to_string(),
-                found: snapshot.server.clone(),
-            }
-        })
+        let socks_matches = saved.socks.as_ref().is_none_or(matches);
+        Some(
+            if matches(&saved.http) && matches(&saved.https) && socks_matches {
+                Drift::InSync
+            } else {
+                Drift::OtherServer {
+                    expected: server.to_string(),
+                    found: snapshot.server.clone(),
+                }
+            },
+        )
     }
 
     #[cfg(test)]
@@ -970,6 +1043,11 @@ mod macos_proxy {
                     host: "proxy.example".into(),
                     port: 8443,
                 },
+                socks: Some(Endpoint {
+                    enabled: false,
+                    host: String::new(),
+                    port: 0,
+                }),
                 bypass_domains: None,
             }
         }
@@ -988,6 +1066,7 @@ mod macos_proxy {
                 output(0, "(1) Original Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) Ethernet\n(Hardware Port: Ethernet, Device: en1)\n"),
                 output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n"),
                 output(0, "Enabled: No\nServer: proxy.example\nPort: 8443\nAuthenticated Proxy Enabled: 0\n"),
+                output(0, "Enabled: No\nServer: socks.example\nPort: 1080\nAuthenticated Proxy Enabled: 0\n"),
                 output(0, "*.local\n192.168.0.0/16\n"),
             ].into(), ..MockCommands::default() };
             let snapshot = capture(&mut commands).unwrap();
@@ -998,13 +1077,21 @@ mod macos_proxy {
             assert_eq!(decoded.https.port, 8443);
             assert!(!decoded.https.enabled);
             assert_eq!(
+                decoded.socks,
+                Some(Endpoint {
+                    enabled: false,
+                    host: "socks.example".into(),
+                    port: 1080,
+                })
+            );
+            assert_eq!(
                 decoded.bypass_domains,
                 Some(vec!["*.local".to_string(), "192.168.0.0/16".to_string()])
             );
 
             // There are no route replies: changing the primary interface after
             // capture must not cause restore to choose the new service.
-            let mut commands = successful_commands(5);
+            let mut commands = successful_commands(7);
             restore(&mut commands, &snapshot).unwrap();
             assert_eq!(
                 commands
@@ -1023,6 +1110,13 @@ mod macos_proxy {
                     ],
                     vec!["-setsecurewebproxystate", "Original Wi-Fi", "off"],
                     vec![
+                        "-setsocksfirewallproxy",
+                        "Original Wi-Fi",
+                        "socks.example",
+                        "1080"
+                    ],
+                    vec!["-setsocksfirewallproxystate", "Original Wi-Fi", "off"],
+                    vec![
                         "-setproxybypassdomains",
                         "Original Wi-Fi",
                         "*.local",
@@ -1035,7 +1129,7 @@ mod macos_proxy {
         #[test]
         fn enable_uses_the_captured_service_without_reselecting_it() {
             let snapshot = encode(&saved()).unwrap();
-            let mut commands = successful_commands(4);
+            let mut commands = successful_commands(6);
             enable_for_snapshot(&mut commands, "127.0.0.1:9980", &snapshot).unwrap();
             assert!(commands
                 .calls
@@ -1044,6 +1138,15 @@ mod macos_proxy {
             assert_eq!(
                 commands.calls[0].1,
                 ["-setwebproxy", "Original Wi-Fi", "127.0.0.1", "9980"]
+            );
+            assert_eq!(
+                commands.calls[2].1,
+                [
+                    "-setsocksfirewallproxy",
+                    "Original Wi-Fi",
+                    "127.0.0.1",
+                    "9980"
+                ]
             );
         }
 
@@ -1104,16 +1207,20 @@ mod macos_proxy {
         #[test]
         fn restore_reports_errors_and_still_attempts_both_original_protocols() {
             let snapshot = encode(&saved()).unwrap();
-            let mut commands = successful_commands(4);
+            let mut commands = successful_commands(5);
             commands.replies[0] = output(10, "mock restore rejected");
             assert!(restore(&mut commands, &snapshot)
                 .unwrap_err()
                 .to_string()
                 .contains("mock restore rejected"));
-            assert_eq!(commands.calls.len(), 4);
+            assert_eq!(commands.calls.len(), 5);
             assert_eq!(
                 commands.calls[3].1,
                 ["-setsecurewebproxystate", "Original Wi-Fi", "off"]
+            );
+            assert_eq!(
+                commands.calls[4].1,
+                ["-setsocksfirewallproxystate", "Original Wi-Fi", "off"]
             );
         }
 
@@ -1127,7 +1234,7 @@ mod macos_proxy {
             };
             original.https.enabled = true;
             let snapshot = encode(&original).unwrap();
-            let mut commands = successful_commands(3);
+            let mut commands = successful_commands(4);
             restore(&mut commands, &snapshot).unwrap();
             assert_eq!(
                 commands
@@ -1144,6 +1251,7 @@ mod macos_proxy {
                         "8443"
                     ],
                     vec!["-setsecurewebproxystate", "Original Wi-Fi", "on"],
+                    vec!["-setsocksfirewallproxystate", "Original Wi-Fi", "off"],
                 ]
             );
         }
@@ -1196,10 +1304,33 @@ mod macos_proxy {
                 Drift::OtherServer { .. }
             ));
             original.http = original.https.clone();
+            // SOCKS 尚未同步时也不应判成 InSync
+            assert!(matches!(
+                classify_drift(&encode(&original).unwrap(), "127.0.0.1:9980"),
+                Drift::OtherServer { .. }
+            ));
+            original.socks = Some(original.https.clone());
             assert_eq!(
                 classify_drift(&encode(&original).unwrap(), "127.0.0.1:9980"),
                 Drift::InSync
             );
+        }
+
+        #[test]
+        fn legacy_v1_snapshot_without_socks_decodes_and_restores_cleanly() {
+            let v1_json = r#"{"service":"Wi-Fi","http":{"enabled":true,"host":"127.0.0.1","port":9980},"https":{"enabled":true,"host":"127.0.0.1","port":9980}}"#;
+            let snapshot = SystemProxySnapshot {
+                enabled: true,
+                server: Some("http=127.0.0.1:9980;https=127.0.0.1:9980".into()),
+                override_list: Some(format!("{METADATA_V1}{v1_json}")),
+            };
+            let decoded = decode(&snapshot).unwrap().unwrap();
+            assert!(decoded.socks.is_none());
+            assert_eq!(classify_drift(&snapshot, "127.0.0.1:9980"), Drift::InSync);
+
+            let mut commands = successful_commands(4);
+            restore(&mut commands, &snapshot).unwrap();
+            assert_eq!(commands.calls.len(), 4);
         }
 
         #[test]
@@ -1226,9 +1357,13 @@ mod macos_proxy {
             let bypass = vec!["localhost".into(), "192.168.0.0/16".into()];
             enable_with_bypass(&mut commands, "Wi-Fi", "127.0.0.1:9980", &bypass).unwrap();
             assert_eq!(commands.privileged_batches.len(), 1);
-            assert_eq!(commands.privileged_batches[0].len(), 5);
+            assert_eq!(commands.privileged_batches[0].len(), 7);
             assert_eq!(
-                commands.privileged_batches[0][4],
+                commands.privileged_batches[0][2],
+                vec!["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "9980"]
+            );
+            assert_eq!(
+                commands.privileged_batches[0][6],
                 vec![
                     "-setproxybypassdomains",
                     "Wi-Fi",
@@ -1254,9 +1389,11 @@ mod macos_proxy {
                     output(14, "** Error: Command requires admin privileges."),
                     output(14, "** Error: Command requires admin privileges."),
                     output(14, "** Error: Command requires admin privileges."),
-                    // 只读 -getwebproxy / -getsecurewebproxy：当前值已等于 saved
+                    output(14, "** Error: Command requires admin privileges."),
+                    // 只读 -getwebproxy / -getsecurewebproxy / -getsocksfirewallproxy：当前值已等于 saved
                     output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n"),
                     output(0, "Enabled: No\nServer: proxy.example\nPort: 8443\n"),
+                    output(0, "Enabled: No\nServer: \nPort: 0\n"),
                 ]
                 .into(),
                 ..MockCommands::default()
@@ -1278,6 +1415,7 @@ mod macos_proxy {
                     output(14, "** Error: Command requires admin privileges."),
                     output(14, "** Error: Command requires admin privileges."),
                     output(14, "** Error: Command requires admin privileges."),
+                    output(14, "** Error: Command requires admin privileges."),
                     // 只读 -getwebproxy / -getsecurewebproxy：当前仍指着 9980，需提权恢复
                     output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 9980\n"),
                     output(0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 9980\n"),
@@ -1287,7 +1425,7 @@ mod macos_proxy {
             };
             restore(&mut commands, &snapshot).unwrap();
             assert_eq!(commands.privileged_batches.len(), 1);
-            assert_eq!(commands.privileged_batches[0].len(), 4);
+            assert_eq!(commands.privileged_batches[0].len(), 5);
         }
 
         #[test]
@@ -1296,6 +1434,7 @@ mod macos_proxy {
                 replies: [
                     output(0, "  interface: en0\n"),
                     output(0, "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n"),
+                    output(0, "Enabled: No\nServer: \nPort: 0\n"),
                     output(0, "Enabled: No\nServer: \nPort: 0\n"),
                     output(0, "Enabled: No\nServer: \nPort: 0\n"),
                     output(0, "There aren't any bypass domains set on Wi-Fi.\n"),
@@ -1307,10 +1446,10 @@ mod macos_proxy {
             let decoded = decode(&snapshot).unwrap().unwrap();
             assert_eq!(decoded.bypass_domains, Some(Vec::new()));
 
-            let mut restore_cmds = successful_commands(3);
+            let mut restore_cmds = successful_commands(4);
             restore(&mut restore_cmds, &snapshot).unwrap();
             assert_eq!(
-                restore_cmds.calls[2].1,
+                restore_cmds.calls[3].1,
                 vec!["-setproxybypassdomains", "Wi-Fi", "Empty"]
             );
         }

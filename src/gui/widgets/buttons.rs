@@ -32,7 +32,43 @@ pub fn panel_frame() -> Frame {
         .stroke(theme::card_stroke())
         .shadow(theme::card_shadow())
         .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-        .inner_margin(Margin::symmetric(theme::PAD_CARD, theme::PAD_CARD - 2))
+        .inner_margin(Margin::symmetric(theme::PAD_CARD, theme::PAD_PANEL_Y))
+}
+
+/// 顶部筛选条 / 工具栏 / 状态概览卡统一容器。
+pub fn toolbar_frame() -> Frame {
+    Frame::NONE
+        .fill(theme::panel())
+        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+        .inner_margin(Margin::symmetric(
+            theme::PAD_TOOLBAR_X,
+            theme::PAD_TOOLBAR_Y,
+        ))
+}
+
+/// 卡片内嵌套二级卡片容器。
+pub fn subcard_frame() -> Frame {
+    Frame::NONE
+        .fill(theme::sidebar())
+        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+        .inner_margin(Margin::symmetric(
+            theme::PAD_SUBCARD_X,
+            theme::PAD_SUBCARD_Y,
+        ))
+}
+
+/// 紧凑细节条 / 折叠内嵌列表容器。
+pub fn compact_frame() -> Frame {
+    Frame::NONE
+        .fill(theme::sidebar())
+        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+        .inner_margin(Margin::symmetric(
+            theme::PAD_COMPACT_X,
+            theme::PAD_COMPACT_Y,
+        ))
 }
 
 /// 主按钮 / 危险按钮：**不写 corner_radius**，跟着样式默认走（egui 的按钮是 2px）。
@@ -55,15 +91,20 @@ pub fn section_title(ui: &mut Ui, title: &str, subtitle: &str) {
         ui.label(
             RichText::new(title)
                 .strong()
-                .size(17.0)
+                .size(theme::TEXT_PAGE_TITLE)
                 .color(theme::text_primary()),
         );
-        ui.add_space(4.0);
+        ui.add_space(theme::GAP_TIGHT);
         ui.add(
-            egui::Label::new(RichText::new(subtitle).size(11.5).color(theme::muted())).truncate(),
+            egui::Label::new(
+                RichText::new(subtitle)
+                    .size(theme::TEXT_CAPTION)
+                    .color(theme::muted()),
+            )
+            .truncate(),
         );
     });
-    ui.add_space(8.0);
+    ui.add_space(theme::GAP_ROW);
 }
 
 /// 纯图标导航项（macOS Dock 风格）：无文字、无角标数字，只保留语义矢量图标与状态圆点
@@ -274,12 +315,20 @@ pub fn panel_tab<T: PartialEq + Copy>(
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
-        .inner_margin(Margin::symmetric(13, 6))
+        .inner_margin(Margin::symmetric(
+            theme::PAD_SUBCARD_X,
+            theme::PAD_COMPACT_Y,
+        ))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 icon_label(ui, icon, 14.0, icon_color);
                 ui.add_space(5.0);
-                ui.label(RichText::new(label).strong().color(text_color).size(12.5));
+                ui.label(
+                    RichText::new(label)
+                        .strong()
+                        .color(text_color)
+                        .size(theme::TEXT_CAPTION),
+                );
             });
         })
         .response
@@ -301,8 +350,8 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
     let tray_frame = Frame::NONE
         .fill(theme::sidebar())
         .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(3, 3));
+        .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+        .inner_margin(Margin::same(3));
 
     tray_frame.show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -347,13 +396,18 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
                 let resp = Frame::NONE
                     .fill(fill)
                     .stroke(stroke)
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                     .inner_margin(Margin::symmetric(11, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             icon_label(ui, icon, 13.0, icon_color);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(label).strong().size(12.0).color(text_color));
+                            ui.add_space(theme::GAP_TIGHT);
+                            ui.label(
+                                RichText::new(label)
+                                    .strong()
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(text_color),
+                            );
                         });
                     })
                     .response
@@ -374,7 +428,7 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
 pub fn fold_title(text: &str) -> RichText {
     RichText::new(text)
         .strong()
-        .size(12.5)
+        .size(theme::TEXT_CAPTION)
         .color(theme::text_secondary())
 }
 

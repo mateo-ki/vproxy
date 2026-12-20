@@ -388,15 +388,34 @@ pub struct AppSettings {
     /// 控制台 Tab 显示配置（逗号分隔的 panel id，"all" 为全显）
     #[serde(default = "default_console_tabs")]
     pub console_tabs: String,
-    /// 控制台 UI 布局模式："standard" (完整模式) / "compact" (简易模式)
+    /// 界面模式："advanced" (完整高级模式，默认) / "simple" (简洁模式小窗)；
+    /// 历史 "compact" / "standard" 亦视为高级模式。
     #[serde(default = "default_dashboard_ui_mode")]
     pub dashboard_ui_mode: String,
+    /// 图形渲染后端："auto"（AMD 显卡自动用 DX12/WGPU，其余用 OpenGL/Glow）/ "wgpu" / "glow"（重启生效）。
+    #[serde(default = "default_ui_renderer")]
+    pub ui_renderer: String,
     pub last_auto_fetch_at: Option<DateTime<Utc>>,
     pub last_auto_speedtest_at: Option<DateTime<Utc>>,
 }
 
+pub const DASHBOARD_MODE_SIMPLE: &str = "simple";
+pub const DASHBOARD_MODE_ADVANCED: &str = "advanced";
+
+pub fn is_simple_dashboard_mode(mode: &str) -> bool {
+    mode.trim().eq_ignore_ascii_case(DASHBOARD_MODE_SIMPLE)
+}
+
+pub fn normalize_dashboard_ui_mode(mode: &str) -> String {
+    if is_simple_dashboard_mode(mode) {
+        DASHBOARD_MODE_SIMPLE.to_string()
+    } else {
+        DASHBOARD_MODE_ADVANCED.to_string()
+    }
+}
+
 fn default_dashboard_ui_mode() -> String {
-    "compact".to_string()
+    DASHBOARD_MODE_ADVANCED.to_string()
 }
 
 fn default_window_size() -> String {
@@ -496,6 +515,19 @@ pub fn clamp_ui_scale(value: f32) -> f32 {
     value.clamp(0.85, 1.40)
 }
 
+fn default_ui_renderer() -> String {
+    "auto".to_string()
+}
+
+/// 归一化渲染后端配置，仅允许 auto / wgpu / glow。
+pub fn normalize_ui_renderer(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "wgpu" | "dx12" => "wgpu".to_string(),
+        "glow" | "opengl" => "glow".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 /// 节点名是否命中排除关键词（大小写不敏感）。
 pub fn name_excluded(name: &str, keywords: &str) -> bool {
     let lower = name.to_lowercase();
@@ -556,6 +588,7 @@ impl Default for AppSettings {
             window_size: default_window_size(),
             console_tabs: default_console_tabs(),
             dashboard_ui_mode: default_dashboard_ui_mode(),
+            ui_renderer: default_ui_renderer(),
             last_auto_fetch_at: None,
             last_auto_speedtest_at: None,
         }
@@ -611,6 +644,7 @@ pub struct UpdateSettings {
     pub window_size: Option<String>,
     pub console_tabs: Option<String>,
     pub dashboard_ui_mode: Option<String>,
+    pub ui_renderer: Option<String>,
 }
 
 impl From<&AppSettings> for UpdateSettings {
@@ -662,6 +696,7 @@ impl From<&AppSettings> for UpdateSettings {
             window_size: Some(s.window_size.clone()),
             console_tabs: Some(s.console_tabs.clone()),
             dashboard_ui_mode: Some(s.dashboard_ui_mode.clone()),
+            ui_renderer: Some(s.ui_renderer.clone()),
         }
     }
 }
@@ -819,6 +854,26 @@ mod homogeneity_verdict_tests {
             report(12, true).verdict_label(),
             report(0, true).verdict_label(),
             "重合掉的源和空源用同一句话，界面就看不出为什么要删它"
+        );
+    }
+
+    #[test]
+    fn default_dashboard_ui_mode_is_advanced() {
+        let defaults = crate::models::AppSettings::default();
+        assert_eq!(
+            defaults.dashboard_ui_mode,
+            crate::models::DASHBOARD_MODE_ADVANCED
+        );
+        assert!(!crate::models::is_simple_dashboard_mode(
+            &defaults.dashboard_ui_mode
+        ));
+        assert_eq!(
+            crate::models::normalize_dashboard_ui_mode("compact"),
+            crate::models::DASHBOARD_MODE_ADVANCED
+        );
+        assert_eq!(
+            crate::models::normalize_dashboard_ui_mode("simple"),
+            crate::models::DASHBOARD_MODE_SIMPLE
         );
     }
 }

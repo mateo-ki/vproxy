@@ -46,10 +46,14 @@ impl VpnApp {
                 ui.label(
                     RichText::new(tr_title)
                         .strong()
-                        .size(20.0)
+                        .size(theme::TEXT_PAGE_TITLE)
                         .color(theme::text_primary()),
                 );
-                ui.label(RichText::new(tr_auto_save).size(11.5).color(theme::muted()));
+                ui.label(
+                    RichText::new(tr_auto_save)
+                        .size(theme::TEXT_CAPTION)
+                        .color(theme::muted()),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if dirty

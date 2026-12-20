@@ -374,6 +374,19 @@ impl VpnApp {
             });
             ui.add_space(4.0);
 
+            let active_egress_name = is_auto.then(|| self.kernel_egress_name()).flatten();
+            let active_node_id = super::charts::resolve_unique_active_node_id(
+                paged_rows
+                    .iter()
+                    .map(|entry| &self.proxy_nodes[entry.index]),
+                running,
+                current_group_now
+                    .as_deref()
+                    .or(active_egress_name.as_deref()),
+                None,
+                selected_id.as_deref(),
+            );
+
             panel_frame().show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("proxy_nodes_cards_scroll")
@@ -391,19 +404,9 @@ impl VpnApp {
                                         };
                                         let node = &self.proxy_nodes[entry.index];
 
-                                        // 活跃状态判定：优先匹配当前策略组活跃出口，或者全局选中节点
-                                        let is_active = if running {
-                                            if let Some(ref now) = current_group_now {
-                                                now == &node.name
-                                            } else if is_auto {
-                                                self.kernel_egress_name().as_deref()
-                                                    == Some(node.name.as_str())
-                                            } else {
-                                                selected_id.as_deref() == Some(&node.id)
-                                            }
-                                        } else {
-                                            selected_id.as_deref() == Some(&node.id)
-                                        };
+                                        // 活跃状态判定：唯一精确锁定当前策略组或活跃出口的单一节点卡片
+                                        let is_active = active_node_id.as_deref()
+                                            == Some(node.id.as_str());
                                         let is_focused =
                                             self.focused_node_id.as_deref() == Some(&node.id);
                                         let is_switching = switching_id.as_deref() == Some(&node.id);

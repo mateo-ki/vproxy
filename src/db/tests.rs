@@ -250,6 +250,7 @@ async fn persists_fetch_and_speedtest_concurrency_after_reconnect() {
             window_size: None,
             console_tabs: None,
             dashboard_ui_mode: None,
+            ui_renderer: None,
             speedtest_url: None,
         })
         .await

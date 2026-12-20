@@ -866,252 +866,257 @@ impl VpnApp {
         let mut trigger_repair_all = false;
         let mut trigger_repair_one: Option<String> = None;
 
-        egui::Window::new(RichText::new("网络检测与智能修复").strong().size(15.0))
-            .open(&mut open)
-            .order(egui::Order::Tooltip)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(620.0)
-            .default_height(480.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        egui::Window::new(
+            RichText::new("网络检测与智能修复")
+                .strong()
+                .size(theme::TEXT_SECTION),
+        )
+        .open(&mut open)
+        .order(egui::Order::Tooltip)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(theme::MODAL_W_LG - 60.0)
+        .default_height(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                // 顶栏操作区
+            // 顶栏操作区
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("全面诊断系统网络、代理内核、软件环境与连通性")
+                        .color(theme::muted())
+                        .small(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn_rescan = ui.add_enabled(
+                        !self.network_doctor_busy && !self.network_doctor_repairing,
+                        status_btn("重新检测"),
+                    );
+                    if btn_rescan.clicked() {
+                        trigger_rescan = true;
+                    }
+
+                    let has_issues = self
+                        .network_doctor_report
+                        .as_ref()
+                        .map(|r| r.fail_count > 0 || r.warn_count > 0)
+                        .unwrap_or(false);
+
+                    let btn_fix_all = ui.add_enabled(
+                        has_issues && !self.network_doctor_busy && !self.network_doctor_repairing,
+                        primary_btn("一键修复全部异常"),
+                    );
+                    if btn_fix_all.clicked() {
+                        trigger_repair_all = true;
+                    }
+                });
+            });
+
+            ui.separator();
+
+            // 状态消息条
+            if self.network_doctor_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在全面扫描网络配置与连通性...").color(theme::accent()),
+                    );
+                });
+            } else if self.network_doctor_repairing {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在执行系统修复并还原健康配置...").color(theme::accent()),
+                    );
+                });
+            } else if let Some(msg) = &self.network_doctor_message {
+                Frame::NONE
+                    .fill(theme::success_bg())
+                    .stroke(Stroke::new(1.0_f32, theme::success()))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                    .inner_margin(Margin::symmetric(
+                        theme::PAD_COMPACT_X,
+                        theme::PAD_COMPACT_Y,
+                    ))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("✓ {msg}"))
+                                .color(theme::success())
+                                .small(),
+                        );
+                    });
+            }
+
+            // 统计指标汇总看板
+            if let Some(report) = &self.network_doctor_report {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("全面诊断系统网络、代理内核、软件环境与连通性")
-                            .color(theme::muted())
+                        RichText::new(format!("诊断时间: {}", report.timestamp))
+                            .small()
+                            .color(theme::muted()),
+                    );
+                    ui.add_space(8.0);
+
+                    // 正常指标
+                    ui.label(
+                        RichText::new(format!("✓ 正常: {}", report.pass_count))
+                            .color(theme::success())
+                            .strong()
                             .small(),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn_rescan = ui.add_enabled(
-                            !self.network_doctor_busy && !self.network_doctor_repairing,
-                            status_btn("重新检测"),
-                        );
-                        if btn_rescan.clicked() {
-                            trigger_rescan = true;
-                        }
+                    ui.add_space(6.0);
 
-                        let has_issues = self
-                            .network_doctor_report
-                            .as_ref()
-                            .map(|r| r.fail_count > 0 || r.warn_count > 0)
-                            .unwrap_or(false);
-
-                        let btn_fix_all = ui.add_enabled(
-                            has_issues
-                                && !self.network_doctor_busy
-                                && !self.network_doctor_repairing,
-                            primary_btn("一键修复全部异常"),
-                        );
-                        if btn_fix_all.clicked() {
-                            trigger_repair_all = true;
-                        }
-                    });
-                });
-
-                ui.separator();
-
-                // 状态消息条
-                if self.network_doctor_busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
+                    // 警告指标
+                    if report.warn_count > 0 {
                         ui.label(
-                            RichText::new("正在全面扫描网络配置与连通性...").color(theme::accent()),
-                        );
-                    });
-                } else if self.network_doctor_repairing {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("正在执行系统修复并还原健康配置...")
-                                .color(theme::accent()),
-                        );
-                    });
-                } else if let Some(msg) = &self.network_doctor_message {
-                    Frame::NONE
-                        .fill(theme::success_bg())
-                        .stroke(Stroke::new(1.0_f32, theme::success()))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("✓ {msg}"))
-                                    .color(theme::success())
-                                    .small(),
-                            );
-                        });
-                }
-
-                // 统计指标汇总看板
-                if let Some(report) = &self.network_doctor_report {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("诊断时间: {}", report.timestamp))
-                                .small()
-                                .color(theme::muted()),
-                        );
-                        ui.add_space(8.0);
-
-                        // 正常指标
-                        ui.label(
-                            RichText::new(format!("✓ 正常: {}", report.pass_count))
-                                .color(theme::success())
+                            RichText::new(format!("⚠ 警告: {}", report.warn_count))
+                                .color(theme::warning())
                                 .strong()
                                 .small(),
                         );
                         ui.add_space(6.0);
+                    }
 
-                        // 警告指标
-                        if report.warn_count > 0 {
+                    // 异常指标
+                    if report.fail_count > 0 {
+                        ui.label(
+                            RichText::new(format!("✕ 异常: {}", report.fail_count))
+                                .color(theme::danger())
+                                .strong()
+                                .small(),
+                        );
+                    } else {
+                        ui.label(RichText::new("0 处致命异常").color(theme::muted()).small());
+                    }
+                });
+            }
+
+            ui.separator();
+
+            // 检查项列表区
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let Some(report) = &self.network_doctor_report else {
+                        if !self.network_doctor_busy {
                             ui.label(
-                                RichText::new(format!("⚠ 警告: {}", report.warn_count))
-                                    .color(theme::warning())
-                                    .strong()
-                                    .small(),
+                                RichText::new("点击右上角「重新检测」开始扫描。")
+                                    .color(theme::muted()),
                             );
-                            ui.add_space(6.0);
+                        }
+                        return;
+                    };
+
+                    let categories = ["系统网络", "代理内核", "软件环境"];
+                    for cat in categories {
+                        let cat_items: Vec<_> =
+                            report.items.iter().filter(|i| i.category == cat).collect();
+                        if cat_items.is_empty() {
+                            continue;
                         }
 
-                        // 异常指标
-                        if report.fail_count > 0 {
-                            ui.label(
-                                RichText::new(format!("✕ 异常: {}", report.fail_count))
-                                    .color(theme::danger())
-                                    .strong()
-                                    .small(),
-                            );
-                        } else {
-                            ui.label(RichText::new("0 处致命异常").color(theme::muted()).small());
-                        }
-                    });
-                }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(cat)
+                                .strong()
+                                .size(theme::TEXT_BODY)
+                                .color(theme::text_primary()),
+                        );
 
-                ui.separator();
-
-                // 检查项列表区
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let Some(report) = &self.network_doctor_report else {
-                            if !self.network_doctor_busy {
-                                ui.label(
-                                    RichText::new("点击右上角「重新检测」开始扫描。")
-                                        .color(theme::muted()),
-                                );
-                            }
-                            return;
-                        };
-
-                        let categories = ["系统网络", "代理内核", "软件环境"];
-                        for cat in categories {
-                            let cat_items: Vec<_> =
-                                report.items.iter().filter(|i| i.category == cat).collect();
-                            if cat_items.is_empty() {
-                                continue;
-                            }
-
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(cat)
-                                    .strong()
-                                    .size(13.0)
-                                    .color(theme::text_primary()),
-                            );
-
-                            for item in cat_items {
-                                Frame::NONE
-                                    .fill(theme::panel())
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if item.status == DiagnosticStatus::Fail {
-                                            theme::danger().gamma_multiply(0.5)
-                                        } else if item.status == DiagnosticStatus::Warning {
-                                            theme::warning().gamma_multiply(0.4)
-                                        } else {
-                                            theme::border_subtle()
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            // 状态徽标
-                                            let badge_text = match item.status {
-                                                DiagnosticStatus::Pass => "正常",
-                                                DiagnosticStatus::Warning => "警告",
-                                                DiagnosticStatus::Fail => "异常",
-                                            };
-                                            Frame::NONE
-                                                .fill(item.status.bg_color())
-                                                .stroke(Stroke::new(1.0_f32, item.status.color()))
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::symmetric(6, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(badge_text)
-                                                            .color(item.status.color())
-                                                            .strong()
-                                                            .size(11.0),
-                                                    );
-                                                });
-
-                                            ui.label(
-                                                RichText::new(&item.name)
-                                                    .strong()
-                                                    .color(theme::text_primary())
-                                                    .size(13.0),
-                                            );
-
-                                            // 单项修复按钮
-                                            if item.repairable
-                                                && item.status != DiagnosticStatus::Pass
-                                            {
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        let btn = ui.add_enabled(
-                                                            !self.network_doctor_busy
-                                                                && !self.network_doctor_repairing,
-                                                            danger_btn("一键修复"),
-                                                        );
-                                                        if btn.clicked() {
-                                                            trigger_repair_one =
-                                                                Some(item.id.clone());
-                                                        }
-                                                    },
+                        for item in cat_items {
+                            Frame::NONE
+                                .fill(theme::panel())
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if item.status == DiagnosticStatus::Fail {
+                                        theme::danger().gamma_multiply(0.5)
+                                    } else if item.status == DiagnosticStatus::Warning {
+                                        theme::warning().gamma_multiply(0.4)
+                                    } else {
+                                        theme::border_subtle()
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        // 状态徽标
+                                        let badge_text = match item.status {
+                                            DiagnosticStatus::Pass => "正常",
+                                            DiagnosticStatus::Warning => "警告",
+                                            DiagnosticStatus::Fail => "异常",
+                                        };
+                                        Frame::NONE
+                                            .fill(item.status.bg_color())
+                                            .stroke(Stroke::new(1.0_f32, item.status.color()))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                                            .inner_margin(Margin::symmetric(
+                                                theme::PAD_PILL_X,
+                                                theme::PAD_PILL_Y,
+                                            ))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(badge_text)
+                                                        .color(item.status.color())
+                                                        .strong()
+                                                        .size(theme::TEXT_CAPTION),
                                                 );
-                                            }
-                                        });
+                                            });
 
-                                        ui.add_space(2.0);
                                         ui.label(
-                                            RichText::new(&item.detail)
-                                                .color(if item.status == DiagnosticStatus::Fail {
-                                                    theme::danger()
-                                                } else if item.status == DiagnosticStatus::Warning {
-                                                    theme::warning()
-                                                } else {
-                                                    theme::text_secondary()
-                                                })
-                                                .size(12.0),
+                                            RichText::new(&item.name)
+                                                .strong()
+                                                .color(theme::text_primary())
+                                                .size(theme::TEXT_BODY),
                                         );
 
-                                        if let Some(sug) = &item.suggestion {
-                                            ui.add_space(1.0);
-                                            ui.label(
-                                                RichText::new(format!("💡 建议: {sug}"))
-                                                    .color(theme::muted())
-                                                    .small(),
+                                        // 单项修复按钮
+                                        if item.repairable && item.status != DiagnosticStatus::Pass
+                                        {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let btn = ui.add_enabled(
+                                                        !self.network_doctor_busy
+                                                            && !self.network_doctor_repairing,
+                                                        danger_btn("一键修复"),
+                                                    );
+                                                    if btn.clicked() {
+                                                        trigger_repair_one = Some(item.id.clone());
+                                                    }
+                                                },
                                             );
                                         }
                                     });
-                                ui.add_space(2.0);
-                            }
+
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(&item.detail)
+                                            .color(if item.status == DiagnosticStatus::Fail {
+                                                theme::danger()
+                                            } else if item.status == DiagnosticStatus::Warning {
+                                                theme::warning()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .size(theme::TEXT_CAPTION),
+                                    );
+
+                                    if let Some(sug) = &item.suggestion {
+                                        ui.add_space(1.0);
+                                        ui.label(
+                                            RichText::new(format!("💡 建议: {sug}"))
+                                                .color(theme::muted())
+                                                .small(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(2.0);
                         }
-                    });
-            });
+                    }
+                });
+        });
 
         self.show_network_doctor = open;
 

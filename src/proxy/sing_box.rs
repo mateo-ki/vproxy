@@ -133,6 +133,103 @@ async fn probe_batch_with_sing_box_isolated(
     }
 }
 
+struct SingBoxProbeBatchPlan {
+    config: Value,
+    active: Vec<(Node, u16)>,
+    immediate: Vec<ProxyProbeResult>,
+}
+
+fn build_sing_box_probe_config(nodes: Vec<Node>, ports: &[u16]) -> Result<SingBoxProbeBatchPlan> {
+    let mut inbounds = Vec::new();
+    let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut endpoints = Vec::new();
+    let mut rules = Vec::new();
+    let mut active = Vec::with_capacity(nodes.len());
+    let mut immediate = Vec::new();
+    for (index, node) in nodes.into_iter().enumerate() {
+        let port = ports[index];
+        let options = MihomoConfigOptions {
+            mixed_port: port,
+            ..Default::default()
+        };
+        match build_sing_box_config(&node, options) {
+            Ok(config) => {
+                let inbound_tag = format!("probe-in-{index}");
+                let outbound_tag = format!("probe-out-{index}");
+                let primary_outbound =
+                    config
+                        .get("outbounds")
+                        .and_then(Value::as_array)
+                        .and_then(|items| {
+                            items.iter().find(|item| {
+                                item.get("type").and_then(Value::as_str) != Some("direct")
+                            })
+                        });
+                let primary_endpoint = config
+                    .get("endpoints")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first());
+
+                if let Some(outbound) = primary_outbound {
+                    let mut outbound = outbound.clone();
+                    outbound["tag"] = json!(outbound_tag);
+                    if let Some(endpoint) = primary_endpoint {
+                        let ep_tag = format!("probe-ep-{index}");
+                        let mut endpoint = endpoint.clone();
+                        endpoint["tag"] = json!(ep_tag);
+                        outbound["detour"] = json!(ep_tag);
+                        endpoints.push(endpoint);
+                    }
+                    outbounds.push(outbound);
+                } else if let Some(endpoint) = primary_endpoint {
+                    // WireGuard 等 1.11+ endpoint 节点由 endpoints[] 直接承接出站路由，
+                    // 绝不能再向 outbounds[] 塞入同名 tag（sing-box 会直接报重名 decode error）。
+                    let mut endpoint = endpoint.clone();
+                    endpoint["tag"] = json!(outbound_tag);
+                    endpoints.push(endpoint);
+                } else {
+                    immediate.push(ProxyProbeResult {
+                        id: node.id,
+                        ok: false,
+                        latency_ms: None,
+                        message: "Sing-box 配置缺少可用出站或端点".to_string(),
+                    });
+                    continue;
+                }
+
+                let mut inbound = config["inbounds"][0].clone();
+                inbound["tag"] = json!(inbound_tag);
+                inbounds.push(inbound);
+                rules.push(json!({
+                    "inbound": [inbound_tag], "action": "route", "outbound": outbound_tag
+                }));
+                active.push((node, port));
+            }
+            Err(error) => immediate.push(ProxyProbeResult {
+                id: node.id,
+                ok: false,
+                latency_ms: None,
+                message: format!("Sing-box 配置不支持: {error}"),
+            }),
+        }
+    }
+    let mut config = json!({
+        "log": {"level":"warning","timestamp":true},
+        "dns": crate::proxy::compiler::sing_box::build_dns(&MihomoConfigOptions::default().dns.nameservers, false)?,
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"auto_detect_interface":true,"default_domain_resolver":"local","rules":rules,"final":"direct"}
+    });
+    if !endpoints.is_empty() {
+        config["endpoints"] = Value::Array(endpoints);
+    }
+    Ok(SingBoxProbeBatchPlan {
+        config,
+        active,
+        immediate,
+    })
+}
+
 async fn probe_batch_with_sing_box(
     binary: &Path,
     nodes: Vec<Node>,
@@ -147,74 +244,16 @@ async fn probe_batch_with_sing_box(
         ports.push(listener.local_addr()?.port());
         reservations.push(listener);
     }
-    let mut inbounds = Vec::new();
-    let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
-    let mut endpoints = Vec::new();
-    let mut rules = Vec::new();
-    let mut immediate = Vec::new();
-    for (index, node) in nodes.iter().enumerate() {
-        let options = MihomoConfigOptions {
-            mixed_port: ports[index],
-            ..Default::default()
-        };
-        match build_sing_box_config(node, options) {
-            Ok(config) => {
-                let inbound_tag = format!("probe-in-{index}");
-                let outbound_tag = format!("probe-out-{index}");
-                let mut inbound = config["inbounds"][0].clone();
-                inbound["tag"] = json!(inbound_tag);
-                inbounds.push(inbound);
-                if let Some(endpoint) = config
-                    .get("endpoints")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.first())
-                {
-                    let mut endpoint = endpoint.clone();
-                    endpoint["tag"] = json!(outbound_tag);
-                    endpoints.push(endpoint);
-                    // 确保 route.rules 引用的 outbound 在 outbounds 中存在
-                    outbounds.push(json!({
-                        "type": "direct",
-                        "tag": outbound_tag,
-                    }));
-                } else if let Some(outbound) = config
-                    .get("outbounds")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.first())
-                {
-                    let mut outbound = outbound.clone();
-                    outbound["tag"] = json!(outbound_tag);
-                    outbounds.push(outbound);
-                }
-                rules.push(json!({
-                    "inbound": [inbound_tag], "action": "route", "outbound": outbound_tag
-                }));
-            }
-            Err(error) => immediate.push(ProxyProbeResult {
-                id: node.id.clone(),
-                ok: false,
-                latency_ms: None,
-                message: format!("Sing-box 配置不支持: {error}"),
-            }),
-        }
-    }
-    if inbounds.is_empty() {
+    let SingBoxProbeBatchPlan {
+        config,
+        active,
+        immediate,
+    } = build_sing_box_probe_config(nodes, &ports)?;
+    if active.is_empty() {
         return Ok(immediate);
     }
-    let ready_port = inbounds[0]["listen_port"]
-        .as_u64()
-        .unwrap_or(ports[0] as u64) as u16;
+    let ready_port = active[0].1;
     drop(reservations);
-    let mut config = json!({
-        "log": {"level":"warning","timestamp":true},
-        "dns": crate::proxy::compiler::sing_box::build_dns(&MihomoConfigOptions::default().dns.nameservers, false)?,
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "route": {"auto_detect_interface":true,"default_domain_resolver":"local","rules":rules,"final":"direct"}
-    });
-    if !endpoints.is_empty() {
-        config["endpoints"] = Value::Array(endpoints);
-    }
     let directory = std::env::temp_dir().join(format!("vproxy-sing-box-batch-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&directory).await?;
     let config_path = directory.join("config.json");
@@ -255,8 +294,7 @@ async fn probe_batch_with_sing_box(
     }
     let mut tasks = JoinSet::new();
     let test_url_owned = test_url.map(|s| s.to_string());
-    for (index, node) in nodes.into_iter().enumerate() {
-        let port = ports[index];
+    for (node, port) in active {
         let network_limit = network_limit.clone();
         let test_url = test_url_owned.clone();
         tasks.spawn(async move {
@@ -532,6 +570,81 @@ mod tests {
             let _ = std::fs::remove_dir_all(directory);
             assert!(output.status.success(), "{}: {detail}", node.protocol);
         }
+    }
+
+    #[test]
+    fn installed_sing_box_accepts_wireguard_batch_probe_without_duplicate_tags() {
+        let wg_bare = node(
+            "wireguard",
+            json!({
+                "server": "1.2.3.4", "port": 51820,
+                "ip": "10.0.0.1",
+                "private-key": "EFlemF/JAgdqTmKVb/1W/yv9WnwuzhdqLfDHUUNC11w=",
+                "public-key": "TepNujm+9RJYXvQTB3CGDCnSccm05k6p/NmaHhj1C2c=",
+            }),
+        );
+        let wg_cidr = node(
+            "wireguard",
+            json!({
+                "server": "5.6.7.8", "port": 51820,
+                "ip": "172.16.0.2/32",
+                "private-key": "EFlemF/JAgdqTmKVb/1W/yv9WnwuzhdqLfDHUUNC11w=",
+                "public-key": "TepNujm+9RJYXvQTB3CGDCnSccm05k6p/NmaHhj1C2c=",
+            }),
+        );
+        let bad_node = node("trojan", json!({ "server": "t.example.com", "port": 443 }));
+
+        let SingBoxProbeBatchPlan {
+            config,
+            active,
+            immediate,
+        } = build_sing_box_probe_config(vec![bad_node, wg_bare, wg_cidr], &[19001, 19002, 19003])
+            .expect("probe config");
+
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].1, 19002);
+        assert_eq!(active[1].1, 19003);
+
+        let endpoints = config["endpoints"].as_array().expect("endpoints");
+        let outbounds = config["outbounds"].as_array().expect("outbounds");
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0]["address"], json!(["10.0.0.1/32"]));
+        assert_eq!(endpoints[1]["address"], json!(["172.16.0.2/32"]));
+        // outbounds[] 里不应出现与 endpoints[] 冲突的 probe-out-N tag
+        let outbound_tags: std::collections::HashSet<_> = outbounds
+            .iter()
+            .filter_map(|o| o.get("tag").and_then(Value::as_str))
+            .collect();
+        for ep in endpoints {
+            let tag = ep["tag"].as_str().expect("endpoint tag");
+            assert!(
+                !outbound_tags.contains(tag),
+                "endpoint tag {tag} 不应出现在 outbounds[] 中"
+            );
+        }
+
+        let Some(binary) = find_kernel_executable(KernelKind::SingBox) else {
+            return;
+        };
+        let directory =
+            std::env::temp_dir().join(format!("vproxy-sing-box-probe-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let output = Command::new(&binary)
+            .arg("check")
+            .arg("-c")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let detail = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(directory);
+        assert!(output.status.success(), "sing-box check failed: {detail}");
     }
 
     #[tokio::test]

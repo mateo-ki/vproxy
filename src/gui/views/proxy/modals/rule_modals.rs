@@ -29,7 +29,7 @@ impl VpnApp {
             .id(egui::Id::new("vproxy:rule-import"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Tooltip)
-            .default_width(680.0)
+            .default_width(theme::MODAL_W_LG)
             .collapsible(false)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -63,7 +63,7 @@ impl VpnApp {
                         egui::Button::new(
                             RichText::new("?")
                                 .strong()
-                                .size(12.5)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::accent()),
                         )
                         .min_size(Vec2::new(22.0, 22.0))
@@ -353,8 +353,11 @@ fn ui_rule_import_help_body(ui: &mut Ui, scroll_height: f32) -> RuleHelpMsg {
                 Frame::NONE
                     .fill(theme::page_bg())
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::symmetric(13, 11))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                    .inner_margin(Margin::symmetric(
+                        theme::PAD_SUBCARD_X,
+                        theme::PAD_SUBCARD_Y,
+                    ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -380,8 +383,11 @@ fn ui_rule_import_help_body(ui: &mut Ui, scroll_height: f32) -> RuleHelpMsg {
                         Frame::NONE
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border()))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_COMPACT_X,
+                                theme::PAD_SUBCARD_Y - 2,
+                            ))
                             .show(ui, |ui| {
                                 for line in example.body.lines() {
                                     ui.label(

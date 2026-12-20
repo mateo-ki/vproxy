@@ -29,7 +29,7 @@ fn render_disclaimer_lines(ui: &mut Ui) {
         ui.add(
             egui::Label::new(
                 RichText::new(*line)
-                    .size(11.5)
+                    .size(theme::TEXT_CAPTION)
                     .color(theme::text_secondary()),
             )
             .wrap(),
@@ -116,7 +116,7 @@ impl VpnApp {
                                     ui.label(
                                         RichText::new("VProxy")
                                             .strong()
-                                            .size(20.0)
+                                            .size(theme::TEXT_HERO)
                                             .color(theme::text_primary()),
                                     );
                                     ui.add_space(4.0);
@@ -125,13 +125,15 @@ impl VpnApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(&ver_text)
-                                                    .size(11.5)
+                                                    .size(theme::TEXT_CAPTION)
                                                     .strong()
                                                     .color(theme::accent_strong()),
                                             )
                                             .fill(theme::accent_bg())
                                             .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(10))
+                                            .corner_radius(CornerRadius::same(
+                                                theme::RADIUS_SUBCARD,
+                                            ))
                                             .min_size(Vec2::new(0.0, 22.0)),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -151,7 +153,7 @@ impl VpnApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(TAGLINE)
-                                            .size(12.0)
+                                            .size(theme::TEXT_CAPTION)
                                             .color(theme::text_secondary()),
                                     )
                                     .truncate(),
@@ -240,7 +242,7 @@ impl VpnApp {
         ui.label(
             RichText::new(tr_title)
                 .strong()
-                .size(13.0)
+                .size(theme::TEXT_SUBHEAD)
                 .color(theme::text_primary()),
         );
 
@@ -250,7 +252,7 @@ impl VpnApp {
             .stroke(theme::card_stroke())
             .shadow(theme::card_shadow())
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(16, 12))
+            .inner_margin(Margin::symmetric(theme::PAD_CARD, theme::PAD_PANEL_Y))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -324,14 +326,21 @@ impl VpnApp {
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(title).strong().size(16.0).color(title_color));
+                            ui.label(
+                                RichText::new(title)
+                                    .strong()
+                                    .size(theme::TEXT_SECTION)
+                                    .color(title_color),
+                            );
                             if self.app_release.as_ref().is_some_and(|i| i.prerelease) {
                                 status_badge(ui, self.tr("预发版"), theme::warning());
                             }
                         });
                         ui.add(
                             egui::Label::new(
-                                RichText::new(subtitle).size(11.5).color(theme::muted()),
+                                RichText::new(subtitle)
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(theme::muted()),
                             )
                             .truncate(),
                         );
@@ -430,8 +439,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::success_bg())
                             .stroke(Stroke::new(1.0, theme::success().gamma_multiply(0.45)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_SUBCARD_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -441,7 +453,7 @@ impl VpnApp {
                                         RichText::new(format!(
                                             "安装包 {ready_tag} 已完成下载与校验"
                                         ))
-                                        .size(12.5)
+                                        .size(theme::TEXT_BODY)
                                         .strong()
                                         .color(theme::text_primary()),
                                     );
@@ -607,8 +619,11 @@ impl VpnApp {
                                 theme::border_subtle()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 7));
+                        .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                        .inner_margin(Margin::symmetric(
+                            theme::PAD_COMPACT_X,
+                            theme::PAD_COMPACT_Y,
+                        ));
 
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -618,7 +633,7 @@ impl VpnApp {
                                     ui.label(
                                         RichText::new(&item.tag)
                                             .strong()
-                                            .size(13.0)
+                                            .size(theme::TEXT_BODY)
                                             .color(theme::text_primary()),
                                     );
                                     if item.is_current {
@@ -644,7 +659,7 @@ impl VpnApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(meta.join(" · "))
-                                                .size(11.0)
+                                                .size(theme::TEXT_CAPTION)
                                                 .color(theme::muted()),
                                         )
                                         .truncate(),
@@ -689,7 +704,7 @@ impl VpnApp {
                                 } else {
                                     ui.label(
                                         RichText::new("无本机包")
-                                            .size(11.0)
+                                            .size(theme::TEXT_CAPTION)
                                             .color(theme::muted()),
                                     );
                                 }
@@ -782,14 +797,14 @@ impl VpnApp {
     fn ui_app_update_progress(&self, ui: &mut Ui, progress: &AppUpdateProgress) {
         ui.label(
             RichText::new(format!("{} · {}", progress.stage.label(), progress.message))
-                .size(11.5)
+                .size(theme::TEXT_CAPTION)
                 .color(theme::text_secondary()),
         );
         ui.add_space(4.0);
         if matches!(progress.stage, AppUpdateStage::Downloading) {
             ui.add(
                 ProgressBar::new(progress.fraction())
-                    .desired_width(ui.available_width().min(480.0))
+                    .desired_width(ui.available_width().min(theme::MODAL_W_MD))
                     .text(""),
             );
             ui.add_space(2.0);
@@ -800,7 +815,7 @@ impl VpnApp {
                     format_bytes(progress.total),
                     crate::gui::widgets::format_speed(progress.rate())
                 ))
-                .size(11.0)
+                .size(theme::TEXT_CAPTION)
                 .color(theme::muted()),
             );
         }
@@ -929,6 +944,10 @@ impl VpnApp {
                     "内核已停止，安装向导已启动：{}（本程序马上会被关闭并由向导带回）",
                     path.display()
                 )),
+                Ok(app_update::Handoff::MacDmgOpened) => Ok(format!(
+                    "内核已停止并已打开新版镜像：{} —— 请在访达中将 VProxy.app 拖入「应用程序」替换更新",
+                    path.display()
+                )),
                 Ok(app_update::Handoff::ManualInstall { command }) => {
                     Ok(format!("内核已停止，包已就位，请执行：{command}"))
                 }
@@ -992,7 +1011,7 @@ impl VpnApp {
 
         let is_latest = tag.contains("最新");
         let tag_display = tag.split_whitespace().next().unwrap_or(tag.as_str());
-        const MODAL_WIDTH: f32 = 480.0;
+        const MODAL_WIDTH: f32 = theme::MODAL_W_MD;
 
         egui::Window::new("vproxy:release-notes-modal-v5")
             .id(egui::Id::new("vproxy:release-notes-modal-v5"))
@@ -1007,11 +1026,11 @@ impl VpnApp {
                 Frame::NONE
                     .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(16, 14)),
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                    .inner_margin(Margin::same(theme::PAD_MODAL)),
             )
             .show(ctx, |ui| {
-                let inner_w = MODAL_WIDTH - 32.0;
+                let inner_w = MODAL_WIDTH - f32::from(theme::PAD_MODAL) * 2.0;
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
 
@@ -1024,7 +1043,7 @@ impl VpnApp {
                         ui.label(
                             RichText::new("版本说明")
                                 .strong()
-                                .size(14.0)
+                                .size(theme::TEXT_SECTION)
                                 .color(theme::text_primary()),
                         );
                         ui.add_space(6.0);
@@ -1058,8 +1077,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::sidebar())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_SUBCARD_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 crate::gui::widgets::render_markdown(ui, notes);
                             });
@@ -1169,7 +1191,7 @@ fn path_row(ui: &mut Ui, label: &str, value: &str) -> PathRowAction {
     const ACTIONS_W: f32 = BTN_W * 2.0 + BTN_GAP;
     const GAP: f32 = 8.0;
     const ROW_H: f32 = 30.0;
-    const VALUE_SIZE: f32 = 11.5;
+    const VALUE_SIZE: f32 = theme::TEXT_CAPTION;
 
     let row = egui::Rect::from_min_max(
         egui::pos2(ui.max_rect().left(), ui.cursor().top()),
@@ -1192,7 +1214,11 @@ fn path_row(ui: &mut Ui, label: &str, value: &str) -> PathRowAction {
             )),
         |ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new(label).size(12.5).color(theme::text_primary()));
+            ui.label(
+                RichText::new(label)
+                    .size(theme::TEXT_BODY)
+                    .color(theme::text_primary()),
+            );
         },
     );
 
@@ -1290,7 +1316,7 @@ fn kv_row(ui: &mut Ui, label: &str, value: &str, action: Option<&str>) -> bool {
     const ACTION_W: f32 = 52.0;
     const GAP: f32 = 8.0;
     const ROW_H: f32 = 26.0;
-    const VALUE_SIZE: f32 = 11.5;
+    const VALUE_SIZE: f32 = theme::TEXT_CAPTION;
 
     let row = egui::Rect::from_min_max(
         egui::pos2(ui.max_rect().left(), ui.cursor().top()),

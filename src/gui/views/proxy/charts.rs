@@ -143,7 +143,12 @@ fn dash_pill(ui: &mut Ui, text: &str, bg_color: Color32, text_color: Color32) ->
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(text_color));
+            ui.label(
+                RichText::new(text)
+                    .size(theme::TEXT_MICRO)
+                    .strong()
+                    .color(text_color),
+            );
         });
     // 胶囊整体可点击：交互 id 以左上角位置为种子——
     // 位置天然唯一且跨帧稳定，不会产生 egui"first/second use of widget id"重复告警
@@ -231,8 +236,8 @@ fn dash_svc_card(
     let dot_center = egui::pos2(inner_rect.left() + 3.0, inner_rect.center().y);
     painter.circle_filled(dot_center, 3.0, dot_color);
 
-    let name_font = egui::FontId::proportional(11.0);
-    let status_font = egui::FontId::proportional(10.0);
+    let name_font = egui::FontId::proportional(theme::TEXT_CAPTION);
+    let status_font = egui::FontId::proportional(theme::TEXT_MICRO);
     // 可选图标（检测项标识）：画在状态点右侧、名称左侧
     let name_x = if let Some(icon) = icon {
         let icon_rect = Rect::from_min_size(
@@ -906,6 +911,7 @@ impl VpnApp {
         is_starting: bool,
         prepared: bool,
     ) {
+        let total_w = total_w.max(480.0);
         let gap = 8.0_f32;
         let is_compact = true;
         let row1_h = 216.0_f32;
@@ -1164,7 +1170,7 @@ impl VpnApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new("调度方式")
-                                .size(15.5)
+                                .size(theme::TEXT_SECTION)
                                 .strong()
                                 .color(theme::text_primary()),
                         );
@@ -1174,7 +1180,7 @@ impl VpnApp {
                                 group.name,
                                 if is_selector { "手动选择" } else { "自动调度" }
                             ))
-                            .size(10.5)
+                            .size(theme::TEXT_MICRO)
                             .color(theme::muted()),
                         );
                     });
@@ -1255,7 +1261,7 @@ impl VpnApp {
                         ui.add_space(16.0);
                         ui.label(
                             RichText::new(format!("当前出口 · {current_display}"))
-                                .size(11.5)
+                                .size(theme::TEXT_CAPTION)
                                 .strong()
                                 .color(theme::accent_strong()),
                         );
@@ -1272,8 +1278,8 @@ impl VpnApp {
                         Frame::NONE
                             .fill(apple_sub_bg())
                             .stroke(Stroke::new(1.0_f32, apple_stroke2()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(3, 3))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::same(3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1286,11 +1292,14 @@ impl VpnApp {
                                             (Color32::TRANSPARENT, Stroke::NONE, theme::text_secondary())
                                         };
                                         let btn = egui::Button::new(
-                                            RichText::new(mode).size(11.5).strong().color(text_color),
+                                            RichText::new(mode)
+                                                .size(theme::TEXT_CAPTION)
+                                                .strong()
+                                                .color(text_color),
                                         )
                                         .fill(fill)
                                         .stroke(stroke)
-                                        .corner_radius(CornerRadius::same(8))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
                                         .min_size(Vec2::new(bw, 28.0));
                                         if ui.add(btn).clicked() {
                                             clicked_mode = Some(mode);
@@ -1468,26 +1477,45 @@ impl VpnApp {
                                 )
                             };
                             let btn = egui::Button::new(
-                                RichText::new(label).size(9.5).strong().color(text_color),
+                                RichText::new(label)
+                                    .size(theme::TEXT_MICRO)
+                                    .strong()
+                                    .color(text_color),
                             )
                             .fill(fill)
                             .stroke(stroke)
-                            .corner_radius(CornerRadius::same(10));
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD));
                             if ui.add(btn).clicked() && !is_sel {
                                 self.group_drawer_region = code.to_string();
                             }
                         }
                     });
                     ui.add_space(4.0);
-                    let candidate_pool: Vec<crate::models::NodeSummary> = if self.proxy_nodes.is_empty() {
-                        self.nodes.clone()
-                    } else {
-                        let mut list = self.proxy_nodes.clone();
-                        let mut names: std::collections::HashSet<_> = list.iter().map(|n| n.name.clone()).collect();
-                        for n in &self.nodes {
-                            if !names.contains(&n.name) && group.members.iter().any(|m| m == &n.name) {
+                    let candidate_pool: Vec<crate::models::NodeSummary> = {
+                        let mut list = Vec::new();
+                        let mut seen_ids = std::collections::HashSet::new();
+                        let mut names = std::collections::HashSet::new();
+                        let source_iter: &[crate::models::NodeSummary] =
+                            if self.proxy_nodes.is_empty() {
+                                &self.nodes
+                            } else {
+                                &self.proxy_nodes
+                            };
+                        for n in source_iter {
+                            if seen_ids.insert(n.id.clone()) {
                                 names.insert(n.name.clone());
                                 list.push(n.clone());
+                            }
+                        }
+                        if !self.proxy_nodes.is_empty() {
+                            for n in &self.nodes {
+                                if seen_ids.insert(n.id.clone())
+                                    && !names.contains(&n.name)
+                                    && group.members.iter().any(|m| m == &n.name)
+                                {
+                                    names.insert(n.name.clone());
+                                    list.push(n.clone());
+                                }
                             }
                         }
                         list
@@ -1529,9 +1557,9 @@ impl VpnApp {
                         };
                         egui::ComboBox::from_id_salt(("group_drawer_source", group.name.clone()))
                             .selected_text(
-                                RichText::new(source_label).size(10.5),
+                                RichText::new(source_label).size(theme::TEXT_MICRO),
                             )
-                            .width(120.0)
+                            .width(theme::INPUT_W_SM)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.group_drawer_source,
@@ -1549,7 +1577,7 @@ impl VpnApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.group_drawer_filter)
                                 .hint_text("筛选节点")
-                                .desired_width(140.0),
+                                .desired_width(theme::INPUT_W_SM),
                         );
                         let filter = self.group_drawer_filter.trim().to_lowercase();
                         let region_key = &self.group_drawer_region;
@@ -1573,7 +1601,7 @@ impl VpnApp {
                         };
                         ui.label(
                             RichText::new(count_text)
-                                .size(10.0)
+                                .size(theme::TEXT_MICRO)
                                 .color(theme::muted()),
                         );
                         // 测试当前筛选命中的节点（复用测速管线，进度与取消共用主界面）
@@ -1595,7 +1623,7 @@ impl VpnApp {
                         let can_test = !self.speedtest_busy && test_count > 0;
                         let test_btn = egui::Button::new(
                             RichText::new(format!("⚡ 测试({test_count})"))
-                                .size(10.5)
+                                .size(theme::TEXT_MICRO)
                                 .strong()
                                 .color(if can_test {
                                     theme::accent_strong()
@@ -1616,7 +1644,7 @@ impl VpnApp {
                                 theme::border_subtle()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(10));
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD));
                         if ui
                             .add_enabled(can_test, test_btn)
                             .on_hover_text(
@@ -1669,10 +1697,16 @@ impl VpnApp {
                                 return;
                             }
                             let cols = if ui.available_width() >= 380.0 { 2 } else { 1 };
-                            let focused_id = self.focused_node_id.clone();
                             let switching_id = self.switching_node_id.clone();
                             let selected_id = self.selected_proxy_node_id.clone();
                             let is_busy = self.busy || self.proxy_busy;
+                            let active_node_id = resolve_unique_active_node_id(
+                                nodes.iter(),
+                                proxy_up,
+                                group.now.as_deref(),
+                                (current_display != "—").then_some(current_display.as_str()),
+                                selected_id.as_deref(),
+                            );
 
                             let mut clicked_node: Option<crate::models::NodeSummary> = None;
                             let mut force_manual = false;
@@ -1685,17 +1719,10 @@ impl VpnApp {
                                     ui.columns(cols, |column_uis| {
                                     for (k, node) in pair.iter().enumerate() {
                                         let column_ui = &mut column_uis[k];
-                                        let is_active = if proxy_up {
-                                            if let Some(ref now) = group.now {
-                                                now == &node.name
-                                            } else {
-                                                current_display == node.name
-                                                    || (group.name == "全部" && selected_id.as_deref() == Some(&node.id))
-                                            }
-                                        } else {
-                                            selected_id.as_deref() == Some(&node.id)
-                                        };
-                                        let is_focused = focused_id.as_deref() == Some(node.id.as_str());
+                                        let is_active =
+                                            active_node_id.as_deref() == Some(node.id.as_str());
+                                        // 策略组抽屉内不展示第二张「focused」高亮框，避免与当前活动出口卡片同时亮蓝框造成“选了一个节点却选中两张卡片”的错觉。
+                                        let is_focused = false;
                                         let is_switching = switching_id.as_deref() == Some(&node.id);
 
                                         let source_name = self.source_name_for_id(node.source_id.as_deref());
@@ -1712,11 +1739,11 @@ impl VpnApp {
                                             tip.push_str("\n当前活动出口（右键管理）");
                                         } else if group.name != "全部" && group.name != "all" && group.name != "PROXY" {
                                             tip.push_str(&format!(
-                                                "\n左键点击选择，右键设为「{}」活动出口（双击亦可）",
+                                                "\n双击或右键设为「{}」活动出口",
                                                 group.name
                                             ));
                                         } else {
-                                            tip.push_str("\n左键点击选择，右键设为活动节点（双击亦可）");
+                                            tip.push_str("\n双击或右键设为活动节点");
                                         }
 
                                         let resp = crate::gui::widgets::node_card::compact_node_card(
@@ -1817,6 +1844,7 @@ impl VpnApp {
                         }
 
                             if let Some(node) = clicked_node {
+                                self.focused_node_id = Some(node.id.clone());
                                 if force_manual {
                                     self.group_scheduling
                                         .insert(group.name.clone(), "手动指定".to_string());
@@ -2055,11 +2083,15 @@ impl VpnApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new(title)
-                                .size(15.5)
+                                .size(theme::TEXT_SECTION)
                                 .strong()
                                 .color(theme::text_primary()),
                         );
-                        ui.label(RichText::new(subtitle).size(10.5).color(theme::muted()));
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(theme::TEXT_MICRO)
+                                .color(theme::muted()),
+                        );
                     });
                 });
 
@@ -2184,7 +2216,7 @@ impl VpnApp {
                     let status_lbl_resp = ui.add(
                         egui::Label::new(
                             RichText::new(state_text)
-                                .size(12.5)
+                                .size(theme::TEXT_BODY)
                                 .strong()
                                 .color(state_color),
                         )
@@ -2388,20 +2420,27 @@ impl VpnApp {
                             // 区域国旗方块与 IP / 节点名称之间留出间距
                             ui.add_space(8.0);
 
-                            // 国家标签右侧展示原节点服务器 IP / 地址（不展示出口落地 IP），未选节点显示未连接
-                            let display_title = if let Some(node) = selected_node {
-                                node.server.clone()
-                            } else if let Some(ip) = node_ip.as_ref() {
-                                ip.clone()
-                            } else if let Some(ref name) = self.selected_proxy_node_name {
-                                self.proxy_nodes.iter().chain(self.nodes.iter()).find(|n| &n.name == name).map(|n| n.server.clone()).unwrap_or_else(|| "127.0.0.1".into())
+                            // 国家标签右侧展示当前节点名称（限定宽度与单行省略，悬停展示完整节点名与服务器信息），未选节点显示未连接
+                            let raw_title = dash_status_card_title(
+                                selected_node.as_ref(),
+                                self.selected_proxy_node_name.as_deref(),
+                                node_ip.as_deref(),
+                            );
+                            let title_size = if is_compact {
+                                theme::TEXT_PAGE_TITLE
                             } else {
-                                "未连接".into()
+                                theme::TEXT_HERO
                             };
-                            let title_size = if is_compact { 17.0 } else { 20.0 };
-                            let ip_label = ui.add(
+                            let max_title_w = (ui.available_width() - 4.0).clamp(60.0, 280.0);
+                            let shown_title = crate::gui::widgets::ellipsize(
+                                ui,
+                                &raw_title,
+                                max_title_w,
+                                egui::FontId::proportional(title_size),
+                            );
+                            let title_label = ui.add(
                                 egui::Label::new(
-                                    RichText::new(&display_title)
+                                    RichText::new(&shown_title)
                                         .strong()
                                         .size(title_size)
                                         .color(theme::text_primary()),
@@ -2410,13 +2449,15 @@ impl VpnApp {
                             );
                             if let Some(node) = selected_node {
                                 let mut tip = format!(
-                                    "节点服务器: {}:{}\n节点: {}",
-                                    node.server, node.port, node.name
+                                    "节点: {}\n节点服务器: {}:{}",
+                                    node.name, node.server, node.port
                                 );
                                 if let Some(ip) = node_ip.as_deref().filter(|ip| *ip != node.server) {
                                     tip.push_str(&format!("\n解析 IP: {ip}"));
                                 }
-                                ip_label.on_hover_text(tip);
+                                title_label.on_hover_text(tip);
+                            } else if shown_title != raw_title {
+                                title_label.on_hover_text(raw_title);
                             }
                         });
 
@@ -2518,8 +2559,17 @@ impl VpnApp {
                             // 1. 运行时长
                             let uptime_str = self.uptime_label();
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("运行时长").size(10.5).color(theme::muted()));
-                                ui.label(RichText::new(uptime_str).size(13.0).strong().color(theme::text_primary()));
+                                ui.label(
+                                    RichText::new("运行时长")
+                                        .size(theme::TEXT_MICRO)
+                                        .color(theme::muted()),
+                                );
+                                ui.label(
+                                    RichText::new(uptime_str)
+                                        .size(theme::TEXT_BODY)
+                                        .strong()
+                                        .color(theme::text_primary()),
+                                );
                             });
 
                             // 2. 组织
@@ -2528,12 +2578,16 @@ impl VpnApp {
                                 .filter(|org| !org.is_empty())
                                 .unwrap_or("未知");
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("组织").size(10.5).color(theme::muted()));
+                                ui.label(
+                                    RichText::new("组织")
+                                        .size(theme::TEXT_MICRO)
+                                        .color(theme::muted()),
+                                );
                                 ui.add_sized(
                                     [if is_compact { 62.0 } else { 80.0 }, 16.0],
                                     egui::Label::new(
                                         RichText::new(org_str)
-                                            .size(13.0)
+                                            .size(theme::TEXT_BODY)
                                             .strong()
                                             .color(theme::text_primary()),
                                     )
@@ -2548,8 +2602,17 @@ impl VpnApp {
                                 .map(str::to_uppercase)
                                 .unwrap_or_else(|| "—".into());
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("协议").size(10.5).color(theme::muted()));
-                                ui.label(RichText::new(proto_str).size(13.0).strong().color(theme::text_primary()));
+                                ui.label(
+                                    RichText::new("协议")
+                                        .size(theme::TEXT_MICRO)
+                                        .color(theme::muted()),
+                                );
+                                ui.label(
+                                    RichText::new(proto_str)
+                                        .size(theme::TEXT_BODY)
+                                        .strong()
+                                        .color(theme::text_primary()),
+                                );
                             });
                         });
                     });
@@ -2652,7 +2715,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("实时流量")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -2683,7 +2746,7 @@ impl VpnApp {
                                 dash_dot(ui, color);
                                 ui.label(
                                     RichText::new(label)
-                                        .size(11.5)
+                                        .size(theme::TEXT_CAPTION)
                                         .color(theme::text_secondary()),
                                 );
                             });
@@ -2692,7 +2755,7 @@ impl VpnApp {
                                 egui::Label::new(
                                     RichText::new(format_speed(rate))
                                         .strong()
-                                        .size(17.5)
+                                        .size(theme::TEXT_PAGE_TITLE)
                                         .color(theme::text_primary()),
                                 )
                                 .truncate(),
@@ -2701,7 +2764,7 @@ impl VpnApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("累计 {}", format_bytes(total)))
-                                        .size(10.5)
+                                        .size(theme::TEXT_MICRO)
                                         .color(theme::muted()),
                                 )
                                 .truncate(),
@@ -2709,7 +2772,9 @@ impl VpnApp {
                             ui.add_space(2.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(peak).size(10.0).color(theme::muted()),
+                                    RichText::new(peak)
+                                        .size(theme::TEXT_MICRO)
+                                        .color(theme::muted()),
                                 )
                                 .truncate(),
                             );
@@ -2793,7 +2858,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("流量排行")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -2830,7 +2895,7 @@ impl VpnApp {
                                 } else {
                                     "暂无域名流量记录\n启动代理后显示域名 Top 排行"
                                 })
-                                .size(11.0)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::muted()),
                             );
                         });
@@ -2881,13 +2946,13 @@ impl VpnApp {
                         } else {
                             theme::text_secondary()
                         };
-                        let val_font = egui::FontId::proportional(10.5);
+                        let val_font = egui::FontId::proportional(theme::TEXT_MICRO);
                         let val_galley = painter.layout_no_wrap(val_text, val_font, val_color);
                         let val_w = val_galley.rect.width();
 
                         let name_x = rect.left() + 12.0;
                         let name_max_w = (rect.right() - name_x - val_w - 8.0).max(24.0);
-                        let name_font = egui::FontId::proportional(11.5);
+                        let name_font = egui::FontId::proportional(theme::TEXT_CAPTION);
                         let name_txt =
                             svc_truncate(painter, &row.label, name_font.clone(), name_max_w);
                         let name_galley =
@@ -2966,7 +3031,7 @@ impl VpnApp {
                         RichText::new(format!(
                             "{active_conns} 活跃 · 共 {total_entries} {kind_name}"
                         ))
-                        .size(10.0)
+                        .size(theme::TEXT_MICRO)
                         .color(theme::muted()),
                     )
                     .truncate(),
@@ -3085,13 +3150,18 @@ impl VpnApp {
                                 let port = self.proxy_status.mixed_port;
                                 if running {
                                     if new_state {
-                                        let _ = crate::system_proxy::terminal::enable(port);
-                                        self.status = format!(
-                                            "终端代理已即时开启 (端口 {port})，已自动同步 Git 代理"
-                                        );
+                                        self.status = match crate::system_proxy::terminal::enable(port) {
+                                            Ok(_) => format!(
+                                                "终端代理已即时开启 (端口 {port})，已自动同步 Git 代理"
+                                            ),
+                                            Err(err) => format!("终端代理启用失败: {err}"),
+                                        };
                                     } else {
-                                        let _ = crate::system_proxy::terminal::disable();
-                                        self.status = "终端代理已即时关闭，已还原 Git 代理".into();
+                                        self.status = match crate::system_proxy::terminal::disable()
+                                        {
+                                            Ok(_) => "终端代理已即时关闭，已还原 Git 代理".into(),
+                                            Err(err) => format!("终端代理关闭失败: {err}"),
+                                        };
                                     }
                                 }
                             }
@@ -3285,7 +3355,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("服务状态")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -3296,7 +3366,7 @@ impl VpnApp {
                             !is_running,
                             egui::Button::new(
                                 RichText::new(refresh_label)
-                                    .size(10.5)
+                                    .size(theme::TEXT_MICRO)
                                     .color(if is_running { theme::accent() } else { theme::muted() }),
                             )
                             .frame(false),
@@ -3430,7 +3500,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("分流规则")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -3473,13 +3543,13 @@ impl VpnApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("暂无命中记录")
-                                .size(11.0)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::text_secondary()),
                         );
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new("产生分流后将在此实时显示规则命中")
-                                .size(9.5)
+                                .size(theme::TEXT_MICRO)
                                 .color(theme::muted()),
                         );
                     });
@@ -3533,7 +3603,7 @@ impl VpnApp {
                                 [rule_w, 18.0],
                                 egui::Label::new(
                                     RichText::new(*rule)
-                                        .size(10.5)
+                                        .size(theme::TEXT_MICRO)
                                         .strong()
                                         .color(theme::text_primary()),
                                 )
@@ -3544,7 +3614,7 @@ impl VpnApp {
                                 |ui| {
                                     ui.label(
                                         RichText::new(Self::format_hits(*count))
-                                            .size(9.5)
+                                            .size(theme::TEXT_MICRO)
                                             .color(theme::muted()),
                                     );
                                     ui.add_space(3.0);
@@ -3600,7 +3670,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("链式代理")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(if supports_chain { theme::text_secondary() } else { theme::muted() }),
                     );
@@ -3608,7 +3678,7 @@ impl VpnApp {
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new("内核不支持")
-                                .size(11.0)
+                                .size(theme::TEXT_MICRO)
                                 .color(theme::muted()),
                         )
                         .on_hover_text(format!(
@@ -3622,14 +3692,14 @@ impl VpnApp {
                         if is_chain_ready {
                             ui.label(
                                 RichText::new("生效中")
-                                    .size(11.0)
+                                    .size(theme::TEXT_MICRO)
                                     .color(apple_blue()),
                             )
                             .on_hover_text("前置中继 ➔ 后置出口双跳节点已就绪，链式加密转发中");
                         } else {
                             ui.label(
                                 RichText::new("待选节点")
-                                    .size(11.0)
+                                    .size(theme::TEXT_MICRO)
                                     .color(theme::warning()),
                             )
                             .on_hover_text("链式代理需选定两个不同的前置与后置节点；当前已安全自动降级为常规代理，选齐后自动恢复链式转发");
@@ -3689,7 +3759,7 @@ impl VpnApp {
                         let mut lbl_resp = ui.add(
                             egui::Label::new(
                                 RichText::new("前置:")
-                                    .size(10.5)
+                                    .size(theme::TEXT_MICRO)
                                     .strong()
                                     .color(if !supports_chain {
                                         theme::muted().gamma_multiply(0.6)
@@ -3713,7 +3783,7 @@ impl VpnApp {
                         let btn_w = (ui.available_width() - clear_btn_w - ui.spacing().item_spacing.x).max(20.0);
                         let entry_btn = egui::Button::new(
                             RichText::new(clean_entry)
-                                .size(11.0)
+                                .size(theme::TEXT_MICRO)
                                 .color(if !supports_chain {
                                     theme::muted().gamma_multiply(0.6)
                                 } else if chain_on {
@@ -3739,7 +3809,7 @@ impl VpnApp {
                                 apple_stroke2()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                         .truncate()
                         .min_size(Vec2::new(btn_w, 26.0));
 
@@ -3816,7 +3886,7 @@ impl VpnApp {
                         let mut lbl_resp = ui.add(
                             egui::Label::new(
                                 RichText::new("后置:")
-                                    .size(10.5)
+                                    .size(theme::TEXT_MICRO)
                                     .strong()
                                     .color(if !supports_chain {
                                         theme::muted().gamma_multiply(0.6)
@@ -3840,7 +3910,7 @@ impl VpnApp {
                         let btn_w = (ui.available_width() - clear_btn_w - ui.spacing().item_spacing.x).max(20.0);
                         let exit_btn = egui::Button::new(
                             RichText::new(clean_exit)
-                                .size(11.0)
+                                .size(theme::TEXT_MICRO)
                                 .color(if !supports_chain {
                                     theme::muted().gamma_multiply(0.6)
                                 } else if chain_on {
@@ -3866,7 +3936,7 @@ impl VpnApp {
                                 apple_stroke2()
                             },
                         ))
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                         .truncate()
                         .min_size(Vec2::new(btn_w, 26.0));
 
@@ -3966,7 +4036,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("策略组")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -4065,7 +4135,7 @@ impl VpnApp {
                         if rendered == 0 {
                             ui.label(
                                 RichText::new("暂无策略组，启动内核或导入订阅后显示")
-                                    .size(10.5)
+                                    .size(theme::TEXT_MICRO)
                                     .color(theme::muted()),
                             );
                         }
@@ -4087,14 +4157,18 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("活动连接")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let resp = ui
-                            .link(RichText::new("详情 >").size(10.5).color(theme::muted()))
+                            .link(
+                                RichText::new("详情 >")
+                                    .size(theme::TEXT_MICRO)
+                                    .color(theme::muted()),
+                            )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("点击滑出活跃连接详细管理面板");
                         if resp.clicked() {
@@ -4109,13 +4183,13 @@ impl VpnApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("暂无活跃连接")
-                                .size(11.0)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::text_secondary()),
                         );
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new("代理产生网络请求后将在此处实时显示连接列表")
-                                .size(9.5)
+                                .size(theme::TEXT_MICRO)
                                 .color(theme::muted()),
                         );
                     });
@@ -4131,7 +4205,7 @@ impl VpnApp {
                                 let row_bg = apple_sub_bg();
                                 Frame::NONE
                                     .fill(row_bg)
-                                    .corner_radius(CornerRadius::same(5))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
                                     .inner_margin(Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
@@ -4151,12 +4225,14 @@ impl VpnApp {
                                             };
                                             Frame::NONE
                                                 .fill(proto_bg)
-                                                .corner_radius(CornerRadius::same(3))
+                                                .corner_radius(CornerRadius::same(
+                                                    theme::RADIUS_PILL,
+                                                ))
                                                 .inner_margin(Margin::symmetric(4, 1))
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(&c.network)
-                                                            .size(9.0)
+                                                            .size(theme::TEXT_MICRO)
                                                             .strong()
                                                             .color(proto_fg),
                                                     );
@@ -4174,12 +4250,12 @@ impl VpnApp {
                                                 ui,
                                                 title,
                                                 ui.available_width().max(40.0),
-                                                egui::FontId::proportional(10.5),
+                                                egui::FontId::proportional(theme::TEXT_MICRO),
                                             );
                                             let resp = ui
                                                 .add(egui::Label::new(
                                                     RichText::new(shown_title)
-                                                        .size(10.5)
+                                                        .size(theme::TEXT_MICRO)
                                                         .strong()
                                                         .color(theme::text_primary()),
                                                 ))
@@ -4196,13 +4272,15 @@ impl VpnApp {
                                             if !c.target.is_empty() {
                                                 Frame::NONE
                                                     .fill(apple_sub_bg())
-                                                    .corner_radius(CornerRadius::same(3))
+                                                    .corner_radius(CornerRadius::same(
+                                                        theme::RADIUS_PILL,
+                                                    ))
                                                     .inner_margin(Margin::symmetric(4, 1))
                                                     .show(ui, |ui| {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(&c.target)
-                                                                    .size(9.0)
+                                                                    .size(theme::TEXT_MICRO)
                                                                     .color(theme::muted()),
                                                             )
                                                             .truncate(),
@@ -4217,7 +4295,7 @@ impl VpnApp {
                                                     let total_bytes = c.upload + c.download;
                                                     ui.label(
                                                         RichText::new(format_bytes(total_bytes))
-                                                            .size(9.5)
+                                                            .size(theme::TEXT_MICRO)
                                                             .color(theme::muted()),
                                                     );
                                                 },
@@ -4244,7 +4322,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("软件性能")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -4252,7 +4330,7 @@ impl VpnApp {
                         let pid = std::process::id();
                         ui.label(
                             RichText::new(format!("PID: {pid}"))
-                                .size(10.0)
+                                .size(theme::TEXT_MICRO)
                                 .color(theme::muted()),
                         );
                     });
@@ -4334,7 +4412,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("内核性能")
-                            .size(12.5)
+                            .size(theme::TEXT_BODY)
                             .strong()
                             .color(theme::text_secondary()),
                     );
@@ -4574,6 +4652,29 @@ struct TopTrafficRow {
     active_conns: usize,
 }
 
+fn dash_status_card_title(
+    selected_node: Option<&crate::models::NodeSummary>,
+    selected_name: Option<&str>,
+    node_ip: Option<&str>,
+) -> String {
+    if let Some(node) = selected_node {
+        let cleaned = crate::gui::widgets::sanitize_node_name(&node.name);
+        if !cleaned.trim().is_empty() {
+            return cleaned;
+        }
+        if !node.server.trim().is_empty() {
+            return node.server.clone();
+        }
+    }
+    if let Some(name) = selected_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::gui::widgets::sanitize_node_name(name);
+    }
+    if let Some(ip) = node_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        return ip.to_string();
+    }
+    "未连接".to_string()
+}
+
 fn dash_mini_filter_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let fill = if selected {
         theme::accent_bg()
@@ -4593,10 +4694,10 @@ fn dash_mini_filter_pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Resp
     let inner = Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, stroke))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+        .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.0).color(fg));
+            ui.label(RichText::new(label).size(theme::TEXT_MICRO).color(fg));
         });
     let rect = inner.response.rect;
     let id = egui::Id::new(("dash_top_toggle", label, rect.left() as i32));
@@ -4647,6 +4748,40 @@ fn collect_top_traffic_rows(
     });
     rows.truncate(limit);
     (rows, active_conns, total_entries)
+}
+
+pub(crate) fn resolve_unique_active_node_id<'a>(
+    mut nodes: impl Iterator<Item = &'a crate::models::NodeSummary> + Clone,
+    running: bool,
+    group_now: Option<&str>,
+    fallback_name: Option<&str>,
+    selected_id: Option<&str>,
+) -> Option<String> {
+    if !running {
+        return selected_id.map(str::to_string);
+    }
+    if let Some(target_name) = group_now {
+        if let Some(sel) = selected_id {
+            if nodes.clone().any(|n| n.id == sel && n.name == target_name) {
+                return Some(sel.to_string());
+            }
+        }
+        if let Some(first) = nodes.clone().find(|n| n.name == target_name) {
+            return Some(first.id.clone());
+        }
+        return None;
+    }
+    if let Some(sel) = selected_id {
+        if nodes.clone().any(|n| n.id == sel) {
+            return Some(sel.to_string());
+        }
+    }
+    if let Some(name) = fallback_name {
+        if let Some(first) = nodes.find(|n| n.name == name) {
+            return Some(first.id.clone());
+        }
+    }
+    selected_id.map(str::to_string)
 }
 
 #[cfg(test)]
@@ -4773,5 +4908,124 @@ mod top_traffic_card_tests {
         );
         assert_eq!(mesh.vertices.len(), top_pts.len() * 2);
         assert_eq!(mesh.indices.len(), (top_pts.len() - 1) * 6);
+    }
+
+    #[test]
+    fn dash_status_card_title_prefers_node_name_over_server_and_caps_width() {
+        let node = crate::models::NodeSummary {
+            id: "n1".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "VIP | 香港-高速专线-超长节点名称用于验证截断宽度是否生效-01".into(),
+            server: "31.58.87.64".into(),
+            port: 443,
+            country: Some("HK".into()),
+            latency_ms: Some(42),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: chrono::Utc::now(),
+        };
+        let title = super::dash_status_card_title(Some(&node), None, Some("1.2.3.4"));
+        assert!(!title.contains("31.58.87.64"));
+        assert!(title.starts_with("香港-高速专线"));
+
+        assert_eq!(
+            super::dash_status_card_title(None, Some("自动优选 | 日本-02"), Some("1.2.3.4")),
+            "日本-02"
+        );
+        assert_eq!(super::dash_status_card_title(None, None, None), "未连接");
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(600.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut drawn_width = f32::INFINITY;
+        let _ = crate::gui::run_test_ui(&ctx, input, |ui| {
+            let max_w = 200.0;
+            let shown = crate::gui::widgets::ellipsize(
+                ui,
+                &title,
+                max_w,
+                egui::FontId::proportional(theme::TEXT_HERO),
+            );
+            assert!(shown.ends_with('…'));
+            let resp = ui.add(
+                egui::Label::new(
+                    RichText::new(shown)
+                        .strong()
+                        .size(theme::TEXT_HERO)
+                        .color(theme::text_primary()),
+                )
+                .truncate(),
+            );
+            drawn_width = resp.rect.width();
+        });
+        assert!(
+            drawn_width <= 202.0,
+            "截断后的节点名宽度不应超过限定宽度: {drawn_width}"
+        );
+    }
+
+    #[test]
+    fn unique_active_node_id_highlights_only_one_card_even_with_duplicate_names() {
+        let now = chrono::Utc::now();
+        let make = |id: &str, name: &str| crate::models::NodeSummary {
+            id: id.into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: name.into(),
+            server: "1.1.1.1".into(),
+            port: 443,
+            country: Some("HK".into()),
+            latency_ms: Some(120),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: now,
+        };
+        let nodes = [
+            make("id_1", "香港-01"),
+            make("id_2", "香港-01"),
+            make("id_3", "日本-02"),
+        ];
+
+        // 1. 内核返回 group.now="香港-01" 且全局选中 id_2 时，只高亮 id_2（绝不把 id_1 和 id_2 全高亮）
+        let picked = super::resolve_unique_active_node_id(
+            nodes.iter(),
+            true,
+            Some("香港-01"),
+            None,
+            Some("id_2"),
+        );
+        assert_eq!(picked.as_deref(), Some("id_2"));
+
+        // 2. group.now=None（如“全部”组）时，即使 display_name 匹配到其它同名卡片，仍优先精确锁定 selected_id
+        let picked_all = super::resolve_unique_active_node_id(
+            nodes.iter(),
+            true,
+            None,
+            Some("香港-01"),
+            Some("id_3"),
+        );
+        assert_eq!(picked_all.as_deref(), Some("id_3"));
+
+        // 3. 仅有名称命中且未选中该 ID 时，也只高亮首个匹配项
+        let picked_first = super::resolve_unique_active_node_id(
+            nodes.iter(),
+            true,
+            Some("香港-01"),
+            None,
+            Some("id_3"),
+        );
+        assert_eq!(picked_first.as_deref(), Some("id_1"));
     }
 }

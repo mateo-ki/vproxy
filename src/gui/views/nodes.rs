@@ -1,11 +1,13 @@
 use crate::gui::icons::{icon_label, Icon};
 use crate::gui::theme;
 use crate::gui::view_models::nodes_vm::{NodeCardAction, NodesViewModel};
-use crate::gui::widgets::{card_frame, compact_node_card, panel_frame, section_title, sort_label};
+use crate::gui::widgets::{
+    card_frame, compact_node_card, panel_frame, section_title, sort_label, toolbar_frame,
+};
 use crate::gui::VpnApp;
 use crate::speedtest::SpeedtestIntensity;
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Color32, CornerRadius, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 impl VpnApp {
@@ -44,139 +46,128 @@ impl VpnApp {
         let tr_dedup = crate::i18n::tr(lang, "🧹 物理去重 (同 IP:Port)");
 
         // 1. 顶部整合卡片：精简为「搜索+状态+主操作」与「四维筛选下拉」两行
-        const TOOLBAR_BTN_H: f32 = 27.0;
+        const TOOLBAR_BTN_H: f32 = theme::CONTROL_H;
         let mut page_changed = false;
-        Frame::NONE
-            .fill(theme::panel())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
+        toolbar_frame().show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+
+            // 第 1 行：搜索框 + 状态筛选（全部 / 仅看可用 / 未测速）+ 主操作菜单（批量测速 / 维护清理 / 导入导出）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
                 ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
 
-                // 第 1 行：搜索框 + 状态筛选（全部 / 仅看可用 / 未测速）+ 主操作菜单（批量测速 / 维护清理 / 导入导出）
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
-                    ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                self.render_nodes_search_input(ui, &mut filter_changed, tr_search_hint);
 
-                    self.render_nodes_search_input(ui, &mut filter_changed, tr_search_hint);
-
-                    let is_all_lat = (self.latency_filter.is_empty()
-                        || self.latency_filter == "all")
-                        && !self.only_available_nodes;
-                    let is_alive = self.only_available_nodes || self.latency_filter == "alive";
-                    let is_untested = self.latency_filter == "untested";
-                    for (active, label, next_state) in [
-                        (is_all_lat, "全部状态", ("all", false)),
+                let is_all_lat = (self.latency_filter.is_empty() || self.latency_filter == "all")
+                    && !self.only_available_nodes;
+                let is_alive = self.only_available_nodes || self.latency_filter == "alive";
+                let is_untested = self.latency_filter == "untested";
+                for (active, label, next_state) in [
+                    (is_all_lat, "全部状态", ("all", false)),
+                    (
+                        is_alive,
+                        tr_available_only,
+                        (if is_alive { "all" } else { "alive" }, !is_alive),
+                    ),
+                    (
+                        is_untested,
+                        tr_untested,
+                        (if is_untested { "all" } else { "untested" }, false),
+                    ),
+                ] {
+                    let (fill, stroke, text_col) = if active {
                         (
-                            is_alive,
-                            tr_available_only,
-                            (if is_alive { "all" } else { "alive" }, !is_alive),
-                        ),
+                            theme::accent_bg(),
+                            Stroke::new(1.0_f32, theme::accent()),
+                            theme::accent_strong(),
+                        )
+                    } else {
                         (
-                            is_untested,
-                            tr_untested,
-                            (if is_untested { "all" } else { "untested" }, false),
-                        ),
-                    ] {
-                        let (fill, stroke, text_col) = if active {
-                            (
-                                theme::accent_bg(),
-                                Stroke::new(1.0_f32, theme::accent()),
-                                theme::accent_strong(),
+                            theme::page_bg(),
+                            Stroke::new(1.0_f32, theme::border()),
+                            theme::text_secondary(),
+                        )
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label).small().strong().color(text_col),
                             )
-                        } else {
-                            (
-                                theme::page_bg(),
-                                Stroke::new(1.0_f32, theme::border()),
-                                theme::text_secondary(),
-                            )
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(label).small().strong().color(text_col),
-                                )
-                                .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            self.latency_filter = next_state.0.to_string();
-                            self.only_available_nodes = next_state.1;
-                            filter_changed = true;
-                        }
-                    }
-
-                    self.render_nodes_toolbar_actions(
-                        ui,
-                        &mut prune_stale,
-                        &mut physical_dedupe,
-                        &mut clean_names,
-                        &mut dedupe,
-                        &mut delete_dead,
-                        &mut delete_invalid,
-                        &mut clear_all,
-                        tr_import_export,
-                        tr_import_clip,
-                        tr_push_nodes,
-                        tr_export_sub,
-                        tr_export_clash,
-                        tr_export_vp,
-                        tr_export_uri,
-                        tr_export_json,
-                        tr_maintenance,
-                        tr_prune_stale,
-                        tr_dedup,
-                    );
-                });
-
-                ui.add_space(6.0);
-
-                // 第 2 行：协议 / 订阅源 / 地区 / 排序，统一用紧凑下拉框收口
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
-                    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-
-                    // 协议筛选下拉
-                    ui.label(
-                        RichText::new("协议:")
-                            .small()
-                            .strong()
-                            .color(theme::muted()),
-                    );
-                    let proto_items: Vec<(String, String)> = self
-                        .stats
-                        .as_ref()
-                        .map(|s| {
-                            s.protocol_stats
-                                .iter()
-                                .map(|p| {
-                                    (
-                                        p.protocol.clone(),
-                                        format!(
-                                            "{} ({})",
-                                            p.protocol.to_ascii_uppercase(),
-                                            p.count
-                                        ),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total_nodes_label = self
-                        .stats
-                        .as_ref()
-                        .map(|s| format!("全部协议 ({})", s.node_count))
-                        .unwrap_or_else(|| "全部协议".to_string());
-                    let selected_proto_label = if self.protocol_filter.is_empty()
-                        || self.protocol_filter == "all"
+                            .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
                     {
+                        self.latency_filter = next_state.0.to_string();
+                        self.only_available_nodes = next_state.1;
+                        filter_changed = true;
+                    }
+                }
+
+                self.render_nodes_toolbar_actions(
+                    ui,
+                    &mut prune_stale,
+                    &mut physical_dedupe,
+                    &mut clean_names,
+                    &mut dedupe,
+                    &mut delete_dead,
+                    &mut delete_invalid,
+                    &mut clear_all,
+                    tr_import_export,
+                    tr_import_clip,
+                    tr_push_nodes,
+                    tr_export_sub,
+                    tr_export_clash,
+                    tr_export_vp,
+                    tr_export_uri,
+                    tr_export_json,
+                    tr_maintenance,
+                    tr_prune_stale,
+                    tr_dedup,
+                );
+            });
+
+            ui.add_space(6.0);
+
+            // 第 2 行：协议 / 订阅源 / 地区 / 排序，统一用紧凑下拉框收口
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+
+                // 协议筛选下拉
+                ui.label(
+                    RichText::new("协议:")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                let proto_items: Vec<(String, String)> = self
+                    .stats
+                    .as_ref()
+                    .map(|s| {
+                        s.protocol_stats
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.protocol.clone(),
+                                    format!("{} ({})", p.protocol.to_ascii_uppercase(), p.count),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let total_nodes_label = self
+                    .stats
+                    .as_ref()
+                    .map(|s| format!("全部协议 ({})", s.node_count))
+                    .unwrap_or_else(|| "全部协议".to_string());
+                let selected_proto_label =
+                    if self.protocol_filter.is_empty() || self.protocol_filter == "all" {
                         total_nodes_label.clone()
                     } else {
                         proto_items
@@ -185,108 +176,108 @@ impl VpnApp {
                             .map(|(_, lbl)| lbl.clone())
                             .unwrap_or_else(|| self.protocol_filter.to_ascii_uppercase())
                     };
-                    show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
-                        egui::ComboBox::from_id_salt("node_protocol_filter")
-                            .selected_text(RichText::new(selected_proto_label).size(13.0))
-                            .show_ui(ui, |ui| {
-                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-                                let is_all = self.protocol_filter.is_empty()
-                                    || self.protocol_filter == "all";
-                                if ui.selectable_label(is_all, total_nodes_label).clicked()
-                                    && !is_all
-                                {
-                                    self.protocol_filter.clear();
+                show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
+                    egui::ComboBox::from_id_salt("node_protocol_filter")
+                        .selected_text(RichText::new(selected_proto_label).size(theme::TEXT_BODY))
+                        .show_ui(ui, |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                            let is_all =
+                                self.protocol_filter.is_empty() || self.protocol_filter == "all";
+                            if ui.selectable_label(is_all, total_nodes_label).clicked() && !is_all {
+                                self.protocol_filter.clear();
+                                filter_changed = true;
+                            }
+                            for (proto, lbl) in &proto_items {
+                                let active = self.protocol_filter.eq_ignore_ascii_case(proto);
+                                if ui.selectable_label(active, lbl).clicked() && !active {
+                                    self.protocol_filter = proto.clone();
                                     filter_changed = true;
                                 }
-                                for (proto, lbl) in &proto_items {
-                                    let active = self.protocol_filter.eq_ignore_ascii_case(proto);
-                                    if ui.selectable_label(active, lbl).clicked() && !active {
-                                        self.protocol_filter = proto.clone();
-                                        filter_changed = true;
-                                    }
-                                }
-                            });
-                    });
+                            }
+                        });
+                });
 
-                    // 订阅源筛选下拉
-                    self.render_nodes_source_combo(
-                        ui,
-                        &mut filter_changed,
-                        tr_sources_label,
-                        tr_all_sources,
-                        tr_source_search_hint,
-                    );
+                // 订阅源筛选下拉
+                self.render_nodes_source_combo(
+                    ui,
+                    &mut filter_changed,
+                    tr_sources_label,
+                    tr_all_sources,
+                    tr_source_search_hint,
+                );
 
-                    // 地区筛选下拉
-                    ui.label(
-                        RichText::new("地区:")
-                            .small()
-                            .strong()
-                            .color(theme::muted()),
-                    );
-                    let region_options = [
-                        ("all", "全部地区"),
-                        ("HK", "香港"),
-                        ("JP", "日本"),
-                        ("US", "美国"),
-                        ("SG", "新加坡"),
-                        ("TW", "台湾"),
-                        ("KR", "韩国"),
-                        ("OTHER", "其它"),
-                    ];
-                    let selected_region_label = region_options
-                        .iter()
-                        .find(|(val, _)| *val == self.region_filter)
-                        .map(|(_, lbl)| *lbl)
-                        .unwrap_or("全部地区");
-                    show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
-                        egui::ComboBox::from_id_salt("node_region_filter")
-                            .selected_text(RichText::new(selected_region_label).size(13.0))
-                            .show_ui(ui, |ui| {
-                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-                                for (val, lbl) in region_options {
-                                    let active = self.region_filter == val;
-                                    if ui.selectable_label(active, lbl).clicked() && !active {
-                                        self.region_filter = val.to_string();
-                                        filter_changed = true;
-                                    }
+                // 地区筛选下拉
+                ui.label(
+                    RichText::new("地区:")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                let region_options = [
+                    ("all", "全部地区"),
+                    ("HK", "香港"),
+                    ("JP", "日本"),
+                    ("US", "美国"),
+                    ("SG", "新加坡"),
+                    ("TW", "台湾"),
+                    ("KR", "韩国"),
+                    ("OTHER", "其它"),
+                ];
+                let selected_region_label = region_options
+                    .iter()
+                    .find(|(val, _)| *val == self.region_filter)
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or("全部地区");
+                show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
+                    egui::ComboBox::from_id_salt("node_region_filter")
+                        .selected_text(RichText::new(selected_region_label).size(theme::TEXT_BODY))
+                        .show_ui(ui, |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                            for (val, lbl) in region_options {
+                                let active = self.region_filter == val;
+                                if ui.selectable_label(active, lbl).clicked() && !active {
+                                    self.region_filter = val.to_string();
+                                    filter_changed = true;
                                 }
-                            });
-                    });
+                            }
+                        });
+                });
 
-                    // 排序下拉
-                    ui.label(
-                        RichText::new(tr_sort_label)
-                            .small()
-                            .strong()
-                            .color(theme::muted()),
-                    );
-                    show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
-                        egui::ComboBox::from_id_salt("sort_by")
-                            .selected_text(RichText::new(sort_label(&self.sort_by)).size(13.0))
-                            .show_ui(ui, |ui| {
-                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-                                let tr_lat = self.tr("延迟最低");
-                                let tr_spd = self.tr("下载速度");
-                                let tr_upd = self.tr("更新时间");
-                                let tr_nam = self.tr("节点名称");
-                                for (val, lbl) in [
-                                    ("latency", tr_lat),
-                                    ("download", tr_spd),
-                                    ("updated", tr_upd),
-                                    ("name", tr_nam),
-                                ] {
-                                    if ui
-                                        .selectable_value(&mut self.sort_by, val.into(), lbl)
-                                        .changed()
-                                    {
-                                        filter_changed = true;
-                                    }
+                // 排序下拉
+                ui.label(
+                    RichText::new(tr_sort_label)
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
+                    egui::ComboBox::from_id_salt("sort_by")
+                        .selected_text(
+                            RichText::new(sort_label(&self.sort_by)).size(theme::TEXT_BODY),
+                        )
+                        .show_ui(ui, |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                            let tr_lat = self.tr("延迟最低");
+                            let tr_spd = self.tr("下载速度");
+                            let tr_upd = self.tr("更新时间");
+                            let tr_nam = self.tr("节点名称");
+                            for (val, lbl) in [
+                                ("latency", tr_lat),
+                                ("download", tr_spd),
+                                ("updated", tr_upd),
+                                ("name", tr_nam),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.sort_by, val.into(), lbl)
+                                    .changed()
+                                {
+                                    filter_changed = true;
                                 }
-                            });
-                    });
+                            }
+                        });
                 });
             });
+        });
         if filter_changed {
             self.page = 1;
             self.reload_nodes();
@@ -369,7 +360,7 @@ impl VpnApp {
         filter_changed: &mut bool,
         tr_search_hint: &str,
     ) {
-        const TOOLBAR_BTN_H: f32 = 27.0;
+        const TOOLBAR_BTN_H: f32 = theme::CONTROL_H;
         ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
         ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
 
@@ -378,7 +369,7 @@ impl VpnApp {
         let search_field = ui.add(
             egui::TextEdit::singleline(&mut self.keyword)
                 .font(egui::TextStyle::Small)
-                .desired_width(160.0)
+                .desired_width(theme::INPUT_W_MD)
                 .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
                 .vertical_align(egui::Align::Center)
                 .hint_text(tr_search_hint),
@@ -411,7 +402,7 @@ impl VpnApp {
         tr_all_sources: &str,
         tr_source_search_hint: &str,
     ) {
-        const TOOLBAR_BTN_H: f32 = 27.0;
+        const TOOLBAR_BTN_H: f32 = theme::CONTROL_H;
         ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
         ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
 
@@ -452,8 +443,8 @@ impl VpnApp {
 
         show_compact_combo(ui, TOOLBAR_BTN_H, |ui| {
             egui::ComboBox::from_id_salt("node_source_filter")
-                .selected_text(RichText::new(source_label).size(13.0))
-                .width(130.0)
+                .selected_text(RichText::new(source_label).size(theme::TEXT_BODY))
+                .width(theme::INPUT_W_SM - 10.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
@@ -461,7 +452,7 @@ impl VpnApp {
                         icon_label(ui, Icon::Search, 11.0, theme::muted());
                         let search_edit = ui.add(
                             egui::TextEdit::singleline(&mut self.source_search_query)
-                                .desired_width(140.0)
+                                .desired_width(theme::INPUT_W_SM)
                                 .hint_text(tr_source_search_hint),
                         );
                         crate::gui::widgets::note_text_field(ui, &search_edit);
@@ -590,7 +581,7 @@ impl VpnApp {
         tr_prune_stale: &str,
         tr_dedup: &str,
     ) {
-        const TOOLBAR_BTN_H: f32 = 27.0;
+        const TOOLBAR_BTN_H: f32 = theme::CONTROL_H;
         ui.spacing_mut().interact_size.y = TOOLBAR_BTN_H;
         ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
 
@@ -600,13 +591,13 @@ impl VpnApp {
                 .add(
                     egui::Button::new(
                         RichText::new("停止测速")
-                            .size(13.0)
+                            .size(theme::TEXT_BODY)
                             .color(theme::text_secondary()),
                     )
                     .fill(theme::panel_hover())
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                     .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
-                    .corner_radius(CornerRadius::same(6)),
+                    .corner_radius(CornerRadius::same(theme::RADIUS_BTN)),
                 )
                 .on_hover_text("正在批量测速中，点击立即停止并清理测速任务")
                 .clicked()
@@ -615,51 +606,54 @@ impl VpnApp {
             }
         } else {
             ui.add_enabled_ui(!self.busy, |ui| {
-                ui.menu_button(RichText::new("批量测速 ▼").size(13.0), |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-                    if ui
-                        .button("⚡ 测速当前页")
-                        .on_hover_text("测试当前分页显示的节点")
-                        .clicked()
-                    {
-                        self.speedtest_page();
-                        ui.close();
-                    }
-                    if ui
-                        .button("⚡ 测速当前列表")
-                        .on_hover_text("测试符合当前筛选条件的全部节点（跨越分页）")
-                        .clicked()
-                    {
-                        self.speedtest_current_list();
-                        ui.close();
-                    }
-                    if ui
-                        .button("⚡ 测速全库全部节点")
-                        .on_hover_text("忽略筛选条件，并发测速全库所有节点")
-                        .clicked()
-                    {
-                        self.speedtest_all_sources();
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("测速强度设置:").small().color(theme::muted()));
-                    for intensity in [
-                        SpeedtestIntensity::Fast,
-                        SpeedtestIntensity::Standard,
-                        SpeedtestIntensity::Deep,
-                    ] {
+                ui.menu_button(
+                    RichText::new("批量测速 ▼").size(theme::TEXT_BODY),
+                    |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
                         if ui
-                            .selectable_value(
-                                &mut self.speedtest_intensity,
-                                intensity,
-                                intensity.label(),
-                            )
-                            .changed()
+                            .button("⚡ 测速当前页")
+                            .on_hover_text("测试当前分页显示的节点")
+                            .clicked()
                         {
+                            self.speedtest_page();
                             ui.close();
                         }
-                    }
-                });
+                        if ui
+                            .button("⚡ 测速当前列表")
+                            .on_hover_text("测试符合当前筛选条件的全部节点（跨越分页）")
+                            .clicked()
+                        {
+                            self.speedtest_current_list();
+                            ui.close();
+                        }
+                        if ui
+                            .button("⚡ 测速全库全部节点")
+                            .on_hover_text("忽略筛选条件，并发测速全库所有节点")
+                            .clicked()
+                        {
+                            self.speedtest_all_sources();
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("测速强度设置:").small().color(theme::muted()));
+                        for intensity in [
+                            SpeedtestIntensity::Fast,
+                            SpeedtestIntensity::Standard,
+                            SpeedtestIntensity::Deep,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut self.speedtest_intensity,
+                                    intensity,
+                                    intensity.label(),
+                                )
+                                .changed()
+                            {
+                                ui.close();
+                            }
+                        }
+                    },
+                );
             });
         }
 
@@ -829,7 +823,7 @@ impl VpnApp {
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_yaml_source_name)
-                            .desired_width(220.0)
+                            .desired_width(theme::INPUT_W_LG)
                             .hint_text(&tr_source_name_hint),
                     );
                 });
@@ -1058,7 +1052,7 @@ impl VpnApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(theme::MODAL_W_MD)
             .max_width(max_w)
             .max_height(max_h)
             .open(&mut open)
@@ -1096,14 +1090,14 @@ pub(crate) fn render_region_chip(ui: &mut Ui, selected: bool, label: &str) -> eg
     let padding = Vec2::new(10.0, 6.0);
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(theme::TEXT_BODY),
         if selected {
             theme::accent_strong()
         } else {
             theme::text_secondary()
         },
     );
-    let desired_size = Vec2::new(padding.x * 2.0 + galley.size().x, 27.0);
+    let desired_size = Vec2::new(padding.x * 2.0 + galley.size().x, theme::CONTROL_H);
     let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let (bg_fill, border_stroke, text_color) = if selected {
@@ -1128,7 +1122,7 @@ pub(crate) fn render_region_chip(ui: &mut Ui, selected: bool, label: &str) -> eg
 
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(theme::RADIUS_BTN),
             bg_fill,
             border_stroke,
             StrokeKind::Inside,
@@ -1193,7 +1187,7 @@ pub(crate) fn render_page_btn(ui: &mut Ui, enabled: bool, label: &str) -> egui::
 
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(theme::RADIUS_BTN),
             bg_fill,
             border_stroke,
             StrokeKind::Inside,

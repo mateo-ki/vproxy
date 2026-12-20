@@ -46,6 +46,7 @@ pub struct SettingsEditState {
     pub window_size: String,
     pub console_tabs: String,
     pub dashboard_ui_mode: String,
+    pub ui_renderer: String,
 }
 
 impl SettingsEditState {
@@ -92,6 +93,7 @@ impl SettingsEditState {
             window_size: s.window_size.clone(),
             console_tabs: s.console_tabs.clone(),
             dashboard_ui_mode: s.dashboard_ui_mode.clone(),
+            ui_renderer: s.ui_renderer.clone(),
         }
     }
 
@@ -134,6 +136,7 @@ impl SettingsEditState {
             || self.window_size != s.window_size
             || self.console_tabs != s.console_tabs
             || self.dashboard_ui_mode != s.dashboard_ui_mode
+            || self.ui_renderer != s.ui_renderer
     }
 
     /// 将当前编辑态转换为数据库持久化更新补丁；发布服务配置由独立保存路径维护，此处刻意保持 `None`。
@@ -185,6 +188,7 @@ impl SettingsEditState {
             window_size: Some(self.window_size.clone()),
             console_tabs: Some(self.console_tabs.clone()),
             dashboard_ui_mode: Some(self.dashboard_ui_mode.clone()),
+            ui_renderer: Some(self.ui_renderer.clone()),
         }
     }
 }

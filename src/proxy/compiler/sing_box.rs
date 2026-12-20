@@ -473,11 +473,8 @@ fn build_anytls(node: &Node, plan: &RoutingPlan) -> Result<Value> {
 fn build_wireguard_endpoint(node: &Node) -> Result<Value> {
     let private_key = required_string(&node.config, &["private-key", "private_key"])?;
     let public_key = required_string(&node.config, &["public-key", "public_key"])?;
-    let address = string_list_value(
-        &node.config,
-        &["ip", "address", "local-address", "local_address"],
-    )
-    .ok_or_else(|| anyhow!("Sing-box WireGuard 节点缺少本地 address/ip"))?;
+    let address = normalize_wireguard_addresses(&node.config)
+        .ok_or_else(|| anyhow!("Sing-box WireGuard 节点缺少本地 address/ip"))?;
 
     let mut peer = Map::new();
     peer.insert("address".into(), json!(node.server));
@@ -492,7 +489,12 @@ fn build_wireguard_endpoint(node: &Node) -> Result<Value> {
     ) {
         peer.insert("pre_shared_key".into(), json!(pre_shared_key));
     }
-    if let Some(reserved) = node.config.get("reserved").and_then(Value::as_array) {
+    if let Some(reserved) = node
+        .config
+        .get("reserved")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
         peer.insert("reserved".into(), Value::Array(reserved.clone()));
     }
     if let Some(keepalive) = number_value(
@@ -512,6 +514,44 @@ fn build_wireguard_endpoint(node: &Node) -> Result<Value> {
         endpoint.insert("mtu".into(), json!(mtu));
     }
     Ok(Value::Object(endpoint))
+}
+
+/// 规范化 WireGuard 本地接口地址列表：
+/// - 支持 `ip` / `address` / `local-address` 及 Clash 常见的独立 `ipv6` 字段；
+/// - 支持逗号分隔字符串与数组；
+/// - 无前缀掩码的裸 IPv4/IPv6 自动补全 `/32` 或 `/128`，满足 sing-box `endpoints[].address` 的 CIDR 校验。
+fn normalize_wireguard_addresses(config: &Value) -> Option<Vec<String>> {
+    let mut raw_items =
+        string_list_value(config, &["ip", "address", "local-address", "local_address"])
+            .unwrap_or_default();
+    if let Some(v6_items) = string_list_value(config, &["ipv6", "ip6"]) {
+        raw_items.extend(v6_items);
+    }
+
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_items {
+        for part in entry.split(',') {
+            let trimmed = part.trim().trim_start_matches('[').trim_end_matches(']');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cidr = if trimmed.contains('/') {
+                trimmed.to_string()
+            } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(_) => format!("{ip}/32"),
+                    std::net::IpAddr::V6(_) => format!("{ip}/128"),
+                }
+            } else {
+                trimmed.to_string()
+            };
+            if seen.insert(cidr.clone()) {
+                normalized.push(cidr);
+            }
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn common_outbound(kind: &str, node: &Node) -> Map<String, Value> {
@@ -730,6 +770,30 @@ mod shadowtls_export_tests {
         assert!(
             inbounds.iter().any(|i| i["type"] == "mixed"),
             "Both 模式必须保留 mixed 入站（系统代理）"
+        );
+    }
+
+    #[test]
+    fn wireguard_bare_ip_and_ipv6_receive_default_cidr_masks() {
+        let mut wg = test_node(json!({
+            "type": "wireguard",
+            "server": "1.2.3.4",
+            "port": 51820,
+            "ip": "10.0.0.1",
+            "ipv6": "fd00::2",
+            "private-key": "EFlemF/JAgdqTmKVb/1W/yv9WnwuzhdqLfDHUUNC11w=",
+            "public-key": "TepNujm+9RJYXvQTB3CGDCnSccm05k6p/NmaHhj1C2c=",
+            "name": "wg-bare-ip"
+        }));
+        wg.protocol = "wireguard".into();
+
+        let plan = lower_options_to_ir(&MihomoConfigOptions::default(), Some(&wg));
+        let artifact = SingBoxCompiler::new().compile(&plan).expect("compile");
+        let val = artifact.as_json_value().expect("json");
+
+        assert_eq!(
+            val["endpoints"][0]["address"],
+            json!(["10.0.0.1/32", "fd00::2/128"])
         );
     }
 }

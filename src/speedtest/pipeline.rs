@@ -851,11 +851,11 @@ fn select_speedtest_kernel_for_node(
 /// 按测速内核偏好排定串行执行顺序：若用户明确指定了测速内核，将其置于首位先测，回退内核后置。
 fn ordered_sequential_kernels(preference: KernelPreference) -> [KernelKind; 5] {
     let mut order = [
+        KernelKind::VpCore,
         KernelKind::Mihomo,
         KernelKind::SingBox,
         KernelKind::Xray,
         KernelKind::Meow,
-        KernelKind::VpCore,
     ];
     if let Some(preferred) = preference.kernel() {
         if let Some(pos) = order.iter().position(|&k| k == preferred) {
@@ -1012,11 +1012,11 @@ mod two_stage_tests {
         assert_eq!(
             ordered_sequential_kernels(KernelPreference::Auto),
             [
+                KernelKind::VpCore,
                 KernelKind::Mihomo,
                 KernelKind::SingBox,
                 KernelKind::Xray,
                 KernelKind::Meow,
-                KernelKind::VpCore,
             ]
         );
         assert_eq!(
@@ -1027,10 +1027,10 @@ mod two_stage_tests {
             ordered_sequential_kernels(KernelPreference::SingBox),
             [
                 KernelKind::SingBox,
+                KernelKind::VpCore,
                 KernelKind::Mihomo,
                 KernelKind::Xray,
                 KernelKind::Meow,
-                KernelKind::VpCore,
             ]
         );
     }

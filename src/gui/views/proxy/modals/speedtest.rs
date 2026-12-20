@@ -922,8 +922,8 @@ impl VpnApp {
                         Color32::from_rgb(24, 26, 30)
                     })
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::same(16)),
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                    .inner_margin(Margin::same(theme::PAD_MODAL)),
             )
             .show(ctx, |ui| {
                 ui.set_width(704.0);
@@ -934,12 +934,16 @@ impl VpnApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("网络测速")
-                            .size(16.0)
+                            .size(theme::TEXT_SECTION)
                             .strong()
                             .color(theme::text_primary()),
                     );
                     if self.speedtest_show_settings {
-                        ui.label(RichText::new("· 参数与并发设置").size(12.0).color(theme::muted()));
+                        ui.label(
+                            RichText::new("· 参数与并发设置")
+                                .size(theme::TEXT_CAPTION)
+                                .color(theme::muted()),
+                        );
                     }
 
                     // 右侧动作入口（关闭 & 设置切换）
@@ -998,8 +1002,8 @@ impl VpnApp {
                                 Color32::from_rgb(34, 37, 44)
                             })
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::same(14))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                            .inner_margin(Margin::same(theme::PAD_TOOLBAR_X))
                             .show(ui, |ui| {
                                 ui.set_width(col_w - 28.0);
                                 ui.vertical_centered(|ui| {
@@ -1171,7 +1175,7 @@ impl VpnApp {
                                     Color32::from_rgb(34, 37, 44)
                                 })
                                 .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                                .corner_radius(CornerRadius::same(16))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
                                 .inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 18 })
                                 .show(ui, |ui| {
                                     ui.set_width(col_w - 28.0);
@@ -1182,7 +1186,11 @@ impl VpnApp {
                                         ui.horizontal(|ui| {
                                             icon_label(ui, Icon::Globe, 14.0, theme::text_secondary());
                                             ui.add_space(2.0);
-                                            ui.label(RichText::new("出站节点").size(12.5).color(theme::text_secondary()));
+                                            ui.label(
+                                                RichText::new("出站节点")
+                                                    .size(theme::TEXT_BODY)
+                                                    .color(theme::text_secondary()),
+                                            );
 
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 let raw_name = if let Some(ref node) = selected_node {
@@ -1197,7 +1205,10 @@ impl VpnApp {
                                                 } else {
                                                     raw_name.to_string()
                                                 };
-                                                let btn_text = RichText::new(node_display).size(12.0).strong().color(theme::text_primary());
+                                                let btn_text = RichText::new(node_display)
+                                                    .size(theme::TEXT_CAPTION)
+                                                    .strong()
+                                                    .color(theme::text_primary());
                                                 let resp = ui.button(btn_text)
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                     .on_hover_text("点击切换或选择其他测速节点");
@@ -1220,7 +1231,11 @@ impl VpnApp {
                                         ui.horizontal(|ui| {
                                             icon_label(ui, Icon::Radar, 14.0, theme::text_secondary());
                                             ui.add_space(2.0);
-                                            ui.label(RichText::new("路由规则").size(12.5).color(theme::text_secondary()));
+                                            ui.label(
+                                                RichText::new("路由规则")
+                                                    .size(theme::TEXT_BODY)
+                                                    .color(theme::text_secondary()),
+                                            );
 
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 let mode_str = match self.proxy_config.mode {
@@ -1229,7 +1244,12 @@ impl VpnApp {
                                                     crate::proxy::types::ProxyMode::Tun => "TUN 模式",
                                                     crate::proxy::types::ProxyMode::Both => "系统 + TUN",
                                                 };
-                                                ui.label(RichText::new(mode_str).size(12.0).strong().color(theme::text_primary()));
+                                                ui.label(
+                                                    RichText::new(mode_str)
+                                                        .size(theme::TEXT_CAPTION)
+                                                        .strong()
+                                                        .color(theme::text_primary()),
+                                                );
                                             });
                                         });
 
@@ -1239,7 +1259,11 @@ impl VpnApp {
                                         ui.horizontal(|ui| {
                                             icon_label(ui, Icon::Lightning, 14.0, theme::text_secondary());
                                             ui.add_space(2.0);
-                                            ui.label(RichText::new("测速模式").size(12.5).color(theme::text_secondary()));
+                                            ui.label(
+                                                RichText::new("测速模式")
+                                                    .size(theme::TEXT_BODY)
+                                                    .color(theme::text_secondary()),
+                                            );
 
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 let is_proxy_active = self.proxy_status.local_proxy_active()
@@ -1296,7 +1320,12 @@ impl VpnApp {
                                                         "请先点击选择测速节点".to_string(),
                                                     )
                                                 };
-                                                ui.label(RichText::new(mode_text).size(12.0).strong().color(mode_col))
+                                                ui.label(
+                                                    RichText::new(mode_text)
+                                                        .size(theme::TEXT_CAPTION)
+                                                        .strong()
+                                                        .color(mode_col),
+                                                )
                                                     .on_hover_text(tip);
                                             });
                                         });
@@ -1307,7 +1336,11 @@ impl VpnApp {
                                         ui.horizontal(|ui| {
                                             icon_label(ui, Icon::Rocket, 14.0, theme::text_secondary());
                                             ui.add_space(2.0);
-                                            ui.label(RichText::new("测速服务器").size(12.5).color(theme::text_secondary()));
+                                            ui.label(
+                                                RichText::new("测速服务器")
+                                                    .size(theme::TEXT_BODY)
+                                                    .color(theme::text_secondary()),
+                                            );
 
                                             let short_server = match self.speedtest_server.as_str() {
                                                 s if s.contains("Cloudflare") => "Cloudflare CDN",
@@ -1359,7 +1392,11 @@ impl VpnApp {
                             ui.horizontal(|ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui
-                                        .button(RichText::new("⚙ 测速参数设置").size(11.5).color(theme::text_secondary()))
+                                        .button(
+                                            RichText::new("⚙ 测速参数设置")
+                                                .size(theme::TEXT_CAPTION)
+                                                .color(theme::text_secondary()),
+                                        )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("配置并发线程数、超时时间及强度模式")
                                         .clicked()
@@ -1404,8 +1441,8 @@ impl VpnApp {
                 Color32::from_rgb(34, 37, 44)
             })
             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(16))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(Margin::same(theme::PAD_MODAL))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 12.0;
@@ -1414,7 +1451,7 @@ impl VpnApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("测速强度模式:")
-                                .size(12.5)
+                                .size(theme::TEXT_BODY)
                                 .strong()
                                 .color(theme::text_primary()),
                         );
@@ -1439,7 +1476,7 @@ impl VpnApp {
                             let btn = if active {
                                 egui::Button::new(
                                     RichText::new(name)
-                                        .size(11.0)
+                                        .size(theme::TEXT_CAPTION)
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
@@ -1447,7 +1484,7 @@ impl VpnApp {
                             } else {
                                 egui::Button::new(
                                     RichText::new(name)
-                                        .size(11.0)
+                                        .size(theme::TEXT_CAPTION)
                                         .color(theme::text_secondary()),
                                 )
                             };
@@ -1463,7 +1500,7 @@ impl VpnApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("测速并发上限:")
-                                .size(12.5)
+                                .size(theme::TEXT_BODY)
                                 .strong()
                                 .color(theme::text_primary()),
                         );

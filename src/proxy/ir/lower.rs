@@ -130,8 +130,8 @@ pub fn lower_options_to_ir(
     // 4. 构建规则列表 (IRRule)
     let mut rules = Vec::new();
 
-    // 4.1 TUN 激活时优先劫持 DNS
-    if options.mode == crate::proxy::ProxyMode::Tun {
+    // 4.1 TUN 激活时优先劫持 DNS（含 Tun 与 Both 模式）
+    if options.mode.has_tun() {
         rules.push(IRRule {
             matchers: vec![IRMatcher::Port(53)],
             action: IRAction::HijackDns,
@@ -665,5 +665,22 @@ mod port_mapping_lower_tests {
             required_startup_ports(KernelKind::Mihomo, &resolved).contains(&10821),
             "已解析的映射端口必须纳入就绪检测"
         );
+    }
+
+    #[test]
+    fn both_tun_and_system_mode_still_emits_dns_hijack_rule() {
+        for mode in [crate::proxy::ProxyMode::Tun, crate::proxy::ProxyMode::Both] {
+            let options = MihomoConfigOptions {
+                mode,
+                ..Default::default()
+            };
+            let plan = lower_options_to_ir(&options, Some(&test_node()));
+            assert!(
+                plan.rules.iter().any(|rule| {
+                    rule.action == IRAction::HijackDns && rule.matchers == vec![IRMatcher::Port(53)]
+                }),
+                "{mode:?} 模式必须注入 53 端口 DNS 劫持规则"
+            );
+        }
     }
 }

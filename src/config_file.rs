@@ -440,6 +440,9 @@ async fn apply_settings_section(
     let mut merged: AppSettings =
         serde_json::from_value(merged_val).context("解析 settings 段落失败")?;
     merged.ui_scale = crate::models::clamp_ui_scale(merged.ui_scale);
+    merged.ui_renderer = crate::models::normalize_ui_renderer(&merged.ui_renderer);
+    merged.dashboard_ui_mode =
+        crate::models::normalize_dashboard_ui_mode(&merged.dashboard_ui_mode);
     merged.auto_fetch_interval_min = merged.auto_fetch_interval_min.clamp(5, 24 * 60);
     merged.fetch_concurrency = merged.fetch_concurrency.clamp(1, 8);
     db.update_settings(UpdateSettings::from(&merged)).await?;

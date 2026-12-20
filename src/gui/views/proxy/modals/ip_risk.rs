@@ -21,7 +21,7 @@ impl VpnApp {
             .order(egui::Order::Tooltip)
             .collapsible(false)
             .resizable(false)
-            .default_width(430.0)
+            .default_width(theme::MODAL_W_SM)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 if self.ip_risk_dialog_busy {
@@ -36,8 +36,8 @@ impl VpnApp {
                     Frame::NONE
                         .fill(theme::danger_bg())
                         .stroke(Stroke::new(1.0_f32, theme::danger()))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                        .inner_margin(Margin::same(theme::PAD_COMPACT_X))
                         .show(ui, |ui| {
                             ui.label(RichText::new(error).color(theme::danger()));
                             ui.add_space(4.0);
@@ -74,8 +74,8 @@ impl VpnApp {
                         theme::accent_bg()
                     })
                     .stroke(Stroke::new(1.0_f32, color))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::same(10))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                    .inner_margin(Margin::same(theme::PAD_COMPACT_X))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             icon_label(ui, Icon::Shield, 18.0, color);
@@ -86,7 +86,7 @@ impl VpnApp {
                                     "住宅 / ISP"
                                 })
                                 .strong()
-                                .size(15.0)
+                                .size(theme::TEXT_SECTION)
                                 .color(color),
                             );
                         });
@@ -174,8 +174,8 @@ impl VpnApp {
                             theme::accent_bg()
                         })
                         .stroke(Stroke::new(1.0_f32, color))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                        .inner_margin(Margin::same(theme::PAD_COMPACT_X))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 icon_label(ui, Icon::Globe, 16.0, color);

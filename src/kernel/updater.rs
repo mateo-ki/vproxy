@@ -18,6 +18,58 @@ use crate::constants::proxy::{MEOW_TAG, MIHOMO_TAG, VPCORE_TAG};
 const MAX_ARCHIVE_SIZE: u64 = 150 * 1024 * 1024;
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn is_sharing_violation(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(32)
+}
+
+fn retry_io_on_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const BACKOFF_MS: [u64; 5] = [150, 300, 500, 800, 1200];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sharing_violation(&err) && attempt < BACKOFF_MS.len() => {
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    retry_io_on_sharing(|| {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })
+    .with_context(|| format!("写入内核文件 {} 失败", path.display()))
+}
+
+fn should_try_next_candidate_after_install_error(
+    cancelled: &AtomicBool,
+    error: &anyhow::Error,
+) -> bool {
+    if cancelled.load(Ordering::Relaxed) {
+        return false;
+    }
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if is_sharing_violation(io_err)
+                || matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct StagingCleanup(PathBuf);
 
 impl Drop for StagingCleanup {
@@ -56,9 +108,11 @@ impl KernelInstallTransaction {
             #[cfg(not(unix))]
             {
                 if backup.exists() {
-                    std::fs::remove_file(backup).context("清理旧内核备份失败")?;
+                    retry_io_on_sharing(|| std::fs::remove_file(backup))
+                        .context("清理旧内核备份失败")?;
                 }
-                std::fs::rename(target, backup).context("备份旧内核失败")?;
+                retry_io_on_sharing(|| std::fs::rename(target, backup))
+                    .context("备份旧内核失败")?;
             }
         }
         Ok(Self {
@@ -77,12 +131,14 @@ impl KernelInstallTransaction {
         if self.had_previous {
             #[cfg(not(unix))]
             if self.target.exists() {
-                std::fs::remove_file(&self.target).context("移除未完成的新内核失败")?;
+                retry_io_on_sharing(|| std::fs::remove_file(&self.target))
+                    .context("移除未完成的新内核失败")?;
             }
-            std::fs::rename(&self.backup, &self.target)
+            retry_io_on_sharing(|| std::fs::rename(&self.backup, &self.target))
                 .with_context(|| format!("恢复旧内核失败，备份仍位于 {}", self.backup.display()))?;
         } else if self.replacing && self.target.is_file() {
-            std::fs::remove_file(&self.target).context("移除未完成的新内核失败")?;
+            retry_io_on_sharing(|| std::fs::remove_file(&self.target))
+                .context("移除未完成的新内核失败")?;
         }
         self.finished = true;
         Ok(())
@@ -106,8 +162,9 @@ async fn replace_staged_kernel(
     staging: &Path,
     cancelled: &AtomicBool,
 ) -> Result<bool> {
+    const RETRY_DELAYS_MS: [u64; 5] = [250, 400, 600, 900, 1200];
     let mut last_failure = String::from("未知替换失败");
-    for round in 0..4 {
+    for round in 0..=RETRY_DELAYS_MS.len() {
         ensure_not_cancelled(cancelled)?;
         transaction.replacing = true;
         // These files are in the same directory. On Unix rename replaces the
@@ -122,20 +179,26 @@ async fn replace_staged_kernel(
                 }
                 #[cfg(not(unix))]
                 {
-                    match std::fs::copy(staging, &transaction.target) {
-                        Ok(_) => return Ok(true),
-                        Err(copy_err) => {
-                            last_failure = format!(
-                                "{failure}；尝试覆盖失败：{}",
-                                copy_failure_detail(&copy_err)
-                            );
+                    // Windows Defender / 杀软在刚跑完 `staging -v` 后常短暂持有读取锁 (os error 32)：
+                    // 前两轮先等它松口直接 rename，避免一上来 copy 留下残留 staging exe。
+                    if is_sharing_violation(&error) && round < 2 {
+                        last_failure = failure;
+                    } else {
+                        match std::fs::copy(staging, &transaction.target) {
+                            Ok(_) => return Ok(true),
+                            Err(copy_err) => {
+                                last_failure = format!(
+                                    "{failure}；尝试覆盖失败：{}",
+                                    copy_failure_detail(&copy_err)
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        if round < 3 {
-            tokio::time::sleep(Duration::from_millis(400 * (1 << round))).await;
+        if let Some(&delay_ms) = RETRY_DELAYS_MS.get(round) {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
     bail!("替换内核失败：{last_failure}")
@@ -896,6 +959,16 @@ impl KernelUpdater {
             {
                 Ok(result) => return Ok(result),
                 Err(error) => {
+                    ensure_not_cancelled(cancelled)?;
+                    install_failures.push(format!("{candidate_name}: {error:#}"));
+                    if !should_try_next_candidate_after_install_error(cancelled, &error) {
+                        crate::startup_log(&format!(
+                            "[内核] {} 资产 {} 安装遇到本机文件/权限错误，停止继续重下其他变体: {error:#}",
+                            kind.display_name(),
+                            asset.name
+                        ));
+                        break;
+                    }
                     crate::startup_log(&format!(
                         "[内核] {} 资产 {} 落地验证失败: {error:#}，若有备选变体则尝试下一个...",
                         kind.display_name(),
@@ -909,7 +982,6 @@ impl KernelUpdater {
                         bytes_per_second: 0.0,
                         message: format!("{} 运行失败，正在尝试兼容版内核...", asset.name),
                     });
-                    install_failures.push(format!("{candidate_name}: {error:#}"));
                 }
             }
         }
@@ -945,7 +1017,9 @@ impl KernelUpdater {
         let staging_cleanup = Arc::new(StagingCleanup(staging.clone()));
         let legacy_staging = kind_dir.join(format!(".{}.staging", kind.executable_name()));
         let backup = kind_dir.join(format!("{}.backup", kind.executable_name()));
-        tokio::fs::create_dir_all(&kind_dir).await?;
+        tokio::fs::create_dir_all(&kind_dir)
+            .await
+            .with_context(|| format!("创建内核目录 {} 失败", kind_dir.display()))?;
         // Each invocation has its own staging path. A cancelled blocking
         // extractor may still be finishing; never reuse its pathname.
         let _ = tokio::fs::remove_file(&legacy_staging).await;
@@ -1048,12 +1122,8 @@ impl KernelUpdater {
             message: "正在备份并替换内核".into(),
         });
         ensure_not_cancelled(cancelled)?;
-        // Windows FlushFileBuffers requires a handle with write access.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&staging)?
-            .sync_all()?;
+        // `write_file_synced` 已在解压落盘时完成 `sync_all()`；这里不再对刚跑完 `-v` 的
+        // 暂存 exe 重新以 `.write(true)` 打开，否则会直接撞上 Windows Defender 实时扫描锁 (os error 32)。
         let mut transaction = KernelInstallTransaction::begin(&target, &backup)?;
         let backup_path = transaction.had_previous.then(|| backup.clone());
         let install_result = async {
@@ -1714,7 +1784,7 @@ fn extract_from_gz(archive: &[u8], kind: KernelKind, target: &Path) -> Result<()
     if bytes.is_empty() {
         bail!("{} 的 .gz 解出来是空的", kind.executable_name());
     }
-    std::fs::write(target, bytes)?;
+    write_file_synced(target, &bytes)?;
     Ok(())
 }
 
@@ -1734,7 +1804,7 @@ fn extract_from_tar_gz(archive: &[u8], kind: KernelKind, target: &Path) -> Resul
         }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
-        std::fs::write(target, bytes)?;
+        write_file_synced(target, &bytes)?;
         found = true;
         break;
     }
@@ -1782,10 +1852,10 @@ fn extract_from_zip(archive: &[u8], kind: KernelKind, target: &Path) -> Result<(
         let mut bytes = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut bytes)?;
         if is_executable {
-            std::fs::write(target, bytes)?;
+            write_file_synced(target, &bytes)?;
             executable_found = true;
         } else if let Some(parent) = target.parent() {
-            std::fs::write(parent.join(file_name), bytes)?;
+            write_file_synced(&parent.join(file_name), &bytes)?;
         }
     }
     if executable_found {
@@ -2778,6 +2848,48 @@ mod source_tests {
         assert!(!stale_ts.exists());
         assert!(!stale_tmp.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_error_classifier_stops_retrying_other_variants_on_sharing_permission_or_cancel() {
+        let not_cancelled = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(true);
+
+        let sharing_err = anyhow::Error::new(std::io::Error::from_raw_os_error(32))
+            .context("内核安装未完成，已回滚");
+        assert!(
+            !should_try_next_candidate_after_install_error(&not_cancelled, &sharing_err),
+            "os error 32 文件占用不应触发继续重下兼容版压缩包"
+        );
+
+        let perm_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        ));
+        assert!(
+            !should_try_next_candidate_after_install_error(&not_cancelled, &perm_err),
+            "权限错误不应重下其他变体"
+        );
+
+        let compat_err = anyhow::anyhow!("Mihomo 暂存内核未返回版本");
+        assert!(
+            should_try_next_candidate_after_install_error(&not_cancelled, &compat_err),
+            "CPU 指令集/版本探测失败应当继续尝试兼容版"
+        );
+        assert!(
+            !should_try_next_candidate_after_install_error(&cancelled, &compat_err),
+            "已取消时不应该再尝试任何后续资产"
+        );
+    }
+
+    #[test]
+    fn write_file_synced_persists_bytes() {
+        let dir = std::env::temp_dir().join(format!("vproxy-sync-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("kernel.bin");
+        write_file_synced(&file, b"payload-123").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"payload-123");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

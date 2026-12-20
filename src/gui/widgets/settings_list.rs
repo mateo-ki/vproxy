@@ -13,11 +13,15 @@ pub fn settings_group(
     ui.label(
         RichText::new(title)
             .strong()
-            .size(13.0)
+            .size(theme::TEXT_SUBHEAD)
             .color(theme::text_primary()),
     );
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
-        ui.label(RichText::new(sub).size(11.5).color(theme::muted()));
+        ui.label(
+            RichText::new(sub)
+                .size(theme::TEXT_CAPTION)
+                .color(theme::muted()),
+        );
     }
     ui.add_space(6.0);
     Frame::NONE
@@ -25,12 +29,12 @@ pub fn settings_group(
         .stroke(theme::card_stroke())
         .shadow(theme::card_shadow())
         .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-        .inner_margin(Margin::symmetric(16, 4))
+        .inner_margin(Margin::symmetric(theme::PAD_CARD, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
-    ui.add_space(14.0);
+    ui.add_space(theme::GAP_SECTION);
 }
 
 /// 组内细分隔线，贴合组卡片左右内边距。
@@ -57,14 +61,23 @@ pub fn settings_row(
     ui.push_id(id_salt, |ui| {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
+            ui.set_min_height(theme::CONTROL_H + 1.0);
             let max_label_width = (ui.available_width() * 0.56).max(130.0);
             ui.vertical(|ui| {
                 ui.set_max_width(max_label_width);
-                ui.label(RichText::new(title).size(13.0).color(theme::text_primary()));
+                ui.label(
+                    RichText::new(title)
+                        .size(theme::TEXT_BODY)
+                        .color(theme::text_primary()),
+                );
                 if let Some(h) = hint.filter(|s| !s.is_empty()) {
                     ui.add(
-                        egui::Label::new(RichText::new(h).size(11.5).color(theme::muted())).wrap(),
+                        egui::Label::new(
+                            RichText::new(h)
+                                .size(theme::TEXT_CAPTION)
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -130,7 +143,7 @@ pub fn segmented_pills<T: PartialEq + Copy>(
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
-    let font = egui::FontId::proportional(12.0);
+    let font = egui::FontId::proportional(theme::TEXT_CAPTION);
     let pad = egui::vec2(10.0, 4.0);
     let item_gap = 2.0_f32;
     let frame_margin = 3.0_f32;
@@ -184,7 +197,7 @@ pub fn segmented_pills<T: PartialEq + Copy>(
         Frame::NONE
             .fill(track_fill)
             .stroke(track_stroke)
-            .corner_radius(CornerRadius::same(9))
+            .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
             .inner_margin(Margin::same(frame_margin as i8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = item_gap;
@@ -217,7 +230,7 @@ pub fn segmented_pills<T: PartialEq + Copy>(
                         if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
                             painter.rect(
                                 rect,
-                                CornerRadius::same(6),
+                                CornerRadius::same(theme::RADIUS_BTN),
                                 fill,
                                 stroke,
                                 egui::StrokeKind::Inside,

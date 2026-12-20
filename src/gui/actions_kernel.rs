@@ -48,16 +48,21 @@ impl VpnApp {
         // 内核正在运行也允许更新：Windows 上"运行中的 exe 可改名"让替换舞蹈照常成立
         // （vpcore.exe → vpcore.exe.backup 后新文件落回原路径，运行中的旧镜像不受影响）。
         // 成功后自动重启代理，让新内核立刻生效；失败则回滚、代理全程在线。
+        if source == crate::kernel::KernelSource::Local && local_file.is_none() {
+            self.status = "本地导入要先选好 zip 文件".into();
+            return;
+        }
+        if self.kernel_busy {
+            self.status = "已有内核下载或更新任务正在进行中".into();
+            return;
+        }
         self.restart_after_kernel_update = self.proxy_status.kernel_in_use(kind);
+        self.prepare_in_flight = false;
         if self.restart_after_kernel_update {
             self.status = format!(
                 "{} 正在运行，更新完成后将自动重启代理以启用新内核",
                 kind.display_name()
             );
-        }
-        if source == crate::kernel::KernelSource::Local && local_file.is_none() {
-            self.status = "本地导入要先选好 zip 文件".into();
-            return;
         }
         let manager = self.kernel_manager.clone();
         let tx = self.tx.clone();
@@ -68,7 +73,14 @@ impl VpnApp {
             .then(|| format!("http://127.0.0.1:{}", self.proxy_status.mixed_port));
         cancelled.store(false, Ordering::Relaxed);
         self.kernel_busy = true;
-        self.kernel_progress = None;
+        self.kernel_progress = Some(KernelUpdateProgress {
+            kind,
+            stage: crate::kernel::KernelUpdateStage::Checking,
+            downloaded: 0,
+            total: 0,
+            bytes_per_second: 0.0,
+            message: format!("准备下载 {}...", kind.display_name()),
+        });
         // 记住这次用的方式：弹框下次打开、以及 HTTP API 的更新都按它走。
         if remember_source {
             self.edit_kernel_source = source.id().to_string();
@@ -126,7 +138,12 @@ impl VpnApp {
         tag: String,
         source: crate::kernel::KernelSource,
     ) {
+        if self.kernel_busy {
+            self.status = "已有内核下载或更新任务正在进行中".into();
+            return;
+        }
         self.restart_after_kernel_update = self.proxy_status.kernel_in_use(kind);
+        self.prepare_in_flight = false;
         let manager = self.kernel_manager.clone();
         let tx = self.tx.clone();
         let cancelled = self.kernel_cancel.clone();
@@ -136,7 +153,14 @@ impl VpnApp {
             .then(|| format!("http://127.0.0.1:{}", self.proxy_status.mixed_port));
         cancelled.store(false, Ordering::Relaxed);
         self.kernel_busy = true;
-        self.kernel_progress = None;
+        self.kernel_progress = Some(KernelUpdateProgress {
+            kind,
+            stage: crate::kernel::KernelUpdateStage::Checking,
+            downloaded: 0,
+            total: 0,
+            bytes_per_second: 0.0,
+            message: format!("准备下载 {}...", kind.display_name()),
+        });
         self.edit_kernel_source = source.id().to_string();
         self.save_settings();
         self.status = if self.restart_after_kernel_update {
@@ -164,6 +188,64 @@ impl VpnApp {
                 .map_err(|error| error.to_string());
             let _ = tx.send(BgMsg::KernelUpdated(result));
         });
+    }
+
+    pub(crate) fn is_kernel_available(&self, kind: KernelKind) -> bool {
+        if let Some(info) = self.kernels.iter().find(|k| k.kind == kind) {
+            info.available
+        } else {
+            crate::kernel::find_kernel_executable(kind).is_some()
+        }
+    }
+
+    pub(crate) fn is_kernel_downloading(&self, kind: KernelKind) -> bool {
+        self.kernel_busy
+            && self
+                .kernel_progress
+                .as_ref()
+                .is_some_and(|p| p.kind == kind)
+    }
+
+    pub(crate) fn kernel_preference_option_label(
+        &self,
+        pref: KernelPreference,
+        base: &str,
+    ) -> String {
+        match pref.kernel() {
+            Some(kind) if self.is_kernel_downloading(kind) => format!("{base} · 下载中…"),
+            Some(kind) if !self.is_kernel_available(kind) => format!("{base} · 未下载 ↓"),
+            _ => base.to_string(),
+        }
+    }
+
+    pub(crate) fn maybe_auto_download_selected_kernel(&mut self, pref: KernelPreference) {
+        let Some(kind) = pref.kernel() else {
+            return;
+        };
+        if self.is_kernel_available(kind) {
+            return;
+        }
+        if self.kernel_busy {
+            self.status = format!(
+                "内核下载中：请等待当前内核任务完成后再下载 {}",
+                kind.display_name()
+            );
+            return;
+        }
+        let has_local_proxy = self.proxy_status.local_proxy_active()
+            || crate::system_proxy::current_system_proxy_url().is_some();
+        let configured = crate::kernel::source_from_id(&self.settings.kernel_source);
+        let source = if configured == crate::kernel::KernelSource::Local {
+            crate::gui::prepare::auto_prepare_source(configured, 1, has_local_proxy)
+        } else {
+            configured
+        };
+        self.update_kernel_from(kind, source, None, false);
+        self.status = format!(
+            "内核下载中：正在下载 {}（{}）...",
+            kind.display_name(),
+            source.label()
+        );
     }
 
     /// 打开某个内核的下载弹框（下载方式沿用上次记下的那个）。
@@ -248,12 +330,13 @@ impl VpnApp {
             exe_dir
         ));
         self.status = format!(
-            "预备状态：没装内核，自动下载 mihomo（第 {}/{} 次，{}）",
+            "预备状态：没装内核，自动下载 vp-core（第 {}/{} 次，{}）",
             self.prepare_attempts,
             prepare::MAX_AUTO_ATTEMPTS,
             source.label()
         );
-        self.update_kernel_from(KernelKind::Mihomo, source, None, false);
+        self.update_kernel_from(KernelKind::VpCore, source, None, false);
+        self.prepare_in_flight = true;
     }
 
     /// 新安装或缺少分流数据库时，在程序启动后自动于后台极速拉取完整的 GeoIP / GeoSite 规则文件。

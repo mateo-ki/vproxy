@@ -143,10 +143,11 @@ impl VpnApp {
                 } else {
                     theme::text_secondary()
                 };
-                let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
-                    .fill(bg)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(0.0, 26.0));
+                let btn =
+                    egui::Button::new(RichText::new(label).size(theme::TEXT_CAPTION).color(fg))
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                        .min_size(Vec2::new(0.0, theme::CONTROL_H - 1.0));
                 if ui.add(btn).clicked() {
                     self.traffic_stat_tab = tab;
                 }
@@ -200,9 +201,18 @@ impl VpnApp {
             {
                 columns[idx].vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(title).size(11.0).color(theme::muted()));
+                    ui.label(
+                        RichText::new(title)
+                            .size(theme::TEXT_CAPTION)
+                            .color(theme::muted()),
+                    );
                     ui.add_space(2.0);
-                    ui.label(RichText::new(value).size(16.0).strong().color(col));
+                    ui.label(
+                        RichText::new(value)
+                            .size(theme::TEXT_SECTION)
+                            .strong()
+                            .color(col),
+                    );
                 });
             }
         });
@@ -220,7 +230,7 @@ impl VpnApp {
                 if self.traffic_days_history.is_empty() {
                     ui.label(
                         RichText::new("暂无流量历史：启动代理后流量按小时落库（保留 30 天），跑一会儿再来看。")
-                            .size(12.0)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::muted()),
                     );
                     return;
@@ -230,7 +240,7 @@ impl VpnApp {
                     ui.label(
                         RichText::new("📋 单日明细列表（本地时间，含今天）")
                             .strong()
-                            .size(13.0)
+                            .size(theme::TEXT_BODY)
                             .color(theme::text_primary()),
                     );
                     ui.add_space(6.0);
@@ -243,22 +253,22 @@ impl VpnApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(&row.day)
-                                        .size(12.0)
+                                        .size(theme::TEXT_CAPTION)
                                         .color(theme::text_primary()),
                                 );
                                 ui.label(
                                     RichText::new(format!("↑ {}", format_bytes(row.upload.max(0) as u64)))
-                                        .size(11.5)
+                                        .size(theme::TEXT_CAPTION)
                                         .color(theme::text_secondary()),
                                 );
                                 ui.label(
                                     RichText::new(format!("↓ {}", format_bytes(row.download.max(0) as u64)))
-                                        .size(11.5)
+                                        .size(theme::TEXT_CAPTION)
                                         .color(theme::text_secondary()),
                                 );
                                 ui.label(
                                     RichText::new(format_bytes(total))
-                                        .size(12.0)
+                                        .size(theme::TEXT_CAPTION)
                                         .strong()
                                         .color(theme::text_primary()),
                                 );
@@ -304,7 +314,7 @@ impl VpnApp {
                 ui.label(
                     RichText::new("📊 每日流量柱状图（近30天）")
                         .strong()
-                        .size(13.5)
+                        .size(theme::TEXT_SUBHEAD)
                         .color(theme::text_primary()),
                 );
 
@@ -482,31 +492,55 @@ impl VpnApp {
                 response.on_hover_ui_at_pointer(|ui| {
                     ui.set_min_width(140.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("📅 日期:").size(11.0).color(theme::muted()));
+                        ui.label(
+                            RichText::new("📅 日期:")
+                                .size(theme::TEXT_CAPTION)
+                                .color(theme::muted()),
+                        );
                         ui.label(
                             RichText::new(day)
                                 .strong()
-                                .size(12.0)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::text_primary()),
                         );
                     });
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("↓ 下行:").size(11.0).color(theme::accent()));
-                        ui.label(RichText::new(format_bytes(down)).strong().size(11.5));
+                        ui.label(
+                            RichText::new("↓ 下行:")
+                                .size(theme::TEXT_CAPTION)
+                                .color(theme::accent()),
+                        );
+                        ui.label(
+                            RichText::new(format_bytes(down))
+                                .strong()
+                                .size(theme::TEXT_CAPTION),
+                        );
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("↑ 上行:").size(11.0).color(theme::success()));
-                        ui.label(RichText::new(format_bytes(up)).strong().size(11.5));
+                        ui.label(
+                            RichText::new("↑ 上行:")
+                                .size(theme::TEXT_CAPTION)
+                                .color(theme::success()),
+                        );
+                        ui.label(
+                            RichText::new(format_bytes(up))
+                                .strong()
+                                .size(theme::TEXT_CAPTION),
+                        );
                     });
                     ui.add_space(2.0);
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("单日总计:").strong().size(11.5));
+                        ui.label(
+                            RichText::new("单日总计:")
+                                .strong()
+                                .size(theme::TEXT_CAPTION),
+                        );
                         ui.label(
                             RichText::new(format_bytes(total))
                                 .strong()
-                                .size(12.0)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::accent()),
                         );
                     });
@@ -530,11 +564,15 @@ impl VpnApp {
             card_frame().show(&mut columns[0], |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("累计总流量").size(11.0).color(theme::muted()));
+                    ui.label(
+                        RichText::new("累计总流量")
+                            .size(theme::TEXT_CAPTION)
+                            .color(theme::muted()),
+                    );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format_bytes(sum_total))
-                            .size(16.0)
+                            .size(theme::TEXT_SECTION)
                             .strong()
                             .color(theme::accent()),
                     );
@@ -545,7 +583,7 @@ impl VpnApp {
                             format_bytes(sum_down),
                             format_bytes(sum_up)
                         ))
-                        .size(10.0)
+                        .size(theme::TEXT_MICRO)
                         .color(theme::text_secondary()),
                     );
                 });
@@ -554,18 +592,22 @@ impl VpnApp {
             card_frame().show(&mut columns[1], |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(mid_title).size(11.0).color(theme::muted()));
+                    ui.label(
+                        RichText::new(mid_title)
+                            .size(theme::TEXT_CAPTION)
+                            .color(theme::muted()),
+                    );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(mid_value)
-                            .size(16.0)
+                            .size(theme::TEXT_SECTION)
                             .strong()
                             .color(theme::text_primary()),
                     );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(mid_sub)
-                            .size(10.0)
+                            .size(theme::TEXT_MICRO)
                             .color(theme::text_secondary()),
                     );
                 });
@@ -576,7 +618,7 @@ impl VpnApp {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("实时活跃连接")
-                            .size(11.0)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::muted()),
                     );
                     ui.add_space(2.0);
@@ -587,7 +629,7 @@ impl VpnApp {
                     };
                     ui.label(
                         RichText::new(format!("{} 连接", total_active_conns))
-                            .size(16.0)
+                            .size(theme::TEXT_SECTION)
                             .strong()
                             .color(conns_color),
                     );
@@ -598,7 +640,7 @@ impl VpnApp {
                         } else {
                             "暂无活跃传输"
                         })
-                        .size(10.0)
+                        .size(theme::TEXT_MICRO)
                         .color(theme::text_secondary()),
                     );
                 });
@@ -612,7 +654,11 @@ impl VpnApp {
         ui.horizontal(|ui| {
             ui.set_width(ui.available_width());
 
-            ui.label(RichText::new("排序:").size(12.0).color(theme::muted()));
+            ui.label(
+                RichText::new("排序:")
+                    .size(theme::TEXT_CAPTION)
+                    .color(theme::muted()),
+            );
             ui.spacing_mut().item_spacing.x = 4.0;
             let sort_options = [
                 (NodeTrafficSort::Total, "综合"),
@@ -638,9 +684,10 @@ impl VpnApp {
                 } else {
                     theme::text_secondary()
                 };
-                let btn = egui::Button::new(RichText::new(label).size(11.5).color(fg))
-                    .fill(bg)
-                    .corner_radius(CornerRadius::same(6));
+                let btn =
+                    egui::Button::new(RichText::new(label).size(theme::TEXT_CAPTION).color(fg))
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN));
                 if ui.add(btn).clicked() {
                     match tab {
                         TrafficStatTab::Node => self.node_traffic_sort = opt,
@@ -663,17 +710,17 @@ impl VpnApp {
                 TrafficStatTab::Node => ui.add(
                     egui::TextEdit::singleline(&mut self.node_traffic_search)
                         .hint_text(hint)
-                        .desired_width(140.0),
+                        .desired_width(theme::INPUT_W_SM),
                 ),
                 TrafficStatTab::Domain => ui.add(
                     egui::TextEdit::singleline(&mut self.domain_traffic_search)
                         .hint_text(hint)
-                        .desired_width(140.0),
+                        .desired_width(theme::INPUT_W_SM),
                 ),
                 TrafficStatTab::Process => ui.add(
                     egui::TextEdit::singleline(&mut self.process_traffic_search)
                         .hint_text(hint)
-                        .desired_width(140.0),
+                        .desired_width(theme::INPUT_W_SM),
                 ),
                 // 历史 tab 不渲染搜索框（过滤条只有各明细 tab 自己调用，历史 tab 不走这里）
                 TrafficStatTab::History => ui.allocate_response(Vec2::ZERO, Sense::hover()),
@@ -733,7 +780,7 @@ impl VpnApp {
         ui.label(
             RichText::new(format_bytes(total))
                 .strong()
-                .size(14.0)
+                .size(theme::TEXT_SUBHEAD)
                 .color(total_color),
         );
 
@@ -746,7 +793,11 @@ impl VpnApp {
         };
         ui.add_sized(
             [34.0, 16.0],
-            egui::Label::new(RichText::new(pct_str).size(11.0).color(theme::muted())),
+            egui::Label::new(
+                RichText::new(pct_str)
+                    .size(theme::TEXT_CAPTION)
+                    .color(theme::muted()),
+            ),
         );
 
         ui.add_space(6.0);
@@ -802,8 +853,11 @@ impl VpnApp {
         egui::Frame::NONE
             .fill(card_bg)
             .stroke(border_stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 9))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+            .inner_margin(Margin::symmetric(
+                theme::PAD_SUBCARD_X,
+                theme::PAD_SUBCARD_Y,
+            ))
             .show(ui, |ui| {
                 let total_w = ui.available_width();
                 let right_w = 216.0_f32.min((total_w * 0.48).max(120.0));
@@ -830,7 +884,7 @@ impl VpnApp {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         render_rank_badge(ui, rank);
                         ui.add_space(3.0);
-                        ui.label(RichText::new(icon).size(15.0));
+                        ui.label(RichText::new(icon).size(theme::TEXT_SECTION));
                         ui.add_space(2.0);
 
                         ui.vertical(|ui| {
@@ -842,7 +896,10 @@ impl VpnApp {
                             };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(title).strong().size(12.5).color(name_color),
+                                    RichText::new(title)
+                                        .strong()
+                                        .size(theme::TEXT_BODY)
+                                        .color(name_color),
                                 )
                                 .truncate(),
                             );
@@ -857,7 +914,7 @@ impl VpnApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(bytes_summary)
-                                            .size(10.5)
+                                            .size(theme::TEXT_MICRO)
                                             .color(theme::muted()),
                                     )
                                     .truncate(),

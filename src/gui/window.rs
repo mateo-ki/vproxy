@@ -91,10 +91,88 @@ impl VpnApp {
                 .clicked()
         }
 
+        let is_simple = self.is_simple_mode();
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         let mut action_minimize = false;
         let mut action_toggle_max = false;
         let mut action_close = false;
+        let mut action_toggle_mode = false;
+
+        fn title_mode_pill(
+            ui: &Ui,
+            right_x: f32,
+            bar: egui::Rect,
+            is_simple: bool,
+        ) -> (egui::Rect, bool) {
+            let label = if is_simple {
+                "高级模式 ↗"
+            } else {
+                "简洁模式"
+            };
+            let tip = if is_simple {
+                "切换到完整高级模式（恢复侧边栏与全部功能）"
+            } else {
+                "切换到迷你简洁小窗（仅保留开关与节点切换）"
+            };
+            let font = egui::FontId::proportional(11.5);
+            let ink = if is_simple {
+                theme::accent_strong()
+            } else {
+                theme::text_secondary()
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), ink);
+            let pill_w = (galley.size().x + 18.0).max(66.0);
+            let pill_h = 22.0;
+            let cy = bar.center().y;
+            let pill_min_x = (right_x - pill_w).max(bar.min.x + 62.0);
+            let pill_max_x = right_x.max(pill_min_x + 48.0);
+            let pill_rect = egui::Rect::from_min_max(
+                egui::pos2(pill_min_x, cy - pill_h * 0.5),
+                egui::pos2(pill_max_x, cy + pill_h * 0.5),
+            );
+            let hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| pill_rect.contains(p));
+            let fill = if hovered {
+                theme::panel_hover()
+            } else if is_simple {
+                theme::accent_bg()
+            } else {
+                theme::panel()
+            };
+            let stroke_color = if hovered || is_simple {
+                theme::accent()
+            } else {
+                theme::border()
+            };
+            let painter = ui.painter();
+            painter.rect(
+                pill_rect,
+                CornerRadius::same(11),
+                fill,
+                Stroke::new(1.0, stroke_color),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font,
+                if hovered { theme::text_primary() } else { ink },
+            );
+            let clicked = ui
+                .interact(
+                    pill_rect,
+                    ui.id().with("titlebar_mode_toggle"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked();
+            (pill_rect, clicked)
+        }
 
         egui::Panel::top("custom_title_bar")
             .exact_size(BAR_H)
@@ -227,16 +305,18 @@ impl VpnApp {
                             stroke,
                         );
                     }
-                    if ui
-                        .interact(green_rect, ui.id().with("mac_max"), Sense::click())
-                        .on_hover_text(if maximized {
-                            "向下还原"
-                        } else {
-                            "最大化"
-                        })
-                        .clicked()
-                    {
-                        action_toggle_max = true;
+                    if !is_simple {
+                        if ui
+                            .interact(green_rect, ui.id().with("mac_max"), Sense::click())
+                            .on_hover_text(if maximized {
+                                "向下还原"
+                            } else {
+                                "最大化"
+                            })
+                            .clicked()
+                        {
+                            action_toggle_max = true;
+                        }
                     }
 
                     // macOS 经典居中标题
@@ -248,9 +328,19 @@ impl VpnApp {
                         theme::text_primary(),
                     );
 
-                    // 整条标题栏（除红黄绿区域）均可拖拽
-                    let drag_rect =
-                        egui::Rect::from_min_max(egui::pos2(bar.min.x + 72.0, bar.min.y), bar.max);
+                    // 右侧模式切换胶囊 + 标题栏拖拽区域（避开左侧红黄绿灯和右侧胶囊）
+                    let (mode_rect, mode_clicked) =
+                        title_mode_pill(ui, bar.max.x - 10.0, bar, is_simple);
+                    if mode_clicked {
+                        action_toggle_mode = true;
+                    }
+
+                    // 整条标题栏（除红黄绿与模式胶囊区域）均可拖拽
+                    let drag_right = (mode_rect.min.x - 4.0).max(bar.min.x + 72.0);
+                    let drag_rect = egui::Rect::from_min_max(
+                        egui::pos2(bar.min.x + 72.0, bar.min.y),
+                        egui::pos2(drag_right, bar.max.y),
+                    );
                     let drag = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
                     if drag.drag_started() {
                         let now = std::time::Instant::now();
@@ -265,7 +355,7 @@ impl VpnApp {
                                 false
                             };
 
-                        if is_double_click {
+                        if is_double_click && !is_simple {
                             self.last_titlebar_click = None;
                             action_toggle_max = true;
                         } else {
@@ -277,7 +367,13 @@ impl VpnApp {
 
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let buttons_left = bar.max.x - 3.0 * BTN_W;
+                    let btn_count = if is_simple { 2.0 } else { 3.0 };
+                    let buttons_left = bar.max.x - btn_count * BTN_W;
+                    let (mode_rect, mode_clicked) =
+                        title_mode_pill(ui, buttons_left - 8.0, bar, is_simple);
+                    if mode_clicked {
+                        action_toggle_mode = true;
+                    }
 
                     ui.painter().text(
                         egui::pos2(bar.min.x + 14.0, bar.center().y),
@@ -287,9 +383,10 @@ impl VpnApp {
                         theme::text_secondary(),
                     );
 
-                    // 除了右边三个按钮，整条都能拖动窗口；双击切换最大化。
+                    // 除了右边三个按钮和模式胶囊，整条都能拖动窗口；高级模式下双击切换最大化。
+                    let drag_right = (mode_rect.min.x - 4.0).max(bar.min.x);
                     let drag_rect =
-                        egui::Rect::from_min_max(bar.min, egui::pos2(buttons_left, bar.max.y));
+                        egui::Rect::from_min_max(bar.min, egui::pos2(drag_right, bar.max.y));
                     let drag = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
                     if drag.drag_started() {
                         let now = std::time::Instant::now();
@@ -304,7 +401,7 @@ impl VpnApp {
                                 false
                             };
 
-                        if is_double_click {
+                        if is_double_click && !is_simple {
                             self.last_titlebar_click = None;
                             action_toggle_max = true;
                         } else {
@@ -328,26 +425,29 @@ impl VpnApp {
                     ) {
                         action_close = true;
                     }
-                    if title_button(
-                        ui,
-                        cell(1),
-                        "maximize",
-                        if maximized {
-                            Glyph::Restore
-                        } else {
-                            Glyph::Maximize
-                        },
-                        if maximized {
-                            "向下还原"
-                        } else {
-                            "最大化"
-                        },
-                    ) {
+                    if !is_simple
+                        && title_button(
+                            ui,
+                            cell(1),
+                            "maximize",
+                            if maximized {
+                                Glyph::Restore
+                            } else {
+                                Glyph::Maximize
+                            },
+                            if maximized {
+                                "向下还原"
+                            } else {
+                                "最大化"
+                            },
+                        )
+                    {
                         action_toggle_max = true;
                     }
+                    let min_slot = if is_simple { 1 } else { 2 };
                     if title_button(
                         ui,
-                        cell(2),
+                        cell(min_slot),
                         "minimize",
                         Glyph::Minimize,
                         "最小化（按设置收进系统托盘）",
@@ -376,6 +476,9 @@ impl VpnApp {
         }
         if action_close {
             self.request_window_close(&ctx);
+        }
+        if action_toggle_mode {
+            self.toggle_simple_mode();
         }
     }
 
@@ -690,6 +793,11 @@ mod macos_window_close_tests {
 /// 自绘标题栏的高度，和右上角三个按钮各自的宽度。`ui_title_bar` 按它画，
 /// `resize_handle_rects` 也要按同一个数把按钮那一块从缩手感区里挖出去 ——
 /// 两边各写一份迟早会飘，所以收在这儿。
+pub const SIMPLE_WINDOW_SIZE: (f32, f32) = (392.0, 560.0);
+pub const SIMPLE_MIN_WINDOW_SIZE: (f32, f32) = (340.0, 440.0);
+pub const ADVANCED_WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
+pub const ADVANCED_MIN_WINDOW_SIZE: (f32, f32) = (820.0, 520.0);
+
 pub(crate) const TITLE_BAR_H: f32 = 34.0;
 pub(crate) const TITLE_BAR_BTN_W: f32 = 46.0;
 

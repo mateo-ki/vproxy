@@ -346,7 +346,7 @@ impl VpnApp {
                     ui.label(
                         RichText::new("代理内核未运行")
                             .strong()
-                            .size(14.0)
+                            .size(theme::TEXT_SUBHEAD)
                             .color(theme::text_primary()),
                     );
                     ui.add_space(6.0);
@@ -430,7 +430,7 @@ impl VpnApp {
                     let conn_filter_field = ui.add(
                         egui::TextEdit::singleline(&mut self.connections_filter)
                             .hint_text("按进程、域名或 IP 过滤")
-                            .desired_width(170.0),
+                            .desired_width(theme::INPUT_W_MD),
                     );
                     crate::gui::widgets::note_text_field(ui, &conn_filter_field);
                     if !self.connections_filter.is_empty() && ui.button("清空").clicked() {
@@ -528,8 +528,11 @@ impl VpnApp {
                     Frame::NONE
                         .fill(theme::panel())
                         .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(14, 10))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                        .inner_margin(Margin::symmetric(
+                            theme::PAD_TOOLBAR_X,
+                            theme::PAD_TOOLBAR_Y,
+                        ))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
@@ -585,7 +588,7 @@ impl VpnApp {
                                 ui.label(
                                     RichText::new("当前暂无活动的网络连接")
                                         .strong()
-                                        .size(13.5)
+                                        .size(theme::TEXT_SUBHEAD)
                                         .color(theme::text_secondary()),
                                 );
                                 ui.add_space(6.0);
@@ -598,7 +601,7 @@ impl VpnApp {
                                 ui.label(
                                     RichText::new("🎉 太棒了！当前没有未匹配规则的连接")
                                         .strong()
-                                        .size(13.5)
+                                        .size(theme::TEXT_SUBHEAD)
                                         .color(theme::success()),
                                 );
                                 ui.add_space(6.0);
@@ -615,7 +618,7 @@ impl VpnApp {
                                 ui.label(
                                     RichText::new("没有匹配筛选条件的网络连接")
                                         .strong()
-                                        .size(13.5)
+                                        .size(theme::TEXT_SUBHEAD)
                                         .color(theme::text_secondary()),
                                 );
                                 ui.add_space(6.0);
@@ -707,8 +710,11 @@ impl VpnApp {
                                             };
                                             Frame::NONE
                                                 .fill(net_fill)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                                .inner_margin(Margin::symmetric(
+                                                    theme::PAD_PILL_X,
+                                                    theme::PAD_PILL_Y,
+                                                ))
                                                 .show(ui, |ui| {
                                                     ui.label(RichText::new(net_label).small().strong().color(net_color));
                                                 });
@@ -722,8 +728,11 @@ impl VpnApp {
                                                     ui.set_max_width(proc_w);
                                                     Frame::NONE
                                                         .fill(theme::sidebar())
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .inner_margin(Margin::symmetric(6, 2))
+                                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                                        .inner_margin(Margin::symmetric(
+                                                            theme::PAD_PILL_X,
+                                                            theme::PAD_PILL_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             ui.horizontal(|ui| {
                                                                 icon_label(ui, Icon::Terminal, 10.0, theme::muted());
@@ -791,8 +800,11 @@ impl VpnApp {
                                                     ui.set_max_width(rule_w);
                                                     Frame::NONE
                                                         .fill(rule_fill)
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .inner_margin(Margin::symmetric(6, 2))
+                                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                                        .inner_margin(Margin::symmetric(
+                                                            theme::PAD_PILL_X,
+                                                            theme::PAD_PILL_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             let rule_resp = ui.add(egui::Label::new(RichText::new(rule_label).small().strong().color(rule_color)).truncate());
                                                             if rule_resp.hovered() {
@@ -879,7 +891,7 @@ impl VpnApp {
                     let proc_filter_field = ui.add(
                         egui::TextEdit::singleline(&mut self.connections_process_filter)
                             .hint_text("按进程名过滤")
-                            .desired_width(180.0),
+                            .desired_width(theme::INPUT_W_MD),
                     );
                     crate::gui::widgets::note_text_field(ui, &proc_filter_field);
                     if !self.connections_process_filter.is_empty() && ui.button("清空").clicked() {
@@ -902,8 +914,11 @@ impl VpnApp {
                     Frame::NONE
                         .fill(theme::panel())
                         .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(14, 10))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                        .inner_margin(Margin::symmetric(
+                            theme::PAD_TOOLBAR_X,
+                            theme::PAD_TOOLBAR_Y,
+                        ))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
@@ -986,7 +1001,7 @@ impl VpnApp {
                                                     ui.set_max_width(p_name_w);
                                                     Frame::NONE
                                                         .fill(theme::sidebar())
-                                                        .corner_radius(CornerRadius::same(6))
+                                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                                                         .inner_margin(Margin::symmetric(8, 4))
                                                         .show(ui, |ui| {
                                                             ui.horizontal(|ui| {
@@ -1057,7 +1072,7 @@ impl VpnApp {
                     let dns_filter_field = ui.add(
                         egui::TextEdit::singleline(&mut self.connections_dns_filter)
                             .hint_text("按域名、解析 IP、规则或进程过滤")
-                            .desired_width(190.0),
+                            .desired_width(theme::INPUT_W_MD),
                     );
                     crate::gui::widgets::note_text_field(ui, &dns_filter_field);
                     if !self.connections_dns_filter.is_empty() && ui.button("清空").clicked() {
@@ -1071,7 +1086,7 @@ impl VpnApp {
                         other => other.to_string(),
                     };
                     egui::ComboBox::from_id_salt("dns_group_filter_combo")
-                        .width(140.0)
+                        .width(theme::INPUT_W_SM)
                         .selected_text(group_label)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -1284,8 +1299,11 @@ impl VpnApp {
                                                     ui.set_max_width(dns_proc_w);
                                                     Frame::NONE
                                                         .fill(theme::sidebar())
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .inner_margin(Margin::symmetric(6, 2))
+                                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                                        .inner_margin(Margin::symmetric(
+                                                            theme::PAD_PILL_X,
+                                                            theme::PAD_PILL_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             ui.horizontal(|ui| {
                                                                 icon_label(ui, Icon::Terminal, 9.0, theme::muted());
@@ -1303,8 +1321,11 @@ impl VpnApp {
                                             };
                                             Frame::NONE
                                                 .fill(net_fill)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                                .inner_margin(Margin::symmetric(
+                                                    theme::PAD_PILL_X,
+                                                    theme::PAD_PILL_Y,
+                                                ))
                                                 .show(ui, |ui| {
                                                     ui.label(RichText::new(&r.network).small().strong().color(net_color));
                                                 });
@@ -1488,16 +1509,16 @@ impl VpnApp {
             .order(egui::Order::Tooltip)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(theme::MODAL_W_SM)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut is_open)
             .show(ctx, |ui| {
-                ui.set_width(420.0);
+                ui.set_width(theme::MODAL_W_SM);
                 Frame::NONE
                     .fill(theme::panel())
                     .stroke(Stroke::new(1.0, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(16, 14))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                    .inner_margin(Margin::same(theme::PAD_MODAL))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.label(

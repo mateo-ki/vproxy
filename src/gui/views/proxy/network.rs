@@ -25,7 +25,12 @@ impl VpnApp {
                     ui.add_enabled_ui(editable, |ui| {
                         ui.horizontal(|ui| {
                             icon_label(ui, Icon::Plug, 14.0, theme::accent());
-                            ui.label(RichText::new("接管模式架构").strong().size(14.0).color(theme::text_primary()));
+                            ui.label(
+                                RichText::new("接管模式架构")
+                                    .strong()
+                                    .size(theme::TEXT_SUBHEAD)
+                                    .color(theme::text_primary()),
+                            );
                         });
                         ui.add_space(6.0);
 
@@ -35,8 +40,8 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::sidebar())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(3, 3))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                            .inner_margin(Margin::same(3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -59,13 +64,13 @@ impl VpnApp {
                                                 "{} {name}",
                                                 if active { "●" } else { "○" }
                                             ))
-                                            .size(12.0)
+                                            .size(theme::TEXT_CAPTION)
                                             .strong()
                                             .color(text_color),
                                         )
                                         .fill(fill)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(bw, 26.0));
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                        .min_size(Vec2::new(bw, theme::CONTROL_H - 1.0));
                                         if ui.add(btn).clicked() && !active {
                                             self.proxy_config.mode = target_mode;
                                         }
@@ -84,6 +89,36 @@ impl VpnApp {
                             .color(theme::text_secondary()),
                         );
 
+                        #[cfg(target_os = "macos")]
+                        {
+                            if let Ok(exe) = std::env::current_exe() {
+                                if let Some(issue) = crate::platform::classify_macos_app_location(&exe) {
+                                    ui.label(
+                                        RichText::new(format!("⚠️ {issue}"))
+                                            .small()
+                                            .color(Color32::from_rgb(234, 179, 8)),
+                                    );
+                                }
+                            }
+                            if self.proxy_config.mode.has_tun() {
+                                ui.label(
+                                    RichText::new(
+                                        "ℹ️ macOS TUN 后台服务由 Mihomo 托管，首次开启会弹一次系统管理员授权，之后启停与切换节点免密。",
+                                    )
+                                    .small()
+                                    .color(theme::muted()),
+                                );
+                            } else if self.proxy_config.mode.has_system() {
+                                ui.label(
+                                    RichText::new(
+                                        "💡 「系统代理」仅接管支持 HTTP/HTTPS/SOCKS5 的桌面应用；若需接管终端、CLI 工具或全部设备流量，建议开启上方「TUN 模式」或下方的「终端代理」。",
+                                    )
+                                    .small()
+                                    .color(theme::muted()),
+                                );
+                            }
+                        }
+
                         #[cfg(target_os = "linux")]
                         {
                             if self.proxy_config.mode.has_system() {
@@ -96,7 +131,7 @@ impl VpnApp {
                                 }
                             }
                             if self.proxy_config.mode.has_tun() {
-                                let kernel_path = crate::kernel::managed_kernel_path(crate::kernel::KernelKind::Mihomo);
+                                let kernel_path = crate::kernel::managed_kernel_path(self.active_or_preferred_kernel());
                                 if crate::platform::kernel_has_tun_capability(&kernel_path) {
                                     ui.label(RichText::new("✓ Linux CAP_NET_ADMIN 权限就绪").small().color(theme::accent_strong()));
                                 } else {
@@ -119,46 +154,41 @@ impl VpnApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("运行内核");
                             let prev_pref = self.proxy_config.kernel_preference;
-                            egui::ComboBox::from_id_salt("proxy_kernel_preference")
-                                .selected_text(match self.proxy_config.kernel_preference {
+                            let selected_run_text = self.kernel_preference_option_label(
+                                self.proxy_config.kernel_preference,
+                                match self.proxy_config.kernel_preference {
                                     KernelPreference::Auto => "自动选择",
                                     KernelPreference::Mihomo => "Mihomo",
                                     KernelPreference::SingBox => "Sing-box",
                                     KernelPreference::Xray => "Xray",
                                     KernelPreference::Meow => "Meow",
                                     KernelPreference::VpCore => "VP-Core",
-                                })
+                                },
+                            );
+                            egui::ComboBox::from_id_salt("proxy_kernel_preference")
+                                .selected_text(selected_run_text)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::Auto,
-                                        "自动选择",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::Mihomo,
-                                        "Mihomo",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::SingBox,
-                                        "Sing-box",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::Xray,
-                                        "Xray",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::Meow,
-                                        "Meow",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.kernel_preference,
-                                        KernelPreference::VpCore,
-                                        "VP-Core",
-                                    );
+                                    for (pref, base) in [
+                                        (KernelPreference::Auto, "自动选择"),
+                                        (KernelPreference::Mihomo, "Mihomo"),
+                                        (KernelPreference::SingBox, "Sing-box"),
+                                        (KernelPreference::Xray, "Xray"),
+                                        (KernelPreference::Meow, "Meow"),
+                                        (KernelPreference::VpCore, "VP-Core"),
+                                    ] {
+                                        let label = self.kernel_preference_option_label(pref, base);
+                                        let missing = pref
+                                            .kernel()
+                                            .is_some_and(|k| !self.is_kernel_available(k));
+                                        let resp = ui.selectable_value(
+                                            &mut self.proxy_config.kernel_preference,
+                                            pref,
+                                            label,
+                                        );
+                                        if missing {
+                                            resp.on_hover_text("尚未下载，选择后将自动下载该内核");
+                                        }
+                                    }
                                 });
                             if self.proxy_config.kernel_preference != prev_pref {
                                 if !self.supports_chain_proxy() {
@@ -170,54 +200,55 @@ impl VpnApp {
                                     }
                                 }
                                 self.save_proxy_config_quiet();
+                                self.maybe_auto_download_selected_kernel(
+                                    self.proxy_config.kernel_preference,
+                                );
                             }
 
                             ui.add_space(10.0);
                             ui.label("测速内核");
                             let prev_sp_pref = self.proxy_config.speedtest_kernel_preference;
-                            egui::ComboBox::from_id_salt("proxy_speedtest_kernel_preference")
-                                .selected_text(match self.proxy_config.speedtest_kernel_preference {
+                            let selected_sp_text = self.kernel_preference_option_label(
+                                self.proxy_config.speedtest_kernel_preference,
+                                match self.proxy_config.speedtest_kernel_preference {
                                     KernelPreference::Auto => "自动分配",
                                     KernelPreference::VpCore => "VP-Core",
                                     KernelPreference::Mihomo => "Mihomo",
                                     KernelPreference::SingBox => "Sing-box",
                                     KernelPreference::Xray => "Xray",
                                     KernelPreference::Meow => "Meow",
-                                })
+                                },
+                            );
+                            egui::ComboBox::from_id_salt("proxy_speedtest_kernel_preference")
+                                .selected_text(selected_sp_text)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::Auto,
-                                        "自动分配",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::VpCore,
-                                        "VP-Core（极速纯 Rust）",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::Mihomo,
-                                        "Mihomo",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::SingBox,
-                                        "Sing-box",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::Xray,
-                                        "Xray",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.proxy_config.speedtest_kernel_preference,
-                                        KernelPreference::Meow,
-                                        "Meow",
-                                    );
+                                    for (pref, base) in [
+                                        (KernelPreference::Auto, "自动分配"),
+                                        (KernelPreference::VpCore, "VP-Core（极速纯 Rust）"),
+                                        (KernelPreference::Mihomo, "Mihomo"),
+                                        (KernelPreference::SingBox, "Sing-box"),
+                                        (KernelPreference::Xray, "Xray"),
+                                        (KernelPreference::Meow, "Meow"),
+                                    ] {
+                                        let label = self.kernel_preference_option_label(pref, base);
+                                        let missing = pref
+                                            .kernel()
+                                            .is_some_and(|k| !self.is_kernel_available(k));
+                                        let resp = ui.selectable_value(
+                                            &mut self.proxy_config.speedtest_kernel_preference,
+                                            pref,
+                                            label,
+                                        );
+                                        if missing {
+                                            resp.on_hover_text("尚未下载，选择后将自动下载该内核");
+                                        }
+                                    }
                                 });
                             if self.proxy_config.speedtest_kernel_preference != prev_sp_pref {
                                 self.save_proxy_config_quiet();
+                                self.maybe_auto_download_selected_kernel(
+                                    self.proxy_config.speedtest_kernel_preference,
+                                );
                             }
                         });
                         ui.add_space(8.0);
@@ -232,24 +263,32 @@ impl VpnApp {
                                     .range(1..=u16::MAX),
                             );
                             ui.checkbox(&mut self.proxy_config.allow_lan, "允许局域网");
+                            let term_tip = if cfg!(target_os = "macos") {
+                                "向 ~/.zshrc 等 shell 配置及 launchctl 写入代理变量，并同步 Git 全局代理；\n\
+                                 关闭时仅移除 VProxy 写入的区块，保留你原有的环境变量。新开终端生效。"
+                            } else {
+                                "把变量写进 HKCU\\Environment 并自动配置 Git 全局代理，停止时清除；\n\
+                                 只清我们自己写的值，你原有的代理变量不会被碰。新开终端立即生效。"
+                            };
                             let term_cb = ui.checkbox(
                                 &mut self.proxy_config.terminal_proxy,
                                 "终端代理（写入环境变量并自动同步 Git 全局代理）",
-                            ).on_hover_text(
-                                "把变量写进 HKCU\\Environment 并自动配置 Git 全局代理，停止时清除；\n\
-                                 只清我们自己写的值，你原有的代理变量不会被碰。新开终端立即生效。",
-                            );
+                            ).on_hover_text(term_tip);
                             if term_cb.changed() {
                                 let new_state = self.proxy_config.terminal_proxy;
                                 self.save_proxy_config_quiet();
                                 let port = self.proxy_status.mixed_port;
                                 if self.proxy_status.local_proxy_active() {
                                     if new_state {
-                                        let _ = crate::system_proxy::terminal::enable(port);
-                                        self.status = format!("终端代理已即时开启 (端口 {port})，已同步 Git 代理");
+                                        self.status = match crate::system_proxy::terminal::enable(port) {
+                                            Ok(_) => format!("终端代理已即时开启 (端口 {port})，已同步 Git 代理"),
+                                            Err(err) => format!("终端代理启用失败: {err}"),
+                                        };
                                     } else {
-                                        let _ = crate::system_proxy::terminal::disable();
-                                        self.status = "终端代理已即时关闭，已还原 Git 代理".into();
+                                        self.status = match crate::system_proxy::terminal::disable() {
+                                            Ok(_) => "终端代理已即时关闭，已还原 Git 代理".into(),
+                                            Err(err) => format!("终端代理关闭失败: {err}"),
+                                        };
                                     }
                                 }
                             }
@@ -410,8 +449,8 @@ impl VpnApp {
                         .add_enabled(
                             !self.kernel_busy,
                             egui::Button::new("检查更新")
-                                .min_size(Vec2::new(0.0, 27.0))
-                                .corner_radius(CornerRadius::same(6)),
+                                .min_size(Vec2::new(0.0, theme::CONTROL_H))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN)),
                         )
                         .clicked()
                     {
@@ -498,7 +537,7 @@ impl VpnApp {
 
         let is_running = self.proxy_status.kernel == Some(kernel.kind);
         let is_preferred = self.proxy_config.kernel_preference == KernelPreference::Auto
-            && kernel.kind == KernelKind::Mihomo
+            && kernel.kind == KernelKind::VpCore
             || match self.proxy_config.kernel_preference {
                 KernelPreference::Mihomo => kernel.kind == KernelKind::Mihomo,
                 KernelPreference::SingBox => kernel.kind == KernelKind::SingBox,
@@ -537,8 +576,11 @@ impl VpnApp {
         Frame::NONE
             .fill(card_bg)
             .stroke(card_stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+            .inner_margin(Margin::symmetric(
+                theme::PAD_SUBCARD_X,
+                theme::PAD_SUBCARD_Y,
+            ))
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
 
@@ -571,7 +613,7 @@ impl VpnApp {
                         egui::Label::new(
                             RichText::new(kernel.kind.display_name())
                                 .strong()
-                                .size(13.5)
+                                .size(theme::TEXT_SUBHEAD)
                                 .color(theme::text_primary()),
                         )
                         .truncate(),
@@ -828,7 +870,7 @@ impl VpnApp {
                                 "✅ 已是最新"
                             };
                             let btn = egui::Button::new(RichText::new(btn_label).small().strong())
-                                .min_size(Vec2::new(0.0, 27.0))
+                                .min_size(Vec2::new(0.0, theme::CONTROL_H))
                                 .fill(if can_update || !kernel.available {
                                     theme::accent_bg()
                                 } else {
@@ -842,9 +884,11 @@ impl VpnApp {
                                         theme::border_subtle()
                                     },
                                 ))
-                                .corner_radius(CornerRadius::same(6));
+                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN));
 
-                            let mut resp = ui.add_enabled(can_update || !kernel.available, btn);
+                            let btn_enabled =
+                                !self.kernel_busy && (can_update || !kernel.available);
+                            let mut resp = ui.add_enabled(btn_enabled, btn);
                             if can_update && kernel_in_use {
                                 resp = resp.on_hover_text(
                                     "内核运行中：更新完成后将自动重启代理以启用新内核",
@@ -855,10 +899,10 @@ impl VpnApp {
                             }
 
                             let history_btn = egui::Button::new(RichText::new("历史版本").small())
-                                .min_size(Vec2::new(0.0, 27.0))
+                                .min_size(Vec2::new(0.0, theme::CONTROL_H))
                                 .fill(theme::sidebar())
                                 .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                                .corner_radius(CornerRadius::same(6));
+                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN));
                             if ui
                                 .add_enabled(!self.kernel_busy, history_btn)
                                 .on_hover_text("查看官方历史发布版本并下载替换当前内核")
@@ -883,8 +927,11 @@ impl VpnApp {
         Frame::NONE
             .fill(theme::sidebar())
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(234, 179, 8).linear_multiply(0.6)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 10))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+            .inner_margin(Margin::symmetric(
+                theme::PAD_TOOLBAR_X,
+                theme::PAD_TOOLBAR_Y,
+            ))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     icon_label(ui, Icon::Lightbulb, 15.0, Color32::from_rgb(234, 179, 8));
@@ -1051,3 +1098,88 @@ fn blend_tint(base: Color32, tint: Color32, factor: f32) -> Color32 {
 }
 
 pub use crate::kernel::clean_kernel_version;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{KernelInfo, KernelUpdateProgress, KernelUpdateStage};
+
+    #[test]
+    fn missing_kernel_option_has_badge_and_status_bar_shows_downloading() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        app.kernels = vec![
+            KernelInfo {
+                kind: KernelKind::Mihomo,
+                path: Some("mihomo.exe".into()),
+                version: Some("v1.19.35".into()),
+                available: true,
+                message: String::new(),
+            },
+            KernelInfo {
+                kind: KernelKind::SingBox,
+                path: None,
+                version: None,
+                available: false,
+                message: String::new(),
+            },
+        ];
+
+        assert_eq!(
+            app.kernel_preference_option_label(KernelPreference::Mihomo, "Mihomo"),
+            "Mihomo"
+        );
+        assert_eq!(
+            app.kernel_preference_option_label(KernelPreference::SingBox, "Sing-box"),
+            "Sing-box · 未下载 ↓"
+        );
+
+        app.kernel_busy = true;
+        app.kernel_progress = Some(KernelUpdateProgress {
+            kind: KernelKind::SingBox,
+            stage: KernelUpdateStage::Downloading,
+            downloaded: 50,
+            total: 100,
+            bytes_per_second: 1024.0,
+            message: String::new(),
+        });
+        assert_eq!(
+            app.kernel_preference_option_label(KernelPreference::SingBox, "Sing-box"),
+            "Sing-box · 下载中…"
+        );
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = crate::gui::run_test_ui(&ctx, input, |ui| {
+            eframe::App::ui(&mut app, ui, &mut frame);
+        });
+
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::epaint::ClippedShape, out: &mut Vec<String>) {
+            match &shape.shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        if let egui::Shape::Text(t) = item {
+                            out.push(t.galley.text().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in &out.shapes {
+            collect(s, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "内核下载中 · Sing-box 50%"),
+            "状态栏应显示「内核下载中 · Sing-box 50%」，实际={texts:?}"
+        );
+    }
+}

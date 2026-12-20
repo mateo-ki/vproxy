@@ -335,14 +335,224 @@ pub fn disable() -> Result<TerminalProxyReport> {
     Ok(report)
 }
 
-#[cfg(not(windows))]
-pub fn enable(_port: u16) -> Result<TerminalProxyReport> {
-    Err(anyhow!("仅 Windows 支持写入终端代理环境变量"))
+#[cfg(any(target_os = "macos", test))]
+const SHELL_BLOCK_START: &str = "# >>> VProxy Terminal Proxy >>>";
+#[cfg(any(target_os = "macos", test))]
+const SHELL_BLOCK_END: &str = "# <<< VProxy Terminal Proxy <<<";
+
+#[cfg(any(target_os = "macos", test))]
+fn render_shell_proxy_block(port: u16) -> String {
+    let http = format!("http://127.0.0.1:{port}");
+    let socks = format!("socks5://127.0.0.1:{port}");
+    format!(
+        "{SHELL_BLOCK_START}\n\
+         export HTTP_PROXY=\"{http}\"\n\
+         export HTTPS_PROXY=\"{http}\"\n\
+         export ALL_PROXY=\"{socks}\"\n\
+         export http_proxy=\"{http}\"\n\
+         export https_proxy=\"{http}\"\n\
+         export all_proxy=\"{socks}\"\n\
+         export NO_PROXY=\"{NO_PROXY_VALUE}\"\n\
+         export no_proxy=\"{NO_PROXY_VALUE}\"\n\
+         {SHELL_BLOCK_END}"
+    )
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", test))]
+fn remove_shell_proxy_block(content: &str) -> (String, bool) {
+    let mut out = String::with_capacity(content.len());
+    let mut inside = false;
+    let mut changed = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == SHELL_BLOCK_START {
+            inside = true;
+            changed = true;
+            continue;
+        }
+        if inside {
+            if trimmed == SHELL_BLOCK_END {
+                inside = false;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if inside {
+        // 缺少结束标记时不做截断，原样保留文件，避免误删后续用户配置。
+        return (content.to_string(), false);
+    }
+    let trimmed = out.trim_end_matches('\n').to_string();
+    if trimmed.is_empty() {
+        (String::new(), changed)
+    } else {
+        (format!("{trimmed}\n"), changed)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn upsert_shell_proxy_block(content: &str, port: u16) -> String {
+    let (cleaned, _) = remove_shell_proxy_block(content);
+    let block = render_shell_proxy_block(port);
+    if cleaned.trim().is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{cleaned}\n{block}\n")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_git_global_proxy_macos(server: Option<&str>) {
+    let server_owned = server.map(str::to_string);
+    std::thread::Builder::new()
+        .name("git-proxy-sync".into())
+        .spawn(move || match server_owned {
+            Some(addr) => {
+                let _ = std::process::Command::new("git")
+                    .args(["config", "--global", "http.proxy", &addr])
+                    .output();
+                let _ = std::process::Command::new("git")
+                    .args(["config", "--global", "https.proxy", &addr])
+                    .output();
+            }
+            None => {
+                for key in ["http.proxy", "https.proxy"] {
+                    if let Ok(output) = std::process::Command::new("git")
+                        .args(["config", "--global", "--get", key])
+                        .output()
+                    {
+                        let current = String::from_utf8_lossy(&output.stdout);
+                        if is_ours(&current) {
+                            let _ = std::process::Command::new("git")
+                                .args(["config", "--global", "--unset", key])
+                                .output();
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(target_os = "macos")]
+pub fn enable(port: u16) -> Result<TerminalProxyReport> {
+    if crate::diag::enabled() {
+        return Err(anyhow!(crate::diag::BLOCKED));
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("无法定位 HOME 目录，无法写入终端代理配置"))?;
+    let http = format!("http://127.0.0.1:{port}");
+    let socks = format!("socks5://127.0.0.1:{port}");
+
+    let mut report = TerminalProxyReport {
+        written: Vec::new(),
+        removed: Vec::new(),
+        untouched: Vec::new(),
+    };
+
+    // ~/.zshrc 默认必定维护；若用户已用 bash，则仅在对应 rc 文件已存在时同步写入。
+    let zshrc = home.join(".zshrc");
+    let mut targets = vec![zshrc];
+    for candidate in [".zprofile", ".bash_profile", ".bashrc"] {
+        let p = home.join(candidate);
+        if p.exists() {
+            targets.push(p);
+        }
+    }
+    for path in targets {
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(anyhow!(
+                    "读取 {} 失败，已中止写入以免破坏原有配置: {e}",
+                    path.display()
+                ))
+            }
+        };
+        let next = upsert_shell_proxy_block(&existing, port);
+        std::fs::write(&path, next).map_err(|e| anyhow!("写入 {} 失败: {e}", path.display()))?;
+    }
+
+    for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["setenv", var, &http])
+            .output();
+        report.written.push(var.to_owned());
+    }
+    for var in ["ALL_PROXY", "all_proxy"] {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["setenv", var, &socks])
+            .output();
+        report.written.push(var.to_owned());
+    }
+    for var in ["NO_PROXY", "no_proxy"] {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["setenv", var, NO_PROXY_VALUE])
+            .output();
+    }
+    report.written.push(NO_PROXY_VAR.to_owned());
+
+    sync_git_global_proxy_macos(Some(&http));
+    Ok(report)
+}
+
+#[cfg(target_os = "macos")]
 pub fn disable() -> Result<TerminalProxyReport> {
-    Err(anyhow!("仅 Windows 支持写入终端代理环境变量"))
+    if crate::diag::enabled() {
+        return Err(anyhow!(crate::diag::BLOCKED));
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow!("无法定位 HOME 目录，无法清除终端代理配置"))?;
+
+    let mut report = TerminalProxyReport {
+        written: Vec::new(),
+        removed: Vec::new(),
+        untouched: Vec::new(),
+    };
+
+    for candidate in [".zshrc", ".zprofile", ".bash_profile", ".bashrc"] {
+        let path = home.join(candidate);
+        if !path.exists() {
+            continue;
+        }
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let (next, changed) = remove_shell_proxy_block(&existing);
+            if changed {
+                std::fs::write(&path, next)
+                    .map_err(|e| anyhow!("清理 {} 失败: {e}", path.display()))?;
+            }
+        }
+    }
+
+    for var in PROXY_VARS.into_iter().chain([NO_PROXY_VAR, "no_proxy"]) {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["unsetenv", var])
+            .output();
+        report.removed.push(var.to_owned());
+    }
+
+    sync_git_global_proxy_macos(None);
+    Ok(report)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn enable(_port: u16) -> Result<TerminalProxyReport> {
+    Err(anyhow!(
+        "Linux 请在终端执行 `export http_proxy=http://127.0.0.1:端口 https_proxy=http://127.0.0.1:端口` 或开启 TUN 模式"
+    ))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn disable() -> Result<TerminalProxyReport> {
+    Err(anyhow!(
+        "Linux 请在终端执行 `unset http_proxy https_proxy all_proxy` 取消代理环境变量"
+    ))
 }
 
 #[cfg(test)]
@@ -385,5 +595,30 @@ mod tests {
         // Delete
         delete_env_value(test_var).expect("delete should succeed");
         assert_eq!(read_env_value(test_var), None);
+    }
+
+    #[test]
+    fn macos_shell_block_upsert_and_remove_preserves_user_lines() {
+        let initial = "export PATH=\"$HOME/bin:$PATH\"\nalias ll='ls -la'\n";
+        let updated = upsert_shell_proxy_block(initial, 9980);
+        assert!(updated.contains("export PATH=\"$HOME/bin:$PATH\""));
+        assert!(updated.contains("export HTTPS_PROXY=\"http://127.0.0.1:9980\""));
+        assert!(updated.contains("export ALL_PROXY=\"socks5://127.0.0.1:9980\""));
+
+        let updated2 = upsert_shell_proxy_block(&updated, 17890);
+        assert_eq!(updated2.matches(SHELL_BLOCK_START).count(), 1);
+        assert!(updated2.contains("17890"));
+        assert!(!updated2.contains("9980"));
+
+        let (cleaned, changed) = remove_shell_proxy_block(&updated2);
+        assert!(changed);
+        assert_eq!(cleaned, initial);
+
+        let broken = format!(
+            "{SHELL_BLOCK_START}\nexport HTTP_PROXY=\"http://127.0.0.1:9980\"\nexport KEEP_ME=1\n"
+        );
+        let (kept, broken_changed) = remove_shell_proxy_block(&broken);
+        assert!(!broken_changed);
+        assert_eq!(kept, broken);
     }
 }

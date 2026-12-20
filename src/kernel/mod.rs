@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -28,12 +28,12 @@ pub enum KernelKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelPreference {
-    #[default]
     Auto,
     Mihomo,
     SingBox,
     Xray,
     Meow,
+    #[default]
     VpCore,
 }
 
@@ -625,11 +625,16 @@ pub fn select_proxy_kernel_preference_with(
             ));
         }
         if !available(kind) {
-            // 点名要的内核没安装时，如果有 Mihomo 且支持该协议，默认退回 Mihomo
-            if available(KernelKind::Mihomo) && KernelKind::Mihomo.supports_proxy_protocol(protocol)
-            {
-                tracing::warn!(kernel = %kind.display_name(), "未找到该内核可执行文件，默认回退到 Mihomo");
-                return Ok(KernelKind::Mihomo);
+            // 点名要的内核没安装时，若有 Mihomo 或 Sing-box 可用且支持该协议，平滑回退
+            for fallback in [KernelKind::Mihomo, KernelKind::SingBox] {
+                if available(fallback) && fallback.supports_proxy_protocol(protocol) {
+                    tracing::warn!(
+                        kernel = %kind.display_name(),
+                        fallback = %fallback.display_name(),
+                        "未找到该内核可执行文件，回退到已安装内核"
+                    );
+                    return Ok(fallback);
+                }
             }
             return Err(anyhow::anyhow!("未找到 {} 可执行文件", kind.display_name()));
         }
@@ -669,8 +674,33 @@ fn select_proxy_kernel_preference_for_node_base(
     preference: KernelPreference,
     allow_xray: bool,
     has_tun: bool,
+    prefer_mihomo_tun: bool,
     available: impl Fn(KernelKind) -> bool,
 ) -> Result<(KernelKind, Option<String>)> {
+    if prefer_mihomo_tun {
+        if !KernelKind::Mihomo.supports_proxy_protocol(&node.protocol) {
+            return Err(anyhow::anyhow!(
+                "macOS TUN 模式当前仅支持 Mihomo，暂不支持 {} 协议，请切回「系统代理」或改选节点",
+                node.protocol
+            ));
+        }
+        if !available(KernelKind::Mihomo) {
+            return Err(anyhow::anyhow!(
+                "macOS TUN 模式当前仅支持 Mihomo，请先下载安装 Mihomo 内核"
+            ));
+        }
+        let notice = preference
+            .kernel()
+            .filter(|k| *k != KernelKind::Mihomo)
+            .map(|k| {
+                format!(
+                    "macOS TUN 后台服务当前仅支持 Mihomo，已自动切换由 Mihomo 运行（原偏好：{}）",
+                    k.display_name()
+                )
+            });
+        return Ok((KernelKind::Mihomo, notice));
+    }
+
     if let Some(kind) = preference.kernel() {
         // 1. Meow 特殊缺陷排查（Windows TUN 环路、XHTTP/SplitHTTP、ECH 等）
         if kind == KernelKind::Meow {
@@ -824,10 +854,34 @@ pub fn select_proxy_kernel_preference_for_node_with(
     has_tun: bool,
     available: impl Fn(KernelKind) -> bool,
 ) -> Result<(KernelKind, Option<String>)> {
+    select_proxy_kernel_preference_for_node_with_platform(
+        node,
+        preference,
+        allow_xray,
+        has_tun,
+        cfg!(target_os = "macos") && has_tun,
+        available,
+    )
+}
+
+pub fn select_proxy_kernel_preference_for_node_with_platform(
+    node: &Node,
+    preference: KernelPreference,
+    allow_xray: bool,
+    has_tun: bool,
+    prefer_mihomo_tun: bool,
+    available: impl Fn(KernelKind) -> bool,
+) -> Result<(KernelKind, Option<String>)> {
     let (kind, notice) = select_proxy_kernel_preference_for_node_base(
-        node, preference, allow_xray, has_tun, &available,
+        node,
+        preference,
+        allow_xray,
+        has_tun,
+        prefer_mihomo_tun,
+        &available,
     )?;
     if kind != KernelKind::VpCore
+        && !prefer_mihomo_tun
         && node_uses_xhttp_transport(node)
         && KernelKind::VpCore.supports_proxy_protocol(&node.protocol)
         && is_node_incompatible_with_vpcore(node).is_none()
@@ -867,6 +921,12 @@ pub fn missing_kernel_for(
     system_mode: bool,
     available: impl Fn(KernelKind) -> bool,
 ) -> Option<KernelKind> {
+    if cfg!(target_os = "macos")
+        && !system_mode
+        && KernelKind::Mihomo.supports_proxy_protocol(protocol)
+    {
+        return (!available(KernelKind::Mihomo)).then_some(KernelKind::Mihomo);
+    }
     if let Some(kind) = preference.kernel() {
         // Xray 在 TUN 下是"不支持"，不是"没装"，别拿下载框去挡。
         if kind == KernelKind::Xray && !system_mode {
@@ -1240,28 +1300,65 @@ pub async fn read_kernel_version(kind: KernelKind, path: &Path) -> Result<Option
     read_kernel_version_with_env(kind, path, &[]).await
 }
 
+async fn run_version_command_once(
+    path: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new(path);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.args(args);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
+    command.output().await
+}
+
 async fn read_kernel_version_with_env(
     kind: KernelKind,
     path: &Path,
     env: &[(&str, &str)],
 ) -> Result<Option<String>> {
-    let mut command = Command::new(path);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    command.args(kind.version_args());
-    #[cfg(windows)]
-    {
-        command.creation_flags(0x0800_0000);
-    }
     // 必须带超时：`output()` 会一直等子进程退出，某个内核挂住就会让整条
     // 探测链（以及依赖它的更新检查）永远不返回。
     // 在虚拟机 (VirtualBox) 或 Windows Defender 开启时，首次拉起全新 exe 会被 Defender
-    // 实时查毒扫描 5~10 秒，因此探测超时放宽到 15 秒，避免误杀首次启动。
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("读取版本超时 (15s): {}", path.display()))?
-        .with_context(|| format!("执行 {} 失败", path.display()))?;
+    // 实时查毒扫描 5~10 秒（有时还会先占用文件返回 os error 32），因此对共享锁短暂退避重试。
+    const SHARING_RETRY_MS: [u64; 5] = [250, 500, 800, 1200, 1500];
+    let args = kind.version_args();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(18);
+    let mut attempt = 0usize;
+    let output = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!("读取版本超时 (15s): {}", path.display()));
+        }
+        let step_timeout = remaining.min(std::time::Duration::from_secs(15));
+        match tokio::time::timeout(step_timeout, run_version_command_once(path, args, env)).await {
+            Ok(Ok(output)) => break output,
+            Ok(Err(err)) if err.raw_os_error() == Some(32) && attempt < SHARING_RETRY_MS.len() => {
+                let wait = std::time::Duration::from_millis(SHARING_RETRY_MS[attempt]);
+                attempt += 1;
+                tracing::debug!(
+                    kernel = kind.display_name(),
+                    path = %path.display(),
+                    attempt,
+                    "探测暂存内核命中共享锁 (os error 32)，等待杀软释放后重试"
+                );
+                tokio::time::sleep(wait).await;
+            }
+            Ok(Err(err)) => {
+                return Err(
+                    anyhow::Error::new(err).context(format!("执行 {} 失败", path.display()))
+                );
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!("读取版本超时 (15s): {}", path.display()));
+            }
+        }
+    };
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1389,6 +1486,25 @@ Use tags: with_gvisor
         assert_eq!(
             missing_with("quantum-tunnel", KernelPreference::Auto, true, &[]),
             None
+        );
+    }
+
+    #[test]
+    fn default_kernel_preference_is_vp_core() {
+        assert_eq!(KernelPreference::default(), KernelPreference::VpCore);
+        assert_eq!(
+            KernelPreference::default().kernel(),
+            Some(KernelKind::VpCore)
+        );
+        let proxy_defaults = crate::proxy::MihomoConfigOptions::default();
+        assert_eq!(proxy_defaults.kernel_preference, KernelPreference::VpCore);
+        assert_eq!(
+            proxy_defaults.speedtest_kernel_preference,
+            KernelPreference::VpCore
+        );
+        assert_eq!(
+            crate::speedtest::SpeedTestOptions::default().kernel_preference,
+            KernelPreference::VpCore
         );
     }
 
@@ -1761,9 +1877,10 @@ Use tags: with_gvisor
 
         // 4. 普通 vless（ws）不受影响，仍走 mihomo
         let normal = mk_node("ws", "type=ws");
-        let (kind, notice) = select_proxy_kernel_preference_for_node_with(
+        let (kind, notice) = select_proxy_kernel_preference_for_node_with_platform(
             &normal,
             KernelPreference::Auto,
+            false,
             false,
             false,
             both,
@@ -1771,6 +1888,33 @@ Use tags: with_gvisor
         .unwrap();
         assert_eq!(kind, KernelKind::Mihomo);
         assert!(notice.is_none());
+
+        // 5. macOS TUN 模式：无论 Auto 或手动偏好其它内核，只要 Mihomo 支持该协议就切换至 Mihomo
+        let mut wg = mk_node("tcp", "");
+        wg.protocol = "wireguard".into();
+        let all = |_k: KernelKind| true;
+        let (kind, _) = select_proxy_kernel_preference_for_node_with_platform(
+            &wg,
+            KernelPreference::Auto,
+            false,
+            true,
+            true,
+            all,
+        )
+        .unwrap();
+        assert_eq!(kind, KernelKind::Mihomo);
+
+        let (kind, notice) = select_proxy_kernel_preference_for_node_with_platform(
+            &wg,
+            KernelPreference::SingBox,
+            false,
+            true,
+            true,
+            all,
+        )
+        .unwrap();
+        assert_eq!(kind, KernelKind::Mihomo);
+        assert!(notice.is_some_and(|n| n.contains("Mihomo")));
 
         // 5. 点名 Meow + xhttp：Meow 不兼容回退后仍应升级到 VpCore
         let meow_both =

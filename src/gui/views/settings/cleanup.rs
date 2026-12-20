@@ -543,12 +543,15 @@ impl VpnApp {
                     if total_count > 0 {
                         let clean_resp = egui::Frame::NONE
                             .fill(theme::primary_btn())
-                            .corner_radius(egui::CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 3))
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_BTN))
+                            .inner_margin(egui::Margin::symmetric(
+                                theme::PAD_COMPACT_X,
+                                theme::PAD_PILL_Y + 1,
+                            ))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("全部清理")
-                                        .size(11.5)
+                                        .size(theme::TEXT_CAPTION)
                                         .strong()
                                         .color(theme::on_primary()),
                                 );
@@ -609,7 +612,8 @@ impl VpnApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         icon_label(ui, category.icon(), 15.0, theme::accent());
-                        let title_resp = ui.label(RichText::new(category.title()).size(13.0));
+                        let title_resp =
+                            ui.label(RichText::new(category.title()).size(theme::TEXT_BODY));
                         title_resp.on_hover_text(category.description());
                         if cat_count > 0 {
                             status_badge(
@@ -623,7 +627,7 @@ impl VpnApp {
                                 if ui
                                     .link(
                                         RichText::new("清理")
-                                            .size(12.0)
+                                            .size(theme::TEXT_CAPTION)
                                             .strong()
                                             .color(theme::accent_strong()),
                                     )
@@ -638,7 +642,9 @@ impl VpnApp {
                                 }
                             } else {
                                 ui.label(
-                                    RichText::new("暂无残留").size(11.5).color(theme::muted()),
+                                    RichText::new("暂无残留")
+                                        .size(theme::TEXT_CAPTION)
+                                        .color(theme::muted()),
                                 );
                             }
                         });
@@ -659,12 +665,12 @@ impl VpnApp {
                                     ui.label(
                                         RichText::new(&item.name)
                                             .monospace()
-                                            .size(11.5)
+                                            .size(theme::TEXT_CAPTION)
                                             .color(theme::text_primary()),
                                     );
                                     ui.label(
                                         RichText::new(format_bytes(item.size))
-                                            .size(11.0)
+                                            .size(theme::TEXT_CAPTION)
                                             .color(theme::muted()),
                                     );
                                     ui.with_layout(

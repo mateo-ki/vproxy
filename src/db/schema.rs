@@ -228,6 +228,8 @@ impl Database {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
+        self.ensure_column("settings", "ui_renderer", "TEXT NOT NULL DEFAULT 'auto'")
+            .await?;
         self.ensure_column(
             "settings",
             "failover_latency_ms",
@@ -337,7 +339,7 @@ impl Database {
         self.ensure_column(
             "settings",
             "dashboard_ui_mode",
-            "TEXT NOT NULL DEFAULT 'compact'",
+            "TEXT NOT NULL DEFAULT 'advanced'",
         )
         .await?;
 

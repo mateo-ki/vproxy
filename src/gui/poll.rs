@@ -422,6 +422,10 @@ impl VpnApp {
                                 // 重启后，设置页显示的是默认值，动一下滑杆就把真配置写回去了。
                                 self.settings_seeded = true;
                                 self.sync_edit_settings();
+                                self.applied_simple_mode =
+                                    Some(crate::models::is_simple_dashboard_mode(
+                                        &self.settings.dashboard_ui_mode,
+                                    ));
                             } else if !self.settings_dirty() && !self.settings_saving {
                                 self.sync_edit_settings();
                             }
@@ -444,29 +448,39 @@ impl VpnApp {
                         BgMsg::Settings(Err(e)) => self.status = format!("加载设置失败: {e}"),
                         BgMsg::SettingsSaved(Ok(s)) => {
                             self.settings_saving = false;
+                            if self.settings_resave_pending {
+                                // 在上一笔保存落盘期间用户又改了模式或滑杆等配置，不覆盖当前编辑态并立刻补存最新快照。
+                                self.settings_resave_pending = false;
+                                self.save_settings();
+                                continue;
+                            }
                             // 数据库保存后，同步当前用户的登录启动项。
                             let prev_startup = self.settings.launch_at_startup;
                             self.settings = s;
                             self.sync_edit_settings();
-                            self.status = "设置已保存".into();
+                            if !self.kernel_busy {
+                                self.status = "设置已保存".into();
+                            }
                             if self.settings.launch_at_startup != prev_startup {
                                 let ok = crate::platform::sync_launch_at_startup(
                                     self.settings.launch_at_startup,
                                 );
-                                if ok {
-                                    self.status = if self.settings.launch_at_startup {
-                                        if cfg!(target_os = "macos") {
-                                            "设置已保存：登录自动启动并连接已开启".into()
+                                if !self.kernel_busy {
+                                    if ok {
+                                        self.status = if self.settings.launch_at_startup {
+                                            if cfg!(target_os = "macos") {
+                                                "设置已保存：登录自动启动并连接已开启".into()
+                                            } else {
+                                                "设置已保存：登录自动启动已开启".into()
+                                            }
                                         } else {
-                                            "设置已保存：登录自动启动已开启".into()
-                                        }
+                                            "设置已保存：登录自动启动已关闭".into()
+                                        };
                                     } else {
-                                        "设置已保存：登录自动启动已关闭".into()
-                                    };
-                                } else {
-                                    self.status =
-                                        "设置已保存，但用户登录启动项写入失败（详见 startup.log）"
-                                            .into();
+                                        self.status =
+                                            "设置已保存，但用户登录启动项写入失败（详见 startup.log）"
+                                                .into();
+                                    }
                                 }
                                 crate::startup_log(&format!(
                                     "[登录自动启动] 已同步为 {}（当前用户启动项）",
@@ -476,7 +490,12 @@ impl VpnApp {
                         }
                         BgMsg::SettingsSaved(Err(e)) => {
                             self.settings_saving = false;
-                            self.status = format!("保存设置失败: {e}");
+                            if self.settings_resave_pending {
+                                self.settings_resave_pending = false;
+                                self.save_settings();
+                            } else {
+                                self.status = format!("保存设置失败: {e}");
+                            }
                         }
                         BgMsg::FetchAllDone(Ok(results)) => {
                             self.busy = false;
@@ -1044,9 +1063,32 @@ impl VpnApp {
                             }
                         }
                         BgMsg::KernelProgress(progress) => {
+                            self.status = if progress.total > 0 {
+                                let pct = ((progress.downloaded as f64 / progress.total as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!(
+                                    "内核下载中：{} · {} {pct:.0}%",
+                                    progress.kind.display_name(),
+                                    progress.stage.label()
+                                )
+                            } else if progress.message.trim().is_empty() {
+                                format!(
+                                    "内核下载中：{} · {}...",
+                                    progress.kind.display_name(),
+                                    progress.stage.label()
+                                )
+                            } else {
+                                format!(
+                                    "内核下载中：{} · {}",
+                                    progress.kind.display_name(),
+                                    progress.message
+                                )
+                            };
                             self.kernel_progress = Some(progress);
                         }
                         BgMsg::KernelUpdated(result) => {
+                            let was_auto_prepare = std::mem::take(&mut self.prepare_in_flight);
                             self.kernel_busy = false;
                             self.kernel_progress = None;
                             match result {
@@ -1076,13 +1118,22 @@ impl VpnApp {
                                 }
                                 Err(error) => {
                                     self.restart_after_kernel_update = false;
-                                    if self.prepare_attempts > 0 && !Self::kernel_installed() {
+                                    if was_auto_prepare && !Self::kernel_installed() {
+                                        // 冷却时间从本轮尝试「结束」起算，避免单次下载超过 90s 后下一轮立刻连发。
+                                        self.prepare_last_at = Some(std::time::Instant::now());
+                                        if error.contains("已取消")
+                                            || self
+                                                .kernel_cancel
+                                                .load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            self.prepare_attempts = prepare::MAX_AUTO_ATTEMPTS;
+                                        }
                                         crate::startup_log(&format!(
                                             "[预备] 第 {}/{} 次自动下载失败: {error}{}",
                                             self.prepare_attempts,
                                             prepare::MAX_AUTO_ATTEMPTS,
                                             if self.prepare_attempts >= prepare::MAX_AUTO_ATTEMPTS {
-                                                " —— 次数用完，之后不再自己动，需要他手动下"
+                                                " —— 次数用完或已取消，之后不再自动重下"
                                             } else {
                                                 ""
                                             }
@@ -1329,12 +1380,14 @@ impl VpnApp {
                             }
                             match result {
                                 Ok(saved) => {
-                                    self.status = saved
-                                        .status_message(matches!(
-                                            self.proxy_status.state,
-                                            ProxyState::Running | ProxyState::Degraded
-                                        ))
-                                        .into();
+                                    if !self.kernel_busy {
+                                        self.status = saved
+                                            .status_message(matches!(
+                                                self.proxy_status.state,
+                                                ProxyState::Running | ProxyState::Degraded
+                                            ))
+                                            .into();
+                                    }
                                     self.set_proxy_config(saved.config);
                                     let pending_matchers =
                                         std::mem::take(&mut self.pending_rule_conn_prune);

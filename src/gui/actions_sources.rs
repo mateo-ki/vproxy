@@ -64,6 +64,10 @@ impl VpnApp {
     }
 
     pub(crate) fn save_source_form(&mut self) {
+        if self.busy {
+            self.status = "有操作正在执行，请稍后再试".into();
+            return;
+        }
         let is_ungrouped = self.editing_id.as_deref() == Some(crate::db::UNGROUPED_SOURCE_ID);
         if self.form_name.trim().is_empty() {
             // 错误必须落在弹窗里：底部状态栏被弹窗挡着，用户只看到「保存没反应」。
@@ -825,6 +829,10 @@ impl VpnApp {
             self.discover_gists();
             return;
         }
+        if self.busy {
+            self.status = "订阅批量拉取或其它任务正在进行中，请等待当前任务完成".into();
+            return;
+        }
         if self.active_source_fetches.contains(&id) || self.tasks.is_source_active(&id) {
             self.status = "该订阅源正在拉取，请等待当前请求结束".into();
             return;
@@ -835,26 +843,13 @@ impl VpnApp {
         self.active_source_fetches.insert(id.clone());
         self.status = "正在拉取订阅源...".into();
         self.rt.spawn(async move {
-            let mut proxy_candidates: Vec<String> = Vec::new();
-            if let Some(url) = app_proxy {
-                proxy_candidates.push(url);
-            }
-            if let Some(url) =
-                tokio::task::spawn_blocking(crate::system_proxy::current_system_proxy_url)
-                    .await
-                    .ok()
-                    .flatten()
-            {
-                if !proxy_candidates.contains(&url) {
-                    proxy_candidates.push(url);
-                }
-            }
             let mut res = collector.fetch_one(&id).await.map_err(|e| e.to_string());
             let should_fallback = match &res {
                 Ok(f) => !f.success,
                 Err(_) => true,
             };
             if should_fallback {
+                let proxy_candidates = collect_proxy_candidates(app_proxy).await;
                 for proxy_url in &proxy_candidates {
                     if let Ok(proxy_res) = collector.fetch_one_with_proxy(&id, proxy_url).await {
                         if proxy_res.success {
@@ -884,6 +879,10 @@ impl VpnApp {
         let proxy_url = self
             .subscription_proxy_url()
             .or_else(crate::system_proxy::current_system_proxy_url);
+        if self.busy {
+            self.status = "订阅批量拉取或其它任务正在进行中，请等待当前任务完成".into();
+            return;
+        }
         let Some(proxy_url) = proxy_url else {
             self.status = "请先启动内核或开启系统代理，再使用代理拉取订阅".into();
             return;
@@ -909,6 +908,10 @@ impl VpnApp {
     }
 
     pub(crate) fn fetch_all(&mut self) {
+        if self.busy || self.tasks.has_active_fetch() || !self.active_source_fetches.is_empty() {
+            self.status = "订阅拉取正在进行中，请等待当前任务完成".into();
+            return;
+        }
         let collector = self.collector.clone();
         let tx = self.tx.clone();
         let app_proxy = self.subscription_proxy_url();
@@ -922,38 +925,44 @@ impl VpnApp {
                 }))
                 .await
                 .map_err(|e| e.to_string());
-            let should_fallback = match &res {
-                Ok(list) => list.iter().any(|item| !item.success),
-                Err(_) => true,
-            };
-            if should_fallback {
-                let mut proxy_candidates: Vec<String> = Vec::new();
-                if let Some(url) = app_proxy {
-                    proxy_candidates.push(url);
-                }
-                if let Some(url) =
-                    tokio::task::spawn_blocking(crate::system_proxy::current_system_proxy_url)
-                        .await
-                        .ok()
-                        .flatten()
-                {
-                    if !proxy_candidates.contains(&url) {
-                        proxy_candidates.push(url);
+            match &mut res {
+                Ok(list) => {
+                    // 仅对直连失败的订阅源走代理补拉，避免因个别源失败把已成功的源再拉一遍。
+                    let failed_indices = failed_source_targets(list);
+                    if !failed_indices.is_empty() {
+                        let proxy_candidates = collect_proxy_candidates(app_proxy).await;
+                        if !proxy_candidates.is_empty() {
+                            for (idx, source_id) in failed_indices {
+                                for proxy_url in &proxy_candidates {
+                                    if let Ok(proxy_res) =
+                                        collector.fetch_one_with_proxy(&source_id, proxy_url).await
+                                    {
+                                        if proxy_res.success {
+                                            list[idx] = proxy_res;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                for proxy_url in &proxy_candidates {
-                    let progress_tx = tx.clone();
-                    if let Ok(proxy_res) = collector
-                        .fetch_all_enabled_with_proxy(
-                            proxy_url,
-                            Some(move |done, total| {
-                                let _ = progress_tx.send(BgMsg::FetchProgress { done, total });
-                            }),
-                        )
-                        .await
-                    {
-                        res = Ok(proxy_res);
-                        break;
+                Err(_) => {
+                    let proxy_candidates = collect_proxy_candidates(app_proxy).await;
+                    for proxy_url in &proxy_candidates {
+                        let progress_tx = tx.clone();
+                        if let Ok(proxy_res) = collector
+                            .fetch_all_enabled_with_proxy(
+                                proxy_url,
+                                Some(move |done, total| {
+                                    let _ = progress_tx.send(BgMsg::FetchProgress { done, total });
+                                }),
+                            )
+                            .await
+                        {
+                            res = Ok(proxy_res);
+                            break;
+                        }
                     }
                 }
             }
@@ -962,9 +971,17 @@ impl VpnApp {
     }
 
     pub(crate) fn fetch_all_via_proxy(&mut self) {
+        if self.busy || self.tasks.has_active_fetch() || !self.active_source_fetches.is_empty() {
+            self.status = "订阅拉取正在进行中，请等待当前任务完成".into();
+            return;
+        }
         let proxy_url = self
             .subscription_proxy_url()
             .or_else(crate::system_proxy::current_system_proxy_url);
+        if self.busy {
+            self.status = "订阅批量拉取或其它任务正在进行中，请等待当前任务完成".into();
+            return;
+        }
         let Some(proxy_url) = proxy_url else {
             self.status = "请先启动内核或开启系统代理，再使用代理拉取订阅".into();
             return;
@@ -1024,6 +1041,10 @@ impl VpnApp {
     /// 独立的 Gist 发现：翻页拉取 gist 搜索结果，可用的 gist 注册为源、节点进节点列表。
     #[allow(dead_code)]
     pub(crate) fn discover_gists(&mut self) {
+        if self.busy || self.tasks.has_active_fetch() {
+            self.status = "已有拉取或其它任务正在进行中，请稍候".into();
+            return;
+        }
         self.save_gist_config();
         let pages = self.gist_pages.clamp(1, 300);
         let queries: Vec<String> = crate::collector::GIST_DISCOVERY_QUERIES
@@ -1202,5 +1223,62 @@ impl VpnApp {
                 unlock: false,
             });
         });
+    }
+}
+
+async fn collect_proxy_candidates(app_proxy: Option<String>) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(url) = app_proxy {
+        candidates.push(url);
+    }
+    if let Some(url) = tokio::task::spawn_blocking(crate::system_proxy::current_system_proxy_url)
+        .await
+        .ok()
+        .flatten()
+    {
+        if !candidates.contains(&url) {
+            candidates.push(url);
+        }
+    }
+    candidates
+}
+
+fn failed_source_targets(list: &[crate::models::FetchResult]) -> Vec<(usize, String)> {
+    list.iter()
+        .enumerate()
+        .filter(|(_, item)| !item.success)
+        .map(|(idx, item)| (idx, item.source_id.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failed_source_targets;
+    use crate::models::FetchResult;
+
+    fn sample_fetch_result(source_id: &str, success: bool) -> FetchResult {
+        FetchResult {
+            source_id: source_id.to_string(),
+            source_name: format!("src-{source_id}"),
+            resolved_url: format!("https://example.com/{source_id}"),
+            success,
+            message: String::new(),
+            node_count: usize::from(success),
+            extracted_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn failed_source_targets_skips_succeeded_subscriptions() {
+        let results = vec![
+            sample_fetch_result("s1", true),
+            sample_fetch_result("s2", false),
+            sample_fetch_result("s3", true),
+            sample_fetch_result("s4", false),
+        ];
+        assert_eq!(
+            failed_source_targets(&results),
+            vec![(1, "s2".to_string()), (3, "s4".to_string())]
+        );
     }
 }

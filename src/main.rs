@@ -112,8 +112,8 @@ enum Commands {
     },
     /// 将节点配置编译为目标内核支持的配置文件 (Mihomo / Sing-box / VP-Core / Xray / Meow)
     Compile {
-        /// 目标内核名称: mihomo, sing-box, vp-core, xray, meow
-        #[arg(long, default_value = "mihomo")]
+        /// 目标内核名称: vp-core, mihomo, sing-box, xray, meow
+        #[arg(long, default_value = "vp-core")]
         kernel: String,
 
         /// 节点链接或订阅文件路径
@@ -594,13 +594,14 @@ fn main() -> Result<()> {
     }
     if cli.run_elevated_kernel {
         let parent_pid = cli.parent_pid.unwrap_or(0);
-        let kernel_str = cli.kernel.unwrap_or_else(|| "mihomo".to_string());
+        let kernel_str = cli.kernel.unwrap_or_else(|| "vp-core".to_string());
         let kernel = match kernel_str.to_ascii_lowercase().as_str() {
+            "mihomo" | "clash" => vproxy::kernel::KernelKind::Mihomo,
             "sing-box" | "singbox" => vproxy::kernel::KernelKind::SingBox,
             "xray" => vproxy::kernel::KernelKind::Xray,
             "meow" => vproxy::kernel::KernelKind::Meow,
             "vpcore" | "vp-core" | "vp_core" => vproxy::kernel::KernelKind::VpCore,
-            _ => vproxy::kernel::KernelKind::Mihomo,
+            _ => vproxy::kernel::KernelKind::VpCore,
         };
         let executable = cli.executable.unwrap_or_default();
         let data_root = cli.data_root.unwrap_or_default();
@@ -1145,13 +1146,23 @@ fn main() -> Result<()> {
         ) = gui_handles.clone();
         let login_proxy_node = login_proxy_node.clone();
         let login_connect_started = login_connect_started.clone();
-        // 窗口大小配置已移除（2026-10-24）：固定中屏 1280x800
-        let (window_w, window_h) = (1280.0, 800.0);
+        let start_simple_mode =
+            vproxy::models::is_simple_dashboard_mode(&app_settings.dashboard_ui_mode);
+        let (window_w, window_h) = if start_simple_mode {
+            vproxy::gui::window::SIMPLE_WINDOW_SIZE
+        } else {
+            vproxy::gui::window::ADVANCED_WINDOW_SIZE
+        };
+        let (min_w, min_h) = if start_simple_mode {
+            vproxy::gui::window::SIMPLE_MIN_WINDOW_SIZE
+        } else {
+            vproxy::gui::window::ADVANCED_MIN_WINDOW_SIZE
+        };
         let mut viewport = egui::ViewportBuilder::default()
             // Linux / Wayland 下合成器按 app_id 关联 .desktop 与图标
             .with_app_id("vproxy")
             .with_inner_size([window_w, window_h])
-            .with_min_inner_size([820.0, 520.0])
+            .with_min_inner_size([min_w, min_h])
             .with_title("VProxy")
             .with_icon(app_icon.clone())
             .with_visible(true)
@@ -1178,13 +1189,30 @@ fn main() -> Result<()> {
             viewport = viewport.with_decorations(false);
         }
 
-        let options = eframe::NativeOptions {
+        #[allow(unused_mut)]
+        let mut options = eframe::NativeOptions {
             viewport,
             centered: true,
             persist_window: false,
             renderer,
             ..Default::default()
         };
+        #[cfg(windows)]
+        if matches!(renderer, eframe::Renderer::Wgpu) {
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
+                options.wgpu_options.wgpu_setup
+            {
+                // Windows 下明确优先 Direct3D 12（仍支持 WGPU_BACKEND 环境变量覆盖），
+                // 避免默认 Backends::PRIMARY 在 AMD/多驱动环境下选到 Vulkan ICD 触发无边框切换闪烁或挂起。
+                setup.instance_descriptor.backends =
+                    eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+            }
+            // 使用严格垂直同步 Fifo + 双缓冲帧延迟上限 2，避免 AutoVsync / latency=1 在 DXGI Flip 模式下卡帧或抽搐。
+            options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig {
+                present_mode: eframe::wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: Some(2),
+            };
+        }
         let options = if diag::enabled() && std::env::var_os("VPROXY_DIAG_ONSCREEN").is_none() {
             // 诊断壳摆到屏幕外、也不抢焦点：验收要靠 PrintWindow 抓图和 PostMessage
             // 合成点击，都不需要它出现在用户眼前或抢走键盘。
@@ -1249,38 +1277,45 @@ fn main() -> Result<()> {
     #[cfg(feature = "gui")]
     {
         startup_log("Entering GUI startup block");
-        // 渲染后端选择策略：
-        // 跨平台默认统一首选 Glow（OpenGL），由系统合成器（Windows DWM）稳定呈现，
-        // 彻底规避 wgpu 30 在 Windows DirectX 12 下因即时模式突发重绘触发的显示器 VRR / G-SYNC 物理背光频闪。
-        // 若环境缺少可用 OpenGL（如未开启 3D 加速的虚拟机），下方自动降级回退至 Wgpu（D3D12 / WARP）。
-        // 仍支持 VPROXY_RENDERER 环境变量覆盖（如设置 VPROXY_RENDERER=wgpu 强制使用 Wgpu）。
-        let force_wgpu = std::env::var("VPROXY_RENDERER")
-            .map(|v| v.eq_ignore_ascii_case("wgpu"))
-            .unwrap_or(false);
-        let preferred = if force_wgpu {
-            (
-                eframe::Renderer::Wgpu,
-                "wgpu",
-                eframe::Renderer::Glow,
-                "glow",
-            )
+        let env_renderer = std::env::var("VPROXY_RENDERER").ok();
+        let has_amd = if cfg!(windows) {
+            vproxy::platform::has_amd_gpu()
         } else {
-            (
-                eframe::Renderer::Glow,
-                "glow",
-                eframe::Renderer::Wgpu,
-                "wgpu",
-            )
+            false
         };
-        let mut gui_res = run_gui(preferred.1, preferred.0);
-        startup_log(&format!("{} run_native result: {gui_res:?}", preferred.1));
+        let (primary_choice, fallback_choice, reason) = resolve_renderer_plan(
+            cfg!(windows),
+            has_amd,
+            &app_settings.ui_renderer,
+            env_renderer.as_deref(),
+        );
+        let to_eframe = |choice: RendererChoice| -> (&'static str, eframe::Renderer) {
+            match choice {
+                RendererChoice::Wgpu => ("wgpu", eframe::Renderer::Wgpu),
+                RendererChoice::Glow => ("glow", eframe::Renderer::Glow),
+            }
+        };
+        let (primary_label, primary_renderer) = to_eframe(primary_choice);
+        let (fallback_label, fallback_renderer) = to_eframe(fallback_choice);
+        startup_log(&format!(
+            "Renderer plan: primary={primary_label}, fallback={fallback_label}, reason={reason}, amd_gpu={has_amd}"
+        ));
+        tracing::info!(
+            primary = primary_label,
+            fallback = fallback_label,
+            reason,
+            amd_gpu = has_amd,
+            "已选定图形渲染后端"
+        );
+        let mut gui_res = run_gui(primary_label, primary_renderer);
+        startup_log(&format!("{primary_label} run_native result: {gui_res:?}"));
         if gui_res.is_err() {
             // 虚拟机/老驱动常常只有 OpenGL 1.1（Windows 自带软件实现），glow 会直接
             // 报 "egui_glow requires opengl 2.0+"。wgpu 在 Windows 上走 D3D12，
             // 没有硬件时会落到 WARP 软件光栅，仍能出图。
-            tracing::warn!("{} 渲染器不可用，改用 {} 重试", preferred.1, preferred.3);
-            gui_res = run_gui(preferred.3, preferred.2);
-            startup_log(&format!("{} run_native result: {gui_res:?}", preferred.3));
+            tracing::warn!("{primary_label} 渲染器不可用，改用 {fallback_label} 重试");
+            gui_res = run_gui(fallback_label, fallback_renderer);
+            startup_log(&format!("{fallback_label} run_native result: {gui_res:?}"));
         }
         if let Err(error) = gui_res {
             startup_log(&format!("GUI failed permanently: {error}"));
@@ -1299,6 +1334,91 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RendererChoice {
+    Wgpu,
+    Glow,
+}
+
+/// 图形渲染后端选路策略：
+/// - 环境变量 `VPROXY_RENDERER`（`wgpu`/`dx12`/`glow`/`opengl`/`auto`）优先级最高；
+/// - 其次读取用户在「设置 -> 外观」保存的 `ui_renderer`；
+/// - 在 `auto` 模式下，Windows 检测到 AMD 显卡时默认走 `Wgpu`（DirectX 12），
+///   彻底避开 AMD Windows OpenGL 驱动 (`atio6axx.dll`) 在无边框窗口切换界面时的闪烁/鬼畜/假死 bug；
+///   其余环境继续默认 `Glow`（OpenGL）。
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn resolve_renderer_plan(
+    is_windows: bool,
+    has_amd_gpu: bool,
+    configured: &str,
+    env_override: Option<&str>,
+) -> (RendererChoice, RendererChoice, &'static str) {
+    let parse_explicit = |raw: &str| -> Option<RendererChoice> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wgpu" | "dx12" => Some(RendererChoice::Wgpu),
+            "glow" | "opengl" => Some(RendererChoice::Glow),
+            _ => None,
+        }
+    };
+
+    if let Some(env) = env_override {
+        let trimmed = env.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return if is_windows && has_amd_gpu {
+                (
+                    RendererChoice::Wgpu,
+                    RendererChoice::Glow,
+                    "env:VPROXY_RENDERER=auto(windows-amd-dx12)",
+                )
+            } else {
+                (
+                    RendererChoice::Glow,
+                    RendererChoice::Wgpu,
+                    "env:VPROXY_RENDERER=auto(default-glow)",
+                )
+            };
+        }
+        match parse_explicit(trimmed) {
+            Some(RendererChoice::Wgpu) => {
+                return (
+                    RendererChoice::Wgpu,
+                    RendererChoice::Glow,
+                    "env:VPROXY_RENDERER=wgpu",
+                );
+            }
+            Some(RendererChoice::Glow) => {
+                return (
+                    RendererChoice::Glow,
+                    RendererChoice::Wgpu,
+                    "env:VPROXY_RENDERER=glow",
+                );
+            }
+            None => {}
+        }
+    }
+
+    match parse_explicit(configured) {
+        Some(RendererChoice::Wgpu) => (RendererChoice::Wgpu, RendererChoice::Glow, "settings:wgpu"),
+        Some(RendererChoice::Glow) => (RendererChoice::Glow, RendererChoice::Wgpu, "settings:glow"),
+        None => {
+            if is_windows && has_amd_gpu {
+                (
+                    RendererChoice::Wgpu,
+                    RendererChoice::Glow,
+                    "auto:windows-amd-dx12",
+                )
+            } else {
+                (
+                    RendererChoice::Glow,
+                    RendererChoice::Wgpu,
+                    "auto:default-glow",
+                )
+            }
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -1711,5 +1831,55 @@ mod tests {
             }
             other => panic!("预期 Commands::Export，实际: {:?}", other),
         }
+    }
+
+    #[test]
+    fn renderer_plan_prefers_wgpu_on_windows_amd_gpu_and_respects_overrides() {
+        use super::{resolve_renderer_plan, RendererChoice};
+
+        assert_eq!(
+            resolve_renderer_plan(true, true, "auto", None),
+            (
+                RendererChoice::Wgpu,
+                RendererChoice::Glow,
+                "auto:windows-amd-dx12"
+            )
+        );
+        assert_eq!(
+            resolve_renderer_plan(true, false, "auto", None),
+            (
+                RendererChoice::Glow,
+                RendererChoice::Wgpu,
+                "auto:default-glow"
+            )
+        );
+        assert_eq!(
+            resolve_renderer_plan(false, true, "auto", None),
+            (
+                RendererChoice::Glow,
+                RendererChoice::Wgpu,
+                "auto:default-glow"
+            )
+        );
+        assert_eq!(
+            resolve_renderer_plan(true, true, "glow", None),
+            (RendererChoice::Glow, RendererChoice::Wgpu, "settings:glow")
+        );
+        assert_eq!(
+            resolve_renderer_plan(true, false, "wgpu", None),
+            (RendererChoice::Wgpu, RendererChoice::Glow, "settings:wgpu")
+        );
+        assert_eq!(
+            resolve_renderer_plan(true, true, "glow", Some("auto")).0,
+            RendererChoice::Wgpu
+        );
+        assert_eq!(
+            resolve_renderer_plan(true, false, "glow", Some("dx12")),
+            (
+                RendererChoice::Wgpu,
+                RendererChoice::Glow,
+                "env:VPROXY_RENDERER=wgpu"
+            )
+        );
     }
 }

@@ -69,11 +69,11 @@ impl VpnApp {
                     .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, theme::border()))
                     .shadow(theme::card_shadow())
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(18)),
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                    .inner_margin(Margin::same(theme::PAD_MODAL)),
             )
             .show(ctx, |ui| {
-                let inner_w = win_w - 36.0;
+                let inner_w = win_w - f32::from(theme::PAD_MODAL) * 2.0;
                 ui.set_width(inner_w);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
@@ -92,7 +92,7 @@ impl VpnApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("路由与 DNS 链路追踪")
-                            .size(16.0)
+                            .size(theme::TEXT_SECTION)
                             .strong()
                             .color(theme::text_primary()),
                     );
@@ -129,13 +129,13 @@ impl VpnApp {
                                 n.protocol.to_ascii_uppercase(),
                                 lat
                             ))
-                            .size(11.5)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::muted()),
                         );
                     } else {
                         ui.label(
                             RichText::new("未选中节点（按当前默认代理组与配置推演）")
-                                .size(11.5)
+                                .size(theme::TEXT_CAPTION)
                                 .color(theme::muted()),
                         );
                     }
@@ -147,8 +147,11 @@ impl VpnApp {
                 Frame::NONE
                     .fill(theme::page_bg())
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                    .inner_margin(Margin::symmetric(
+                        theme::PAD_COMPACT_X,
+                        theme::PAD_COMPACT_Y,
+                    ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             icon_label(ui, Icon::Search, 15.0, theme::icon_secondary());
@@ -184,7 +187,11 @@ impl VpnApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    ui.label(RichText::new("快捷").size(11.0).color(theme::muted()));
+                    ui.label(
+                        RichText::new("快捷")
+                            .size(theme::TEXT_CAPTION)
+                            .color(theme::muted()),
+                    );
                     let presets = [
                         ("github.com:443", "github.com", "代理"),
                         ("google.com:443", "google.com", "Google"),
@@ -210,13 +217,22 @@ impl VpnApp {
                         let resp = Frame::NONE
                             .fill(fill)
                             .stroke(stroke)
-                            .corner_radius(CornerRadius::same(12))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
                             .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(RichText::new(short_host).size(11.0).monospace().color(fg));
-                                    ui.label(RichText::new(label).size(10.5).color(theme::muted()));
+                                    ui.label(
+                                        RichText::new(short_host)
+                                            .size(theme::TEXT_CAPTION)
+                                            .monospace()
+                                            .color(fg),
+                                    );
+                                    ui.label(
+                                        RichText::new(label)
+                                            .size(theme::TEXT_MICRO)
+                                            .color(theme::muted()),
+                                    );
                                 });
                             })
                             .response
@@ -339,8 +355,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::page_bg())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 11))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_TOOLBAR_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let col_w = ((ui.available_width() - 34.0) / 3.0).max(140.0);
@@ -350,7 +369,11 @@ impl VpnApp {
                                     // 列1: 分流去向
                                     ui.allocate_ui(Vec2::new(col_w, 52.0), |ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new("分流去向").size(11.0).color(theme::muted()));
+                                            ui.label(
+                                                RichText::new("分流去向")
+                                                    .size(theme::TEXT_CAPTION)
+                                                    .color(theme::muted()),
+                                            );
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 soft_pill(ui, action_label, action_color, action_bg);
@@ -359,7 +382,7 @@ impl VpnApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(format!("#{hit_index} · {hit_text}"))
-                                                        .size(11.0)
+                                                        .size(theme::TEXT_CAPTION)
                                                         .monospace()
                                                         .color(theme::text_secondary()),
                                                 )
@@ -373,7 +396,11 @@ impl VpnApp {
                                     // 列2: DNS 安全
                                     ui.allocate_ui(Vec2::new(col_w, 52.0), |ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new("DNS 安全").size(11.0).color(theme::muted()));
+                                            ui.label(
+                                                RichText::new("DNS 安全")
+                                                    .size(theme::TEXT_CAPTION)
+                                                    .color(theme::muted()),
+                                            );
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 soft_pill(ui, dns_badge, dns_color, dns_bg);
@@ -382,7 +409,7 @@ impl VpnApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&dns_info.resolver_summary)
-                                                        .size(11.0)
+                                                        .size(theme::TEXT_CAPTION)
                                                         .color(theme::text_secondary()),
                                                 )
                                                 .truncate(),
@@ -395,28 +422,32 @@ impl VpnApp {
                                     // 列3: 链路延迟
                                     ui.allocate_ui(Vec2::new(col_w, 52.0), |ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new("链路耗时").size(11.0).color(theme::muted()));
+                                            ui.label(
+                                                RichText::new("链路耗时")
+                                                    .size(theme::TEXT_CAPTION)
+                                                    .color(theme::muted()),
+                                            );
                                             ui.add_space(4.0);
                                             if is_probing {
                                                 ui.horizontal(|ui| {
                                                     ui.spinner();
                                                     ui.label(
                                                         RichText::new("实测中...")
-                                                            .size(13.0)
+                                                            .size(theme::TEXT_BODY)
                                                             .color(theme::accent_strong()),
                                                     );
                                                 });
                                             } else if hit_action == RuleAction::Reject {
                                                 ui.label(
                                                     RichText::new("已本地拦截")
-                                                        .size(14.5)
+                                                        .size(theme::TEXT_SECTION)
                                                         .strong()
                                                         .color(theme::danger()),
                                                 );
                                             } else if let Some(ms) = live_probe_rtt_ms {
                                                 ui.label(
                                                     RichText::new(format!("{ms:.0} ms（实测）"))
-                                                        .size(14.5)
+                                                        .size(theme::TEXT_SECTION)
                                                         .strong()
                                                         .monospace()
                                                         .color(theme::success()),
@@ -424,7 +455,7 @@ impl VpnApp {
                                             } else {
                                                 ui.label(
                                                     RichText::new(format!("~{total_ms:.0} ms（估算）"))
-                                                        .size(14.5)
+                                                        .size(theme::TEXT_SECTION)
                                                         .strong()
                                                         .monospace()
                                                         .color(theme::text_primary()),
@@ -434,7 +465,7 @@ impl VpnApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&dns_info.dns_mode_label)
-                                                        .size(11.0)
+                                                        .size(theme::TEXT_CAPTION)
                                                         .color(theme::muted()),
                                                 )
                                                 .truncate(),
@@ -450,8 +481,11 @@ impl VpnApp {
                             Frame::NONE
                                 .fill(theme::danger_bg())
                                 .stroke(Stroke::new(1.0_f32, theme::danger_stroke()))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                                .inner_margin(Margin::symmetric(
+                                    theme::PAD_COMPACT_X,
+                                    theme::PAD_COMPACT_Y,
+                                ))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         icon_label(ui, Icon::Alert, 15.0, theme::danger());
@@ -459,7 +493,7 @@ impl VpnApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&dns_info.trigger_reason)
-                                                    .size(11.5)
+                                                    .size(theme::TEXT_CAPTION)
                                                     .color(theme::danger()),
                                             )
                                             .wrap(),
@@ -474,8 +508,11 @@ impl VpnApp {
                                 Frame::NONE
                                     .fill(theme::danger_bg())
                                     .stroke(Stroke::new(1.0_f32, theme::danger_stroke()))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                                    .inner_margin(Margin::symmetric(
+                                        theme::PAD_COMPACT_X,
+                                        theme::PAD_COMPACT_Y,
+                                    ))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             icon_label(ui, Icon::Alert, 15.0, theme::danger());
@@ -485,7 +522,7 @@ impl VpnApp {
                                                     RichText::new(format!(
                                                         "真实网络探测未通: {err}（规则仍按配置推演）"
                                                     ))
-                                                    .size(11.5)
+                                                    .size(theme::TEXT_CAPTION)
                                                     .color(theme::danger()),
                                                 )
                                                 .wrap(),
@@ -535,15 +572,15 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::page_bg())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::same(14))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::same(theme::PAD_TOOLBAR_X))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
 
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("链路过程")
-                                            .size(12.5)
+                                            .size(theme::TEXT_BODY)
                                             .strong()
                                             .color(theme::text_primary()),
                                     );
@@ -613,7 +650,7 @@ impl VpnApp {
                                         if ui
                                             .link(
                                                 RichText::new(toggle_label)
-                                                    .size(11.0)
+                                                    .size(theme::TEXT_CAPTION)
                                                     .color(theme::accent_strong()),
                                             )
                                             .clicked()
@@ -633,14 +670,14 @@ impl VpnApp {
                                                 ui.add_space(20.0);
                                                 ui.label(
                                                     RichText::new(format!("#{:<2} [{tag}]", rec.index))
-                                                        .size(10.5)
+                                                        .size(theme::TEXT_MICRO)
                                                         .monospace()
                                                         .color(col),
                                                 );
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(&rec.rule_text)
-                                                            .size(11.0)
+                                                            .size(theme::TEXT_CAPTION)
                                                             .monospace()
                                                             .color(if rec.is_final {
                                                                 theme::text_primary()
@@ -674,7 +711,7 @@ impl VpnApp {
                 ui.horizontal(|ui| {
                     let probe_btn = ui.add_enabled(
                         running && !is_probing,
-                        egui::Button::new(RichText::new("实测网络连通").size(12.0)),
+                        egui::Button::new(RichText::new("实测网络连通").size(theme::TEXT_CAPTION)),
                     );
                     if probe_btn.clicked() {
                         trigger_probe = true;
@@ -685,7 +722,7 @@ impl VpnApp {
                         probe_btn.on_hover_text("需先启动代理后方可实测目标连通性与延迟");
                     }
 
-                    let copy_btn = ui.button(RichText::new("复制报告").size(12.0));
+                    let copy_btn = ui.button(RichText::new("复制报告").size(theme::TEXT_CAPTION));
                     if copy_btn.clicked() {
                         if let Some(ref report) = self.route_trace_report {
                             copy_payload = Some(report.format_text(self.route_trace_expand_rules, false));
@@ -696,13 +733,17 @@ impl VpnApp {
                         if t.elapsed() < std::time::Duration::from_secs(3) {
                             ui.add_space(6.0);
                             icon_label(ui, Icon::Check, 13.0, theme::success());
-                            ui.label(RichText::new("已复制").size(11.5).color(theme::success()));
+                            ui.label(
+                                RichText::new("已复制")
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(theme::success()),
+                            );
                         }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("关闭").size(12.0))
+                            .button(RichText::new("关闭").size(theme::TEXT_CAPTION))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -749,7 +790,7 @@ fn trace_flow_row(
                 ui.allocate_ui(Vec2::new(50.0, 16.0), |ui| {
                     ui.label(
                         RichText::new(label)
-                            .size(11.5)
+                            .size(theme::TEXT_CAPTION)
                             .strong()
                             .color(theme::text_primary()),
                     );
@@ -757,7 +798,7 @@ fn trace_flow_row(
                 ui.add(
                     egui::Label::new(
                         RichText::new(summary)
-                            .size(12.0)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::text_secondary()),
                     )
                     .wrap(),
@@ -768,7 +809,7 @@ fn trace_flow_row(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("说明：{tip}"))
-                            .size(11.0)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::muted()),
                     )
                     .wrap(),
@@ -796,9 +837,14 @@ fn soft_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
+            ui.label(
+                RichText::new(text)
+                    .size(theme::TEXT_CAPTION)
+                    .strong()
+                    .color(fg),
+            );
         });
 }

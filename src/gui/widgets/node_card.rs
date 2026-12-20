@@ -33,7 +33,7 @@ pub fn compact_node_card(
         } else if is_focused {
             (
                 theme::panel_hover(),
-                Stroke::new(1.5_f32, theme::accent().gamma_multiply(0.85)),
+                Stroke::new(1.0_f32, theme::text_secondary().gamma_multiply(0.45)),
             )
         } else if hover_t > 0.02 {
             (
@@ -47,8 +47,8 @@ pub fn compact_node_card(
         let mut frame = Frame::NONE
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 8));
+            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+            .inner_margin(Margin::symmetric(theme::PAD_COMPACT_X, 8));
 
         if is_active {
             frame = frame.shadow(egui::epaint::Shadow {
@@ -56,13 +56,6 @@ pub fn compact_node_card(
                 blur: 16,
                 spread: 0,
                 color: theme::accent().gamma_multiply(0.22),
-            });
-        } else if is_focused {
-            frame = frame.shadow(egui::epaint::Shadow {
-                offset: [0, 2],
-                blur: 8,
-                spread: 0,
-                color: theme::accent().gamma_multiply(0.12),
             });
         } else if hover_t > 0.05 {
             frame = frame.shadow(egui::epaint::Shadow {
@@ -99,7 +92,7 @@ pub fn compact_node_card(
                         ui,
                         &clean_name,
                         available_text_w,
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(theme::TEXT_BODY),
                     );
 
                     ui.add_sized(
@@ -107,7 +100,7 @@ pub fn compact_node_card(
                         egui::Label::new(
                             RichText::new(shown_name)
                                 .strong()
-                                .size(12.5)
+                                .size(theme::TEXT_BODY)
                                 .color(name_color),
                         )
                         .selectable(false),
@@ -119,8 +112,8 @@ pub fn compact_node_card(
                             Frame::NONE
                                 .fill(active_green.gamma_multiply(0.18))
                                 .stroke(Stroke::new(1.0_f32, active_green.gamma_multiply(0.4)))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(5, 1))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                                .inner_margin(Margin::symmetric(theme::PAD_PILL_X, 1))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let (beacon, _) = ui

@@ -330,6 +330,8 @@ pub struct VpnApp {
     pub(crate) prepare_attempts: u32,
     pub(crate) prepare_last_at: Option<std::time::Instant>,
     pub(crate) prepare_error: Option<String>,
+    /// 本次进行中的内核下载是否由「预备自动准备」发起（与手动点弹框下载区分开）。
+    pub(crate) prepare_in_flight: bool,
     /// 「盘上有没有内核」的缓存：那是文件系统检查，不能每帧做（2026-10-08 性能审查）。
     pub(crate) kernel_cache: Option<(bool, std::time::Instant)>,
     /// 刚创建的订阅源 (id, 名称)：等它的拉取结果回来，成功就只测这一批。
@@ -349,6 +351,7 @@ pub struct VpnApp {
     pub(crate) edit_launch_at_startup: bool,
     pub(crate) memory_trimmed_status: Option<String>,
     pub(crate) settings_saving: bool,
+    pub(crate) settings_resave_pending: bool,
 
     // export quality filters
     pub(crate) export_max_latency_ms: i64,
@@ -605,6 +608,7 @@ pub struct VpnApp {
     pub(crate) edit_window_size: String,
     pub(crate) edit_console_tabs: String,
     pub(crate) edit_dashboard_ui_mode: String,
+    pub(crate) edit_ui_renderer: String,
     /// 「下载内核」弹框：是否打开、选中的方式、本地 zip 路径。
     pub(crate) show_kernel_dialog: bool,
     pub(crate) kernel_dialog_source: String,
@@ -645,6 +649,14 @@ pub struct VpnApp {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) config_reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
     pub(crate) cleanup_state: crate::gui::views::settings::cleanup::CleanupState,
+    /// 简洁模式小窗内的节点关键词过滤。
+    pub(crate) simple_node_search: String,
+    /// 从高级模式切进简洁模式时记住的窗口尺寸，切回高级模式时原样恢复。
+    pub(crate) saved_advanced_window_size: Option<egui::Vec2>,
+    /// 从高级模式切进简洁模式前是否处于最大化状态，切回时同步恢复。
+    pub(crate) saved_advanced_window_maximized: bool,
+    /// 最近一次同步到系统视口的界面模式（None 表示还在等首帧 settings 落定）。
+    pub(crate) applied_simple_mode: Option<bool>,
     pub(crate) frame_count: u64,
     pub(crate) logo_texture: Option<egui::TextureHandle>,
 
@@ -907,6 +919,7 @@ impl VpnApp {
             prepare_attempts: 0,
             prepare_last_at: None,
             prepare_error: None,
+            prepare_in_flight: false,
             kernel_cache: None,
             pending_added_source: None,
             edit_fetch_concurrency: 4,
@@ -922,6 +935,7 @@ impl VpnApp {
             edit_launch_at_startup: false,
             memory_trimmed_status: None,
             settings_saving: false,
+            settings_resave_pending: false,
             export_max_latency_ms: 800,
             // 0 = do not require download (encrypted proxies usually have no measurable download here)
             export_min_download_kbps: 0.0,
@@ -1077,7 +1091,8 @@ impl VpnApp {
             edit_firewall_auto_allow: false,
             edit_window_size: "small".to_string(),
             edit_console_tabs: "all".to_string(),
-            edit_dashboard_ui_mode: "compact".to_string(),
+            edit_dashboard_ui_mode: crate::models::DASHBOARD_MODE_ADVANCED.to_string(),
+            edit_ui_renderer: "auto".to_string(),
             show_kernel_dialog: false,
             kernel_dialog_source: crate::kernel::KernelSource::GhFast.id().to_string(),
             kernel_dialog_path: String::new(),
@@ -1108,6 +1123,10 @@ impl VpnApp {
             settings_tab: SettingsTab::default(),
             config_reload_rx: crate::config_file::active_controller().map(|c| c.subscribe()),
             cleanup_state: crate::gui::views::settings::cleanup::CleanupState::default(),
+            simple_node_search: String::new(),
+            saved_advanced_window_size: None,
+            saved_advanced_window_maximized: false,
+            applied_simple_mode: None,
             frame_count: 0,
             logo_texture: None,
             tx,
@@ -1662,12 +1681,16 @@ impl VpnApp {
 
     pub(crate) fn cancel_speedtest(&mut self) {
         self.speedtester.cancel();
-        self.speedtest_busy = false;
-        self.busy = false;
-        self.status = "测速已手动停止".into();
+        // 不在此处提前清零 busy / speedtest_busy：等后台 SpeedDone 回包时统一收尾，
+        // 避免立即重开新一轮测速后被旧任务的迟到回包误清标志。
+        self.status = "正在停止测速...".into();
     }
 
     pub(crate) fn speedtest_ids(&mut self, ids: Option<Vec<String>>, label: &str) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         self.speedtester.reset_cancel();
         let st = self.speedtester.clone();
         let mut opts = self.speed_opts();
@@ -1693,6 +1716,10 @@ impl VpnApp {
     }
 
     pub(crate) fn speedtest_all_sources(&mut self) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         self.speedtester.reset_cancel();
         let speedtester = self.speedtester.clone();
         let mut opts = self.speed_opts();
@@ -1971,6 +1998,10 @@ impl VpnApp {
     }
 
     pub(crate) fn speedtest_current_list(&mut self) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         let db = self.db.clone();
         let source_id = nonempty_opt(&self.source_filter);
         let protocol = nonempty_opt(&self.protocol_filter);
@@ -3188,7 +3219,7 @@ impl VpnApp {
                 }
             }
         }
-        KernelKind::Mihomo
+        KernelKind::VpCore
     }
 
     /// 当前环境/内核是否支持链式中继（Relay）代理。
@@ -3429,7 +3460,7 @@ impl VpnApp {
         }
         #[cfg(target_os = "linux")]
         if self.proxy_config.mode == ProxyMode::Tun && !platform::is_elevated() {
-            let kernel_path = crate::kernel::managed_kernel_path(crate::kernel::KernelKind::Mihomo);
+            let kernel_path = crate::kernel::managed_kernel_path(self.active_or_preferred_kernel());
             if !platform::kernel_has_tun_capability(&kernel_path) {
                 let cmd = platform::tun_capability_command(&kernel_path);
                 self.status = format!("TUN 模式启动被拦截：内核缺少网络权限，请在终端执行：{cmd}");
@@ -3523,6 +3554,10 @@ impl VpnApp {
                     // Keep this write inside the same config transaction as start;
                     // a detached task could overwrite a newer quiet save afterwards.
                     let _ = db.update_proxy_config(&options).await;
+                    let fallback_kernel_for_err = options
+                        .kernel_preference
+                        .kernel()
+                        .unwrap_or(KernelKind::VpCore);
                     let started = manager
                         .start_with_options_for_request(&node, options, operation.request)
                         .await;
@@ -3608,9 +3643,8 @@ impl VpnApp {
                                     || message.contains("TUNSETIFF")
                                     || message.contains("permission denied"))
                             {
-                                let kernel_path = crate::kernel::managed_kernel_path(
-                                    crate::kernel::KernelKind::Mihomo,
-                                );
+                                let kernel_path =
+                                    crate::kernel::managed_kernel_path(fallback_kernel_for_err);
                                 Err(anyhow::anyhow!(
                                     "TUN 模式启动失败：内核进程缺少 CAP_NET_ADMIN 权限。\n\
                                      请在终端执行一次授权命令为内核授权：\n\
@@ -4758,6 +4792,10 @@ impl VpnApp {
     }
 
     pub(crate) fn speedtest_source(&mut self, source_id: &str, source_name: &str) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         self.speedtester.reset_cancel();
         let db = self.db.clone();
         let speedtester = self.speedtester.clone();
@@ -4985,6 +5023,7 @@ impl VpnApp {
             window_size: self.edit_window_size.clone(),
             console_tabs: self.edit_console_tabs.clone(),
             dashboard_ui_mode: self.edit_dashboard_ui_mode.clone(),
+            ui_renderer: self.edit_ui_renderer.clone(),
         }
     }
 
@@ -5043,6 +5082,7 @@ impl VpnApp {
         self.edit_window_size = state.window_size.clone();
         self.edit_console_tabs = state.console_tabs.clone();
         self.edit_dashboard_ui_mode = state.dashboard_ui_mode.clone();
+        self.edit_ui_renderer = state.ui_renderer.clone();
     }
 
     pub(crate) fn build_update_settings(&self) -> UpdateSettings {
@@ -5076,11 +5116,93 @@ impl VpnApp {
         }
     }
 
+    pub(crate) fn is_simple_mode(&self) -> bool {
+        crate::models::is_simple_dashboard_mode(&self.settings.dashboard_ui_mode)
+    }
+
+    pub(crate) fn set_simple_mode(&mut self, simple: bool, target_tab: Option<Tab>) {
+        let prev_simple = self.is_simple_mode();
+        if self.applied_simple_mode.is_none() {
+            self.applied_simple_mode = Some(prev_simple);
+        }
+        let target_mode = if simple {
+            crate::models::DASHBOARD_MODE_SIMPLE
+        } else {
+            crate::models::DASHBOARD_MODE_ADVANCED
+        };
+        self.settings.dashboard_ui_mode = target_mode.to_string();
+        self.edit_dashboard_ui_mode = target_mode.to_string();
+        if let Some(tab) = target_tab {
+            self.tab = tab;
+        }
+        if prev_simple != simple {
+            self.status = if simple {
+                "已切换到简洁模式".to_string()
+            } else {
+                "已切换到高级模式".to_string()
+            };
+        }
+        self.save_settings();
+    }
+
+    pub(crate) fn toggle_simple_mode(&mut self) {
+        let target_simple = !self.is_simple_mode();
+        self.set_simple_mode(target_simple, None);
+    }
+
+    pub(crate) fn sync_window_mode_bounds(&mut self, ctx: &egui::Context) {
+        let want_simple = self.is_simple_mode();
+        let Some(prev_simple) = self.applied_simple_mode else {
+            if self.settings_seeded {
+                self.applied_simple_mode = Some(want_simple);
+            }
+            return;
+        };
+        if prev_simple == want_simple {
+            return;
+        }
+        self.applied_simple_mode = Some(want_simple);
+        if want_simple {
+            let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+            self.saved_advanced_window_maximized = maximized;
+            if maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            } else if let Some(size) = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
+                if size.x >= crate::gui::window::ADVANCED_MIN_WINDOW_SIZE.0 * 0.9 {
+                    self.saved_advanced_window_size = Some(size);
+                }
+            }
+            let min_s = crate::gui::window::SIMPLE_MIN_WINDOW_SIZE;
+            let win_s = crate::gui::window::SIMPLE_WINDOW_SIZE;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                min_s.0, min_s.1,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                win_s.0, win_s.1,
+            )));
+        } else {
+            let min_s = crate::gui::window::ADVANCED_MIN_WINDOW_SIZE;
+            let default_adv = crate::gui::window::ADVANCED_WINDOW_SIZE;
+            let target = self
+                .saved_advanced_window_size
+                .unwrap_or_else(|| egui::vec2(default_adv.0, default_adv.1));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                min_s.0, min_s.1,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+            if std::mem::take(&mut self.saved_advanced_window_maximized) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
     pub(crate) fn save_settings(&mut self) {
         if self.settings_saving {
+            self.settings_resave_pending = true;
             return;
         }
         self.settings_saving = true;
+        self.settings_resave_pending = false;
         let db = self.db.clone();
         let tx = self.tx.clone();
         let input = self.build_update_settings();
@@ -5469,144 +5591,192 @@ impl eframe::App for VpnApp {
         // Ctrl+V 不在这里读 —— `Event::Key{V}` 在 eframe 里根本不存在（见本函数末尾那条
         // 粘贴事件的处理）。Ctrl+K 是普通按键，还走 Key 事件。
 
-        let mut next_tab = self.tab;
+        self.sync_window_mode_bounds(ctx);
+        let simple_mode = self.is_simple_mode();
 
         self.ui_title_bar(ui);
 
-        let sidebar_width = if self.settings.sidebar_expanded {
-            SIDEBAR_EXPANDED_WIDTH
-        } else {
-            SIDEBAR_COLLAPSED_WIDTH
-        };
-        egui::Panel::left("sidebar")
-            .exact_size(sidebar_width)
-            .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(theme::sidebar())
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(8, 10)),
-            )
-            .show(ui, |ui| self.ui_sidebar(ui, &mut next_tab));
-
-        let status_panel = egui::Panel::bottom("status")
-            .frame(
-                Frame::NONE
-                    .fill(theme::sidebar())
-                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                    // 上下 8 → 5：这条本来就被内容顶高度，按钮压矮之后它跟着收。
-                    .inner_margin(Margin::symmetric(14, 5)),
-            )
-            .show(ui, |ui| {
-                // 这条里的按钮（启动/停止代理·模式 chip·测速全部）要矮一档：
-                // 纵向内边距 7 → 3，文字仍是 normal 字号，读得清但不再撑高度。
-                ui.spacing_mut().button_padding = egui::vec2(11.0, 3.0);
-                ui.horizontal(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("处理中")
-                                .color(theme::accent())
-                                .strong()
-                                .small(),
-                        );
-                        ui.separator();
-                    }
-                    // 系统代理被外部改掉时**不再往这条上写提示**（2026-10-15 他一句"不用显示这个"）。
-                    // 核对本身留着：它是设置页那个「自动重开系统代理」开关的唯一触发器
-                    // （见 `BgMsg::ProxyDrift`），开关关着就只写 startup.log。
-                    let status_log_btn = ui
-                        .add(crate::gui::icons::icon_btn_square(
-                            crate::gui::icons::Icon::Terminal,
-                            12.0,
-                        ))
-                        .on_hover_text("点击打开运行日志抽屉")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if status_log_btn.clicked() {
-                        self.open_logs_drawer();
-                    }
-
-                    // 状态文本必须给右边的动作组让位。`with_layout(right_to_left)` 的那组
-                    // 按钮永远钉在内容区右边界上，所以文本一长就是**压到按钮上面**。动作组多宽只有画完才知道，
-                    // 这里用上一帧量到的那份：按钮组本身从不移动，所以最多抖一帧就对上了。
-                    let status_left = ui.cursor().left();
-                    // 下限：第一帧还没量过，按"四个控件"的常见宽度先让开。
-                    const STATUS_ACTIONS_FLOOR: f32 = 300.0;
-                    let room = (ui.max_rect().right()
-                        - status_left
-                        - self.status_actions_width.max(STATUS_ACTIONS_FLOOR))
-                    .max(120.0);
-                    let status = self.status.clone();
-                    let small = egui::TextStyle::Small.resolve(ui.style());
-                    let shown = crate::gui::widgets::ellipsize(ui, &status, room, small);
-                    let is_truncated = shown != status;
-                    let resp = ui.label(RichText::new(shown).color(theme::text_primary()).small());
-                    if is_truncated {
-                        resp.on_hover_text(status);
-                    }
-                    let mut group_width = 0.0_f32;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 控制按钮（启动/停止代理 · 测速全部等）
-                        self.ui_proxy_control_buttons(ui);
-                        group_width = ui.min_rect().width();
-                    });
-                    self.status_actions_width = group_width;
+        if simple_mode {
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::NONE
+                        .fill(theme::page_bg())
+                        .inner_margin(Margin::symmetric(12, 10)),
+                )
+                .show(ui, |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    self.ui_simple_mode(ui);
                 });
-            });
-        self.status_bar_height = status_panel.response.rect.height();
-        self.status_bar_top_y = status_panel.response.rect.min.y;
+        } else {
+            let mut next_tab = self.tab;
 
-        if next_tab != self.tab {
-            if self.tab == Tab::Settings && self.settings_dirty() {
-                self.save_settings();
-            }
-            self.tab = next_tab;
-        }
+            let sidebar_width = if self.settings.sidebar_expanded {
+                SIDEBAR_EXPANDED_WIDTH
+            } else {
+                SIDEBAR_COLLAPSED_WIDTH
+            };
+            egui::Panel::left("sidebar")
+                .exact_size(sidebar_width)
+                .resizable(false)
+                .frame(
+                    Frame::NONE
+                        .fill(theme::sidebar())
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(8, 10)),
+                )
+                .show(ui, |ui| self.ui_sidebar(ui, &mut next_tab));
 
-        egui::CentralPanel::default()
-            .frame(
-                Frame::NONE
-                    .fill(theme::page_bg())
-                    .inner_margin(Margin::symmetric(18, 14)),
-            )
-            .show(ui, |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                match self.tab {
-                    Tab::Sources => self.ui_sources(ui),
-                    Tab::Nodes => self.ui_nodes(ui),
-                    Tab::Proxy => self.ui_proxy(ui),
-                    Tab::Settings => self.ui_settings(ui),
-                    Tab::Api => {
-                        self.tab = Tab::Settings;
-                        self.settings_tab = SettingsTab::Api;
-                        self.ui_settings(ui);
-                    }
-                    Tab::About => self.ui_about(ui),
+            let status_panel = egui::Panel::bottom("status")
+                .frame(
+                    Frame::NONE
+                        .fill(theme::sidebar())
+                        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+                        // 上下 8 → 5：这条本来就被内容顶高度，按钮压矮之后它跟着收。
+                        .inner_margin(Margin::symmetric(14, 5)),
+                )
+                .show(ui, |ui| {
+                    // 这条里的按钮（启动/停止代理·模式 chip·测速全部）要矮一档：
+                    // 纵向内边距 7 → 3，文字仍是 normal 字号，读得清但不再撑高度。
+                    ui.spacing_mut().button_padding = egui::vec2(11.0, 3.0);
+                    ui.horizontal(|ui| {
+                        if self.kernel_busy {
+                            ui.spinner();
+                            let kernel_label = if let Some(progress) = &self.kernel_progress {
+                                if progress.total > 0 {
+                                    let pct = ((progress.downloaded as f64
+                                        / progress.total as f64)
+                                        * 100.0)
+                                        .clamp(0.0, 100.0);
+                                    format!(
+                                        "内核下载中 · {} {pct:.0}%",
+                                        progress.kind.display_name()
+                                    )
+                                } else {
+                                    format!(
+                                        "内核下载中 · {} ({})",
+                                        progress.kind.display_name(),
+                                        progress.stage.label()
+                                    )
+                                }
+                            } else {
+                                "内核下载中...".to_string()
+                            };
+                            ui.label(
+                                RichText::new(kernel_label)
+                                    .color(theme::accent())
+                                    .strong()
+                                    .small(),
+                            );
+                            ui.separator();
+                        } else if self.busy {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("处理中")
+                                    .color(theme::accent())
+                                    .strong()
+                                    .small(),
+                            );
+                            ui.separator();
+                        }
+                        // 系统代理被外部改掉时**不再往这条上写提示**（2026-10-15 他一句"不用显示这个"）。
+                        // 核对本身留着：它是设置页那个「自动重开系统代理」开关的唯一触发器
+                        // （见 `BgMsg::ProxyDrift`），开关关着就只写 startup.log。
+                        let status_log_btn = ui
+                            .add(crate::gui::icons::icon_btn_square(
+                                crate::gui::icons::Icon::Terminal,
+                                12.0,
+                            ))
+                            .on_hover_text("点击打开运行日志抽屉")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if status_log_btn.clicked() {
+                            self.open_logs_drawer();
+                        }
+
+                        // 状态文本必须给右边的动作组让位。`with_layout(right_to_left)` 的那组
+                        // 按钮永远钉在内容区右边界上，所以文本一长就是**压到按钮上面**。动作组多宽只有画完才知道，
+                        // 这里用上一帧量到的那份：按钮组本身从不移动，所以最多抖一帧就对上了。
+                        let status_left = ui.cursor().left();
+                        // 下限：第一帧还没量过，按"四个控件"的常见宽度先让开。
+                        const STATUS_ACTIONS_FLOOR: f32 = 300.0;
+                        let room = (ui.max_rect().right()
+                            - status_left
+                            - self.status_actions_width.max(STATUS_ACTIONS_FLOOR))
+                        .max(120.0);
+                        let status = self.status.clone();
+                        let small = egui::TextStyle::Small.resolve(ui.style());
+                        let shown = crate::gui::widgets::ellipsize(ui, &status, room, small);
+                        let is_truncated = shown != status;
+                        let resp =
+                            ui.label(RichText::new(shown).color(theme::text_primary()).small());
+                        if is_truncated {
+                            resp.on_hover_text(status);
+                        }
+                        let mut group_width = 0.0_f32;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 控制按钮（启动/停止代理 · 测速全部等）
+                            self.ui_proxy_control_buttons(ui);
+                            group_width = ui.min_rect().width();
+                        });
+                        self.status_actions_width = group_width;
+                    });
+                });
+            self.status_bar_height = status_panel.response.rect.height();
+            self.status_bar_top_y = status_panel.response.rect.min.y;
+
+            if next_tab != self.tab {
+                if self.tab == Tab::Settings && self.settings_dirty() {
+                    self.save_settings();
                 }
-            });
+                self.tab = next_tab;
+            }
+
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::NONE
+                        .fill(theme::page_bg())
+                        .inner_margin(Margin::symmetric(theme::PAD_PAGE_X, theme::PAD_PAGE_Y)),
+                )
+                .show(ui, |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    match self.tab {
+                        Tab::Sources => self.ui_sources(ui),
+                        Tab::Nodes => self.ui_nodes(ui),
+                        Tab::Proxy => self.ui_proxy(ui),
+                        Tab::Settings => self.ui_settings(ui),
+                        Tab::Api => {
+                            self.tab = Tab::Settings;
+                            self.settings_tab = SettingsTab::Api;
+                            self.ui_settings(ui);
+                        }
+                        Tab::About => self.ui_about(ui),
+                    }
+                });
+        }
 
         // 无边框之后系统的缩放手边没有了，这层覆盖只在窗口最外圈 6px 内响应。
         self.ui_resize_handles(ctx);
 
-        self.ui_source_form(ctx);
-        self.ui_homogeneity_dialog(ctx);
-        self.ui_ip_risk_dialog(ctx);
-        self.ui_route_trace_dialog(ctx);
-        self.ui_speedtest_dialog(ctx);
-        self.ui_kernel_dialog(ctx);
-        self.ui_kernel_history_dialog(ctx);
-        self.ui_network_doctor_dialog(ctx);
-        self.ui_switch_log(ctx);
         self.ui_command_palette(ctx);
         self.ui_paste_dialog(ctx);
-        self.ui_source_nodes_modal(ctx);
-        self.ui_node_picker_modal(ctx);
-        self.ui_release_notes_modal(ctx);
-        self.render_dashboard_drawer(ctx);
-        self.render_group_drawer(ctx);
-        self.ui_detail(ctx);
-        self.ui_quick_rule_modal(ctx);
-        self.ui_rule_add_modal(ctx);
+        if !simple_mode {
+            self.ui_source_form(ctx);
+            self.ui_homogeneity_dialog(ctx);
+            self.ui_ip_risk_dialog(ctx);
+            self.ui_route_trace_dialog(ctx);
+            self.ui_speedtest_dialog(ctx);
+            self.ui_kernel_dialog(ctx);
+            self.ui_kernel_history_dialog(ctx);
+            self.ui_network_doctor_dialog(ctx);
+            self.ui_switch_log(ctx);
+            self.ui_source_nodes_modal(ctx);
+            self.ui_node_picker_modal(ctx);
+            self.ui_release_notes_modal(ctx);
+            self.render_dashboard_drawer(ctx);
+            self.render_group_drawer(ctx);
+            self.ui_detail(ctx);
+            self.ui_quick_rule_modal(ctx);
+            self.ui_rule_add_modal(ctx);
+        }
 
         // Ctrl+V 走的是这里，不是 Key 事件：egui-winit 一认出粘贴组合就把它换成
         // `Event::Paste(剪贴板内容)`，然后**直接 return，不再发 `Event::Key{V}`**

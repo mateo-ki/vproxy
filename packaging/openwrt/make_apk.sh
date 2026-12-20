@@ -114,7 +114,7 @@ APK_PATH="$OUTPUT_DIR/$APK_NAME"
     --info "origin:vproxy" \
     --info "url:https://github.com/mateo-ki/vproxy" \
     --info "maintainer:mateo-ki <https://github.com/mateo-ki/vproxy>" \
-    --info "depends:libc,ca-certificates" \
+    --info "depends:libc ca-certificates" \
     --script "post-install:$POST_INSTALL" \
     --script "post-upgrade:$POST_UPGRADE" \
     --script "pre-deinstall:$PRE_DEINSTALL" \

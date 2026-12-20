@@ -87,7 +87,10 @@ impl VpnApp {
             .stroke(theme::card_stroke())
             .shadow(theme::card_shadow())
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(14, 12));
+            .inner_margin(Margin::symmetric(
+                theme::PAD_TOOLBAR_X,
+                theme::PAD_SUBCARD_Y,
+            ));
 
         card_frame.show(ui, |ui| {
             // 顶部：图标 + 标题 + 版本 + 状态徽标
@@ -97,7 +100,7 @@ impl VpnApp {
                 ui.label(
                     RichText::new(plugin.name)
                         .strong()
-                        .size(14.0)
+                        .size(theme::TEXT_SUBHEAD)
                         .color(theme::text_primary()),
                 );
                 ui.label(
@@ -111,12 +114,12 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::success().gamma_multiply(0.12))
                             .stroke(Stroke::new(1.0, theme::success().gamma_multiply(0.35)))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                            .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("已安装")
-                                        .size(10.5)
+                                        .size(theme::TEXT_MICRO)
                                         .strong()
                                         .color(theme::success()),
                                 );
@@ -125,10 +128,14 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::panel_hover())
                             .stroke(Stroke::new(1.0, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                            .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
                             .show(ui, |ui| {
-                                ui.label(RichText::new("未安装").size(10.5).color(theme::muted()));
+                                ui.label(
+                                    RichText::new("未安装")
+                                        .size(theme::TEXT_MICRO)
+                                        .color(theme::muted()),
+                                );
                             });
                     }
                 });
@@ -139,12 +146,12 @@ impl VpnApp {
             ui.horizontal(|ui| {
                 Frame::NONE
                     .fill(theme::accent().gamma_multiply(0.10))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(5, 1))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                    .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(plugin.category)
-                                .size(10.0)
+                                .size(theme::TEXT_MICRO)
                                 .strong()
                                 .color(theme::accent()),
                         );
@@ -214,7 +221,11 @@ impl VpnApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("卸载").size(11.0).color(theme::warning()))
+                            .button(
+                                RichText::new("卸载")
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(theme::warning()),
+                            )
                             .on_hover_text("卸载此插件并从订阅源中移除对应配置")
                             .clicked()
                         {

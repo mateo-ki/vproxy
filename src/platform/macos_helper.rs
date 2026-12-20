@@ -513,6 +513,9 @@ fn xml_escape(text: &str) -> String {
 }
 
 fn app_bundle(executable: &Path) -> Result<PathBuf> {
+    if let Some(issue) = super::classify_macos_app_location(executable) {
+        bail!("{issue}");
+    }
     let macos = executable.parent().context("No executable directory")?;
     let contents = macos.parent().context("No Contents directory")?;
     let bundle = contents.parent().context("No app bundle")?;
@@ -520,7 +523,7 @@ fn app_bundle(executable: &Path) -> Result<PathBuf> {
         || contents.file_name() != Some("Contents".as_ref())
         || bundle.extension() != Some("app".as_ref())
     {
-        bail!("请从已签名的 VProxy.app 安装 TUN 服务");
+        bail!("请从「应用程序」中的 VProxy.app 安装 TUN 服务");
     }
     Ok(bundle.to_path_buf())
 }

@@ -115,7 +115,7 @@ impl Default for SpeedTestOptions {
             dedup_egress: false,
             tcp_ping_only: false,
             speedtest_url: None,
-            kernel_preference: crate::kernel::KernelPreference::Auto,
+            kernel_preference: crate::kernel::KernelPreference::VpCore,
             chain_entry_node_id: None,
         }
     }

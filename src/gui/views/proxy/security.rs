@@ -17,7 +17,7 @@ impl VpnApp {
                 ui.label(
                     RichText::new("抗追踪与身份安全防护中心")
                         .strong()
-                        .size(15.0),
+                        .size(theme::TEXT_SECTION),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -25,12 +25,12 @@ impl VpnApp {
                             egui::Button::new(
                                 RichText::new("⚡ 一键开启最佳防护")
                                     .strong()
-                                    .size(12.5)
+                                    .size(theme::TEXT_CAPTION)
                                     .color(theme::accent_strong()),
                             )
                             .fill(theme::accent_bg())
                             .stroke(Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.40)))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(theme::RADIUS_BTN)),
                         )
                         .on_hover_text("一键启用 Chrome 指纹伪装、WebRTC 防泄漏与隐私追踪广告过滤")
                         .clicked()
@@ -63,7 +63,7 @@ impl VpnApp {
                 ui.label(
                     RichText::new("全局 uTLS 浏览器指纹伪装")
                         .strong()
-                        .size(14.0),
+                        .size(theme::TEXT_SUBHEAD),
                 );
             });
             ui.add_space(4.0);
@@ -121,7 +121,11 @@ impl VpnApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon_label(ui, Icon::Shield, 16.0, theme::warning());
-                ui.label(RichText::new("WebRTC 真实 IP 防泄露").strong().size(14.0));
+                ui.label(
+                    RichText::new("WebRTC 真实 IP 防泄露")
+                        .strong()
+                        .size(theme::TEXT_SUBHEAD),
+                );
                 help_tooltip(
                     ui,
                     "在内核层拦截 STUN/TURN 探测流量与端口；搭配 TUN 模式可实现彻底防护。",
@@ -134,8 +138,12 @@ impl VpnApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(btn_text).size(12.0).color(btn_color))
-                                .fill(btn_fill),
+                            egui::Button::new(
+                                RichText::new(btn_text)
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(btn_color),
+                            )
+                            .fill(btn_fill),
                         )
                         .on_hover_text("点击切换 WebRTC 真实 IP 防泄漏开关")
                         .clicked()
@@ -156,7 +164,11 @@ impl VpnApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon_label(ui, Icon::Globe, 16.0, theme::accent());
-                ui.label(RichText::new("DNS 真实泄露防御").strong().size(14.0));
+                ui.label(
+                    RichText::new("DNS 真实泄露防御")
+                        .strong()
+                        .size(theme::TEXT_SUBHEAD),
+                );
                 help_tooltip(
                     ui,
                     "国内与海外 DNS 分流解析；推荐配合 TUN 模式劫持全系统 DNS。",
@@ -181,7 +193,11 @@ impl VpnApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon_label(ui, Icon::Alert, 16.0, theme::accent());
-                ui.label(RichText::new("隐私与追踪广告过滤").strong().size(14.0));
+                ui.label(
+                    RichText::new("隐私与追踪广告过滤")
+                        .strong()
+                        .size(theme::TEXT_SUBHEAD),
+                );
                 help_tooltip(
                     ui,
                     "加载广告与隐私追踪过滤规则库（ads / privacy / reject）。",
@@ -194,8 +210,12 @@ impl VpnApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(btn_text).size(12.0).color(btn_color))
-                                .fill(btn_fill),
+                            egui::Button::new(
+                                RichText::new(btn_text)
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(btn_color),
+                            )
+                            .fill(btn_fill),
                         )
                         .on_hover_text("点击切换行为追踪与广告拦截开关")
                         .clicked()
@@ -216,7 +236,11 @@ impl VpnApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon_label(ui, Icon::Lightning, 16.0, theme::accent());
-                ui.label(RichText::new("UDP 端口跳跃").strong().size(14.0));
+                ui.label(
+                    RichText::new("UDP 端口跳跃")
+                        .strong()
+                        .size(theme::TEXT_SUBHEAD),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (btn_text, btn_fill, btn_color) = if self.proxy_config.udp_port_hopping {
                         ("● 已启用", theme::accent_bg(), theme::accent_strong())
@@ -225,8 +249,12 @@ impl VpnApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(btn_text).size(12.0).color(btn_color))
-                                .fill(btn_fill),
+                            egui::Button::new(
+                                RichText::new(btn_text)
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(btn_color),
+                            )
+                            .fill(btn_fill),
                         )
                         .on_hover_text("点击切换 UDP 端口跳跃开关（须服务端支持对应端口段转发）")
                         .clicked()
@@ -275,7 +303,7 @@ impl VpnApp {
                 ui.label(RichText::new("端口跳跃范围:").strong());
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.proxy_config.hop_ports)
-                        .desired_width(140.0)
+                        .desired_width(theme::INPUT_W_SM)
                         .hint_text("如 20000-40000"),
                 );
                 if edit.lost_focus() {
@@ -312,11 +340,16 @@ impl VpnApp {
 
 fn help_tooltip(ui: &mut Ui, text: &str) {
     ui.add(
-        egui::Button::new(RichText::new("?").strong().size(11.0).color(theme::muted()))
-            .min_size(egui::vec2(18.0, 18.0))
-            .corner_radius(CornerRadius::same(9))
-            .fill(theme::panel_hover())
-            .stroke(Stroke::new(1.0, theme::border_subtle())),
+        egui::Button::new(
+            RichText::new("?")
+                .strong()
+                .size(theme::TEXT_MICRO)
+                .color(theme::muted()),
+        )
+        .min_size(egui::vec2(18.0, 18.0))
+        .corner_radius(CornerRadius::same(9))
+        .fill(theme::panel_hover())
+        .stroke(Stroke::new(1.0, theme::border_subtle())),
     )
     .on_hover_text(text);
 }

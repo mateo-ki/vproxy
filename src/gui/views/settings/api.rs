@@ -112,7 +112,7 @@ impl VpnApp {
                 let addr_field = ui.add(
                     egui::TextEdit::singleline(&mut self.remote_api_edit)
                         .hint_text("https://example.com（默认留空）")
-                        .desired_width(240.0),
+                        .desired_width(theme::INPUT_W_LG),
                 );
                 crate::gui::widgets::note_text_field(ui, &addr_field);
             });
@@ -207,7 +207,10 @@ impl VpnApp {
                     .fill(theme::panel())
                     .stroke(theme::card_stroke())
                     .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-                    .inner_margin(Margin::symmetric(12, 8))
+                    .inner_margin(Margin::symmetric(
+                        theme::PAD_SUBCARD_X,
+                        theme::PAD_SUBCARD_Y,
+                    ))
                     .show(ui, |ui| {
                         for (idx, item) in items.iter().enumerate() {
                             if idx > 0 {

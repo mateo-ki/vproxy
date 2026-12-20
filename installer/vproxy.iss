@@ -44,6 +44,14 @@ Type: files; Name: "{app}\vpn-parser.exe"
 Type: files; Name: "{autodesktop}\VPN Parser.lnk"
 Type: files; Name: "{group}\VPN Parser.lnk"
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\data"
+Type: files; Name: "{app}\startup.log"
+Type: files; Name: "{app}\*.log"
+Type: files; Name: "{app}\*.tmp"
+Type: files; Name: "{app}\vpn-parser.exe"
+Type: dirifempty; Name: "{app}"
+
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -134,6 +142,41 @@ begin
     end;
 
     // 清理旧注册表开机自启项 (VPN Parser -> VProxy 由程序启动自动接管)
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VPN Parser');
+  end;
+end;
+
+procedure KillAppDirProcesses();
+var
+  ResultCode: Integer;
+begin
+  // 按安装目录精确结束主程序与残留子内核进程，并短暂等待操作系统释放文件句柄，
+  // 防止卸载时被占用导致 vproxy.exe 或 data\kernels\*.exe 删不掉。
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vproxy.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vpn-parser.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    '$target = (''' + ExpandConstant('{app}') + ''').TrimEnd(''\'') + ''\''; ' +
+    '$procs = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($target, [System.StringComparison]::OrdinalIgnoreCase) }); ' +
+    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    'Start-Sleep -Milliseconds 300" ',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    KillAppDirProcesses();
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    DelTree(AddBackslash(AppDir) + 'data', True, True, True);
+    RemoveDir(AppDir);
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VProxy');
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VPN Parser');
   end;
 end;

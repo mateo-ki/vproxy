@@ -24,13 +24,13 @@ impl VpnApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(false)
-            .fixed_size([560.0, 520.0])
+            .fixed_size([theme::MODAL_W_MD, 520.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     icon_label(ui, Icon::Search, 14.0, theme::muted());
                     let search_field = ui.add(
                         egui::TextEdit::singleline(&mut self.node_picker_search)
-                            .desired_width(450.0)
+                            .desired_width(theme::MODAL_W_MD - 90.0)
                             .hint_text("搜索节点名称、国家、协议、服务器..."),
                     );
                     crate::gui::widgets::note_text_field(ui, &search_field);

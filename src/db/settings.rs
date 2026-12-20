@@ -61,7 +61,7 @@ impl Database {
                        launch_at_startup,
                        auto_rearm_system_proxy,
                        gist_pages, gist_queries,
-                       window_size, console_tabs, dashboard_ui_mode,
+                       window_size, console_tabs, dashboard_ui_mode, ui_renderer,
                        last_auto_fetch_at, last_auto_speedtest_at
                 FROM settings WHERE id = 1"#,
         )
@@ -147,6 +147,9 @@ impl Database {
             firewall_auto_allow: sqlx::Row::try_get::<i64, _>(&row, "firewall_auto_allow")
                 .unwrap_or(0)
                 != 0,
+            ui_renderer: sqlx::Row::try_get::<String, _>(&row, "ui_renderer")
+                .map(|v| crate::models::normalize_ui_renderer(&v))
+                .unwrap_or_else(|_| crate::models::AppSettings::default().ui_renderer),
             auto_failover: sqlx::Row::try_get::<i64, _>(&row, "auto_failover").unwrap_or(0) != 0,
             insider_channel: sqlx::Row::try_get::<i64, _>(&row, "insider_channel").unwrap_or(0)
                 != 0,
@@ -176,7 +179,8 @@ impl Database {
             console_tabs: sqlx::Row::try_get::<String, _>(&row, "console_tabs")
                 .unwrap_or_else(|_| "all".to_string()),
             dashboard_ui_mode: sqlx::Row::try_get::<String, _>(&row, "dashboard_ui_mode")
-                .unwrap_or_else(|_| "standard".to_string()),
+                .map(|v| crate::models::normalize_dashboard_ui_mode(&v))
+                .unwrap_or_else(|_| crate::models::DASHBOARD_MODE_ADVANCED.to_string()),
             last_auto_fetch_at: sqlx::Row::get::<Option<String>, _>(&row, "last_auto_fetch_at")
                 .map(|s| super::parse_dt(&s)),
             last_auto_speedtest_at: sqlx::Row::get::<Option<String>, _>(
@@ -349,10 +353,13 @@ impl Database {
             }
         }
         if let Some(v) = input.dashboard_ui_mode {
-            let v = v.trim().to_string();
+            let v = v.trim();
             if !v.is_empty() {
-                s.dashboard_ui_mode = v;
+                s.dashboard_ui_mode = crate::models::normalize_dashboard_ui_mode(v);
             }
+        }
+        if let Some(v) = input.ui_renderer {
+            s.ui_renderer = crate::models::normalize_ui_renderer(&v);
         }
         sqlx::query(
             r#"UPDATE settings SET
@@ -401,7 +408,8 @@ impl Database {
                  gist_queries=?,
                  window_size=?,
                  console_tabs=?,
-                 dashboard_ui_mode=?
+                 dashboard_ui_mode=?,
+                 ui_renderer=?
                WHERE id=1"#,
         )
         .bind(s.auto_fetch_enabled as i64)
@@ -450,6 +458,7 @@ impl Database {
         .bind(&s.window_size)
         .bind(&s.console_tabs)
         .bind(&s.dashboard_ui_mode)
+        .bind(&s.ui_renderer)
         .execute(&self.pool)
         .await?;
         self.get_settings().await

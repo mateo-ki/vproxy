@@ -60,8 +60,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(14, 10))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_TOOLBAR_X,
+                                theme::PAD_TOOLBAR_Y,
+                            ))
                             .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             icon_label(ui, Icon::Shield, 15.0, theme::accent());
@@ -95,17 +98,25 @@ impl VpnApp {
                             Frame::NONE
                                 .fill(theme::sidebar())
                                 .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                                .corner_radius(CornerRadius::same(9))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                                .inner_margin(Margin::symmetric(
+                                    theme::PAD_SUBCARD_X,
+                                    theme::PAD_SUBCARD_Y,
+                                ))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(*title).strong().size(12.5).color(theme::text_primary()));
+                                        ui.label(
+                                            RichText::new(*title)
+                                                .strong()
+                                                .size(theme::TEXT_BODY)
+                                                .color(theme::text_primary()),
+                                        );
                                     });
                                     ui.add_space(3.0);
                                     Frame::NONE
                                         .fill(col.gamma_multiply(0.15))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                                        .inner_margin(Margin::symmetric(theme::PAD_PILL_X, 1))
                                         .show(ui, |ui| {
                                             ui.label(RichText::new(*badge).small().strong().color(*col));
                                         });
@@ -175,8 +186,11 @@ impl VpnApp {
                                 Frame::NONE
                                     .fill(theme::panel())
                                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                                    .inner_margin(Margin::symmetric(
+                                        theme::PAD_TOOLBAR_X,
+                                        theme::PAD_TOOLBAR_Y,
+                                    ))
                                     .show(ui, |ui| {
                                         let mut toggle_clicked = false;
                                         ui.horizontal(|ui| {
@@ -347,8 +361,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 12))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_TOOLBAR_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 let mut save_clicked = false;
                                 let mut load_recommended = false;
@@ -454,8 +471,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 12))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_TOOLBAR_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 let mut save_clicked = false;
                                 let mut validate_clicked = false;
@@ -542,8 +562,11 @@ impl VpnApp {
                                     Frame::NONE
                                         .fill(fill)
                                         .stroke(Stroke::new(1.0_f32, stroke))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                        .inner_margin(Margin::symmetric(
+                                            theme::PAD_COMPACT_X,
+                                            theme::PAD_COMPACT_Y,
+                                        ))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 icon_label(ui, icon, 13.0, col);
@@ -634,8 +657,11 @@ impl VpnApp {
                         Frame::NONE
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 12))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
+                            .inner_margin(Margin::symmetric(
+                                theme::PAD_TOOLBAR_X,
+                                theme::PAD_SUBCARD_Y,
+                            ))
                             .show(ui, |ui| {
                                 let mut gen_clicked = false;
                                 let mut copy_clicked = false;

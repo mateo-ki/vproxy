@@ -76,7 +76,7 @@ impl VpnApp {
                                     .unwrap_or(theme_spec.name)
                                     .trim();
                                 let padding = egui::vec2(9.0, 4.0);
-                                let font = egui::FontId::proportional(12.0);
+                                let font = egui::FontId::proportional(theme::TEXT_CAPTION);
                                 let galley = ui.painter().layout_no_wrap(
                                     short_name.to_string(),
                                     font,
@@ -165,6 +165,45 @@ impl VpnApp {
                 tr_scale,
                 Some("整体缩放界面比例 (85% - 140%)"),
                 |ui| {
+                    // settings_row 默认是 right_to_left，且 egui::Ui::horizontal 会继承该方向，
+                    // 导致 Slider 的数字框跑到轨道左边。这里用 allocate_ui_with_layout 显式切回
+                    // left_to_right 并固定靠右占宽，既保证刻度与手柄零偏差，又让“恢复 100%”
+                    // 显隐时滑杆与刻度稳停在原位不跳动。
+                    const FONT_SLIDER_RAIL: f32 = 240.0;
+                    const SLIDER_BOX_W: f32 = 298.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(SLIDER_BOX_W, theme::CONTROL_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let mut percent = (self.edit_ui_scale * 100.0).round() as i32;
+                            let slider_width = ui.spacing().slider_width;
+                            ui.spacing_mut().slider_width = FONT_SLIDER_RAIL;
+                            let response = ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut percent,
+                                        FONT_SCALE_MIN..=FONT_SCALE_MAX,
+                                    )
+                                    .step_by(5.0)
+                                    .suffix("%"),
+                                )
+                                .on_hover_text("85% 到 140%，步长 5%；松手后保存");
+                            ui.spacing_mut().slider_width = slider_width;
+                            slider_geometry = Some((
+                                response.rect,
+                                handle_travel_range(ui, &response, FONT_SLIDER_RAIL),
+                            ));
+                            if response.changed() {
+                                self.edit_ui_scale = percent as f32 / 100.0;
+                            }
+                            if (response.drag_stopped()
+                                || (response.changed() && !response.dragged()))
+                                && self.settings_dirty()
+                            {
+                                self.save_settings();
+                            }
+                        },
+                    );
                     if (self.edit_ui_scale - 1.0).abs() > 0.001
                         && ui
                             .button(tr_reset_scale)
@@ -174,34 +213,63 @@ impl VpnApp {
                         self.edit_ui_scale = 1.0;
                         auto_save = true;
                     }
-                    let mut percent = (self.edit_ui_scale * 100.0).round() as i32;
-                    let slider_width = ui.spacing().slider_width;
-                    const FONT_SLIDER_RAIL: f32 = 240.0;
-                    ui.spacing_mut().slider_width = FONT_SLIDER_RAIL;
-                    let response = ui
-                        .add(
-                            egui::Slider::new(&mut percent, FONT_SCALE_MIN..=FONT_SCALE_MAX)
-                                .step_by(5.0)
-                                .suffix("%"),
-                        )
-                        .on_hover_text("85% 到 140%，步长 5%；松手后保存");
-                    ui.spacing_mut().slider_width = slider_width;
-                    slider_geometry = Some((
-                        response.rect,
-                        handle_travel_range(ui, &response, FONT_SLIDER_RAIL),
-                    ));
-                    if response.changed() {
-                        self.edit_ui_scale = percent as f32 / 100.0;
-                    }
-                    if response.drag_stopped() && self.settings_dirty() {
-                        self.save_settings();
-                    }
                 },
             );
             if let Some((rect, travel)) = slider_geometry {
                 ui.add_space(FONT_TICK_BAND_HEIGHT);
                 paint_font_scale_ticks(ui, rect, travel);
             }
+
+            settings_divider(ui);
+
+            settings_row(
+                ui,
+                "appearance_ui_mode",
+                "界面模式",
+                Some("简洁模式仅保留代理开关与节点切换，并收起为迷你小窗"),
+                |ui| {
+                    let current =
+                        if crate::models::is_simple_dashboard_mode(&self.edit_dashboard_ui_mode) {
+                            "simple"
+                        } else {
+                            "advanced"
+                        };
+                    let mut selected = current;
+                    if segmented_pills(
+                        ui,
+                        &mut selected,
+                        &[("advanced", "高级模式"), ("simple", "简洁模式")],
+                    ) {
+                        self.set_simple_mode(selected == "simple", None);
+                    }
+                },
+            );
+
+            settings_divider(ui);
+
+            settings_row(
+                ui,
+                "appearance_renderer",
+                "图形渲染后端",
+                Some("AMD 显卡建议用 DirectX 12，可解决切换界面闪烁/无响应（重启生效）"),
+                |ui| {
+                    let normalized = crate::models::normalize_ui_renderer(&self.edit_ui_renderer);
+                    let mut selected = normalized.as_str();
+                    if segmented_pills(
+                        ui,
+                        &mut selected,
+                        &[
+                            ("auto", "自动（推荐）"),
+                            ("wgpu", "DirectX 12"),
+                            ("glow", "OpenGL"),
+                        ],
+                    ) {
+                        self.edit_ui_renderer = selected.to_string();
+                        auto_save = true;
+                        self.status = "图形渲染后端已更新，重启 VProxy 后生效".to_string();
+                    }
+                },
+            );
         });
 
         if auto_save && self.settings_dirty() {

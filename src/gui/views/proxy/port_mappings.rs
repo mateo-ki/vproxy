@@ -13,7 +13,11 @@ impl VpnApp {
                 panel_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         icon_label(ui, Icon::Plug, 16.0, theme::accent());
-                        ui.label(RichText::new("活动节点列表（一节点一端口独立转发）").strong().size(15.0));
+                        ui.label(
+                            RichText::new("活动节点列表（一节点一端口独立转发）")
+                                .strong()
+                                .size(theme::TEXT_SECTION),
+                        );
                     });
                     ui.add_space(10.0);
 
@@ -22,7 +26,7 @@ impl VpnApp {
                 ui.label(RichText::new("本地端口:").strong());
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_mapping_port)
-                        .desired_width(85.0)
+                        .desired_width(theme::INPUT_W_XS)
                         .hint_text("如 10810"),
                 );
 
@@ -61,12 +65,12 @@ impl VpnApp {
                     egui::Button::new(
                         RichText::new("➕ 添加映射")
                             .strong()
-                            .size(12.5)
+                            .size(theme::TEXT_CAPTION)
                             .color(theme::accent_strong()),
                     )
                     .fill(theme::accent_bg())
                     .stroke(Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.40)))
-                    .corner_radius(CornerRadius::same(8)),
+                    .corner_radius(CornerRadius::same(theme::RADIUS_BTN)),
                 );
                 if add_btn.clicked() {
                     match self.new_mapping_port.trim().parse::<u16>() {
@@ -184,7 +188,9 @@ impl VpnApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(status_text).size(12.0).color(btn_color),
+                                RichText::new(status_text)
+                                    .size(theme::TEXT_CAPTION)
+                                    .color(btn_color),
                             )
                             .fill(btn_fill),
                         )

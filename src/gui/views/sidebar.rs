@@ -1,9 +1,9 @@
 use crate::gui::icons::Icon;
 use crate::gui::theme;
 use crate::gui::types::Tab;
-use crate::gui::widgets::{format_duration_ms, header_cell, nav_item_icon_only, stat_chip};
+use crate::gui::widgets::{nav_item_icon_only, stat_chip};
 use crate::gui::VpnApp;
-use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, Ui, Vec2};
 
 impl VpnApp {
     pub(crate) fn ui_sidebar(&mut self, ui: &mut Ui, target_tab: &mut Tab) {
@@ -231,61 +231,6 @@ impl VpnApp {
         });
     }
 
-    pub(crate) fn ui_task_panel(&self, ui: &mut Ui) {
-        let Some(task) = self
-            .tasks
-            .snapshots(20)
-            .into_iter()
-            .find(|task| task.kind == crate::tasks::TaskKind::Fetch)
-        else {
-            return;
-        };
-        ui.label(
-            RichText::new(format!(
-                "当前任务：{:?}，进度 {}/{}，成功 {}，失败 {}，耗时 {} ms",
-                task.kind,
-                task.completed_sources,
-                task.total_sources,
-                task.successful_sources,
-                task.failed_sources,
-                task.elapsed_ms
-            ))
-            .strong(),
-        );
-        egui::ScrollArea::horizontal()
-            .max_height(145.0)
-            .show(ui, |ui| {
-                egui::Grid::new("task_sources_grid")
-                    .striped(true)
-                    .num_columns(7)
-                    .show(ui, |ui| {
-                        for title in ["订阅", "阶段", "节点", "下载", "解析", "写入", "测速/结果"]
-                        {
-                            header_cell(ui, title);
-                        }
-                        ui.end_row();
-                        for source in task.sources {
-                            ui.label(source.source_name);
-                            ui.label(format!("{:?}", source.phase));
-                            ui.label(source.node_count.to_string());
-                            ui.label(format_duration_ms(source.download_ms.or_else(|| {
-                                matches!(source.phase, crate::tasks::TaskPhase::Downloading)
-                                    .then_some(source.elapsed_ms)
-                            })));
-                            ui.label(format_duration_ms(source.parse_ms));
-                            ui.label(format_duration_ms(source.write_ms));
-                            ui.label(
-                                source
-                                    .error
-                                    .or(source.message)
-                                    .unwrap_or_else(|| format_duration_ms(source.speedtest_ms)),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
-
     #[allow(dead_code)]
     pub(crate) fn ui_stats_row(&mut self, ui: &mut Ui) {
         let mut switch_proto = None;
@@ -347,13 +292,13 @@ pub(crate) fn sidebar_update_marker(ui: &mut Ui, tag: &str) -> bool {
     let row = ui.horizontal(|ui| {
         ui.add_space(1.0);
         ui.label(
-            RichText::new('\u{2191}')
+            egui::RichText::new('\u{2191}')
                 .strong()
                 .size(12.5)
                 .color(theme::accent_strong()),
         );
         ui.label(
-            RichText::new(format!("{tag} 可更新"))
+            egui::RichText::new(format!("{tag} 可更新"))
                 .small()
                 .strong()
                 .color(theme::accent_strong()),

@@ -61,7 +61,7 @@ impl VpnApp {
                 ui.label(
                     RichText::new("下载方式")
                         .strong()
-                        .size(15.0)
+                        .size(theme::TEXT_SECTION)
                         .color(theme::text_primary()),
                 );
                 for option in SOURCE_OPTIONS {
@@ -75,7 +75,7 @@ impl VpnApp {
                         option.label,
                         0.0,
                         egui::text::TextFormat::simple(
-                            egui::FontId::proportional(14.0),
+                            egui::FontId::proportional(theme::TEXT_SUBHEAD),
                             if selected {
                                 theme::accent_strong()
                             } else {
@@ -87,7 +87,7 @@ impl VpnApp {
                         &format!("\n{}", option.hint),
                         0.0,
                         egui::text::TextFormat::simple(
-                            egui::FontId::proportional(11.5),
+                            egui::FontId::proportional(theme::TEXT_CAPTION),
                             theme::text_secondary(),
                         ),
                     );
@@ -334,8 +334,11 @@ impl VpnApp {
                                             theme::border_subtle()
                                         },
                                     ))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_NAV))
+                                    .inner_margin(egui::Margin::symmetric(
+                                        theme::PAD_COMPACT_X,
+                                        theme::PAD_COMPACT_Y,
+                                    ))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
@@ -344,7 +347,7 @@ impl VpnApp {
                                                     ui.label(
                                                         RichText::new(&entry.tag_name)
                                                             .strong()
-                                                            .size(13.5)
+                                                            .size(theme::TEXT_SUBHEAD)
                                                             .color(theme::text_primary()),
                                                     );
                                                     if entry.is_current {

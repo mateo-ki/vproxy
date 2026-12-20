@@ -20,6 +20,7 @@ pub use crate::constants::brand::REPOSITORY;
 #[allow(dead_code)]
 pub enum PackageKind {
     WindowsSetup,
+    MacOsDmg,
     Deb,
     Rpm,
     AppImage,
@@ -29,6 +30,7 @@ impl PackageKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::WindowsSetup => "Windows 安装包",
+            Self::MacOsDmg => "macOS 安装镜像 (.dmg)",
             Self::Deb => "deb 包",
             Self::Rpm => "rpm 包",
             Self::AppImage => "AppImage 单文件",
@@ -40,12 +42,13 @@ impl PackageKind {
     /// 所以只能按"前缀 + 尾巴"认，不能像 Windows 那样比完整名。
     /// 松匹配要不要逼名字里带版本号（见 `pick_one_kind`）。
     fn needs_version_in_name(self) -> bool {
-        self != Self::WindowsSetup
+        !matches!(self, Self::WindowsSetup | Self::MacOsDmg)
     }
 
     fn suffix(self) -> &'static str {
         match self {
             Self::WindowsSetup => "-windows-x64-setup.exe",
+            Self::MacOsDmg => "-darwin-universal.dmg",
             Self::Deb => ".deb",
             Self::Rpm => ".rpm",
             Self::AppImage => ".AppImage",
@@ -59,6 +62,7 @@ impl PackageKind {
         let file = path.display();
         match self {
             Self::WindowsSetup => format!("双击运行 {file}（安装向导会先关掉当前程序）"),
+            Self::MacOsDmg => format!("open {file} 并将 VProxy.app 拖入「应用程序」替换"),
             Self::Deb => format!("sudo dpkg -i {file}"),
             Self::Rpm => format!("sudo rpm -Uvh {file}"),
             Self::AppImage => {
@@ -367,9 +371,7 @@ fn package_preference() -> Vec<PackageKind> {
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS bundles are installed through Finder. Never offer a Linux
-        // package (or a Windows installer) just because its asset is present.
-        Vec::new()
+        vec![PackageKind::MacOsDmg]
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -760,20 +762,7 @@ pub async fn list_releases(
                 let mut items = Vec::new();
                 for release in list.into_iter().filter(|r| !r.draft) {
                     let asset = pick_installer_asset(&release.assets, &release.tag_name);
-                    let hash_index_url = release
-                        .assets
-                        .iter()
-                        .find(|a| a.name == HASH_INDEX_NAME)
-                        .map(|a| a.browser_download_url.clone())
-                        .or_else(|| {
-                            let installer =
-                                pick_installer_asset(&release.assets, &release.tag_name)?;
-                            Some(
-                                installer
-                                    .url
-                                    .replace(installer.name.rsplit('/').next()?, HASH_INDEX_NAME),
-                            )
-                        });
+                    let hash_index_url = resolve_hash_index_url(&release.assets, &release.tag_name);
                     let tag_clean = release.tag_name.trim_start_matches('v');
                     let current_clean = current.trim_start_matches('v');
                     let is_current = tag_clean == current_clean;
@@ -909,6 +898,14 @@ fn synthesize_candidate_assets(tag: &str) -> Vec<AssetJson> {
             digest: None,
         },
         AssetJson {
+            name: format!("vproxy-{version}-darwin-universal.dmg"),
+            browser_download_url: format!(
+                "https://github.com/{REPOSITORY}/releases/download/{tag}/vproxy-{version}-darwin-universal.dmg"
+            ),
+            size: 0,
+            digest: None,
+        },
+        AssetJson {
             name: format!("vproxy_{version}_amd64.deb"),
             browser_download_url: format!(
                 "https://github.com/{REPOSITORY}/releases/download/{tag}/vproxy_{version}_amd64.deb"
@@ -964,13 +961,11 @@ fn parse_atom_releases(xml: &str, current: &str) -> Vec<ReleaseItem> {
 
         let candidate_assets = synthesize_candidate_assets(&tag);
         let picked = pick_installer_asset(&candidate_assets, &tag);
+        let hash_index_url = resolve_hash_index_url(&candidate_assets, &tag);
         let (asset_name, asset_url, asset_size, asset_sha256) = match picked {
             Some(a) => (Some(a.name), Some(a.url), a.size, a.sha256),
             None => (None, None, 0, None),
         };
-        let hash_index_url = Some(format!(
-            "https://github.com/{REPOSITORY}/releases/download/{tag}/{HASH_INDEX_NAME}"
-        ));
 
         items.push(ReleaseItem {
             tag,
@@ -999,18 +994,11 @@ fn summarize(release: ReleaseJson, current: &str, channel: UpdateChannel) -> App
         .map(PackageKind::label)
         .unwrap_or("本机可用的");
     let message = if asset.is_none() {
-        if cfg!(target_os = "macos") {
-            format!(
-                "macOS 暂不支持应用内安装更新，请从官方发布页下载 VProxy.app（Release {}）",
-                release.tag_name
-            )
-        } else {
-            format!(
-                "{} Release {} 里没有 {wanted}资产",
-                channel.label(),
-                release.tag_name
-            )
-        }
+        format!(
+            "{} Release {} 里没有 {wanted}资产",
+            channel.label(),
+            release.tag_name
+        )
     } else if update_available {
         format!(
             "v{} 可更新至 {}{}",
@@ -1025,23 +1013,7 @@ fn summarize(release: ReleaseJson, current: &str, channel: UpdateChannel) -> App
     } else {
         format!("已是最新版本（v{current}）")
     };
-    // 摘要优先看资产自带的 `digest`，没有就去 Release 的 sha256.txt；那份文件不存在时
-    // 按同一 Release 的下载路径把文件名换掉试一次（CI 一直两个一起传，缺一只是个别 tag）。
-    let hash_index_url = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == HASH_INDEX_NAME)
-        .map(|asset| asset.browser_download_url.clone())
-        .or_else(|| {
-            // 这里以前按 `-windows-x64-setup.exe` 找"随便一个安装包"来推 sha256.txt 的地址，
-            // 于是 Linux 上这条回退永远是 None。改成走同一个选包函数：平台不同也不会失联。
-            let installer = pick_installer_asset(&release.assets, &release.tag_name)?;
-            Some(
-                installer
-                    .url
-                    .replace(installer.name.rsplit('/').next()?, HASH_INDEX_NAME),
-            )
-        });
+    let hash_index_url = resolve_hash_index_url(&release.assets, &release.tag_name);
     AppReleaseInfo {
         tag: release.tag_name,
         current_version: current.to_string(),
@@ -1052,6 +1024,30 @@ fn summarize(release: ReleaseJson, current: &str, channel: UpdateChannel) -> App
         message,
         body: release.body,
     }
+}
+
+fn resolve_hash_index_url(assets: &[AssetJson], tag: &str) -> Option<String> {
+    if let Some(installer) = pick_installer_asset(assets, tag) {
+        if installer.name.to_ascii_lowercase().ends_with(".dmg") {
+            let sidecar = format!("{}.sha256", installer.name);
+            if let Some(found) = assets.iter().find(|a| a.name == sidecar) {
+                return Some(found.browser_download_url.clone());
+            }
+            return Some(format!("{}.sha256", installer.url));
+        }
+    }
+    assets
+        .iter()
+        .find(|asset| asset.name == HASH_INDEX_NAME)
+        .map(|asset| asset.browser_download_url.clone())
+        .or_else(|| {
+            let installer = pick_installer_asset(assets, tag)?;
+            Some(
+                installer
+                    .url
+                    .replace(installer.name.rsplit('/').next()?, HASH_INDEX_NAME),
+            )
+        })
 }
 
 /// 安装包暂存在**数据根目录下的 `updates`**（和内核的 `kernels` 同一层，用户 2026-10-14 指定）：
@@ -1315,6 +1311,8 @@ async fn fetch_text(url: &str, app_proxy: Option<&str>) -> Result<String> {
 pub enum Handoff {
     /// Windows：Inno 向导起来了，它会先 taskkill 本进程再装。
     WizardLaunched,
+    /// macOS：已调用系统打开并挂载 `.dmg` 磁盘映像，提示用户拖入「应用程序」替换。
+    MacDmgOpened,
     /// Linux：只能把该敲的命令给用户。程序不会自己去拿 root。
     ManualInstall { command: String },
 }
@@ -1325,7 +1323,33 @@ pub fn launch_installer(path: &Path) -> Result<Handoff> {
     }
     #[cfg(target_os = "macos")]
     {
-        bail!("macOS 请从官方发布页下载并安装 VProxy.app；此安装包不适用于 macOS");
+        let is_dmg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dmg"));
+        if !is_dmg {
+            bail!("macOS 请使用 .dmg 安装镜像更新；此安装包不适用于 macOS");
+        }
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(path)
+            .output();
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .status()
+            .with_context(|| format!("打开磁盘映像失败: {}", path.display()))?;
+        if !status.success() {
+            bail!(
+                "系统未能打开磁盘映像 {}（退出码 {:?}）",
+                path.display(),
+                status.code()
+            );
+        }
+        crate::startup_log(&format!(
+            "[更新] macOS 已打开新版磁盘映像: {}",
+            path.display()
+        ));
+        return Ok(Handoff::MacDmgOpened);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1387,7 +1411,6 @@ mod tests {
         let summary = summarize(release("v1.2.2", assets), "1.2.1", UpdateChannel::Stable);
         assert!(!summary.update_available);
         assert!(summary.asset.is_none());
-        assert!(summary.message.contains("macOS 暂不支持应用内安装更新"));
         let directory =
             std::env::temp_dir().join(format!("vproxy-mac-update-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -1396,6 +1419,16 @@ mod tests {
         let error = launch_installer(&package).unwrap_err();
         assert!(error.to_string().contains("不适用于 macOS"));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn macos_dmg_asset_is_matched_correctly() {
+        let assets = vec![
+            asset("vproxy-1.2.2-windows-x64-setup.exe", None),
+            asset("vproxy-1.2.2-darwin-universal.dmg", None),
+        ];
+        let dmg = pick_one_kind(&assets, PackageKind::MacOsDmg, "1.2.2").expect("该找到 macOS DMG");
+        assert_eq!(dmg.name, "vproxy-1.2.2-darwin-universal.dmg");
     }
 
     fn asset(name: &str, digest: Option<&str>) -> AssetJson {
@@ -2006,11 +2039,7 @@ ID-LIKE=\"debian\"
         assert_eq!(items[0].published_at.as_deref(), Some("2026-10-26"));
         assert!(items[0].is_current);
         assert!(!items[0].prerelease);
-        if cfg!(target_os = "macos") {
-            assert!(items[0].asset_name.is_none());
-        } else {
-            assert!(items[0].asset_name.is_some());
-        }
+        assert!(items[0].asset_name.is_some());
         assert!(items[0].hash_index_url.is_some());
 
         assert_eq!(items[1].tag, "v1.13.0");

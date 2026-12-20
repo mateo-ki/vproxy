@@ -44,7 +44,7 @@ fn refill_opts(settings: &AppSettings) -> SpeedTestOptions {
         dedup_egress: settings.speedtest_dedup_egress,
         tcp_ping_only: settings.speedtest_tcp_ping_only,
         speedtest_url: Some(settings.speedtest_url.clone()),
-        kernel_preference: crate::kernel::KernelPreference::Auto,
+        kernel_preference: crate::kernel::KernelPreference::VpCore,
         chain_entry_node_id: None,
     }
 }
@@ -150,7 +150,7 @@ impl Scheduler {
                 }
             };
 
-            if !due {
+            if !due || self.collector.has_active_fetch() {
                 continue;
             }
 
@@ -188,7 +188,7 @@ impl Scheduler {
                             dedup_egress: settings.speedtest_dedup_egress,
                             tcp_ping_only: settings.speedtest_tcp_ping_only,
                             speedtest_url: Some(settings.speedtest_url.clone()),
-                            kernel_preference: crate::kernel::KernelPreference::Auto,
+                            kernel_preference: crate::kernel::KernelPreference::VpCore,
                             chain_entry_node_id: None,
                         };
                         match self.speedtester.test_all_sources(opts).await {

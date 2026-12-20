@@ -447,6 +447,128 @@ mod slider_tick_probe_tests {
             lines.join(" | ")
         );
     }
+
+    #[test]
+    fn appearance_row_ticks_align_with_slider_handle() {
+        let mut worst = 0.0_f32;
+        let mut lines = Vec::new();
+        for scale in [0.85_f32, 1.0, 1.2, 1.4] {
+            let mut app =
+                crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+            app.edit_ui_scale = scale;
+            let ctx = egui::Context::default();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(960.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let out = crate::gui::run_test_ui(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.ui_settings_appearance(ui);
+                });
+            });
+
+            // 找到「100」这个刻度文字的 x，以及滑杆手柄的中心 x（同时核对不跟「恢复 100%」或文字重叠）
+            let mut tick_100_x: Option<f32> = None;
+            let mut tick_line_xs: Vec<(f32, f32)> = Vec::new();
+            let mut handle_center_x: Option<f32> = None;
+            let mut slider_label_rect: Option<Rect> = None;
+            fn walk(
+                shape: &egui::Shape,
+                tick_100_x: &mut Option<f32>,
+                tick_line_xs: &mut Vec<(f32, f32)>,
+                handle_center_x: &mut Option<f32>,
+                slider_label_rect: &mut Option<Rect>,
+            ) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if txt == "100" {
+                            *tick_100_x = Some(t.visual_bounding_rect().center().x);
+                        } else if txt.ends_with('%') && txt.len() <= 4 {
+                            *slider_label_rect = Some(t.visual_bounding_rect());
+                        }
+                    }
+                    egui::Shape::LineSegment { points, .. } => {
+                        if (points[0].x - points[1].x).abs() < 0.2 {
+                            let h = (points[1].y - points[0].y).abs();
+                            if (h - 7.0).abs() < 0.5 || (h - 4.0).abs() < 0.5 {
+                                tick_line_xs.push((points[0].x, h));
+                            }
+                        }
+                    }
+                    egui::Shape::Circle(c) => {
+                        if (c.radius - 7.0).abs() < 4.0 {
+                            *handle_center_x = Some(c.center.x);
+                        }
+                    }
+                    egui::Shape::Rect(r) => {
+                        let w = r.rect.width();
+                        let h = r.rect.height();
+                        if (8.0..=20.0).contains(&w)
+                            && (12.0..=30.0).contains(&h)
+                            && r.stroke.width > 0.0
+                        {
+                            *handle_center_x = Some(r.rect.center().x);
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for item in v {
+                            walk(
+                                item,
+                                tick_100_x,
+                                tick_line_xs,
+                                handle_center_x,
+                                slider_label_rect,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for s in &out.shapes {
+                walk(
+                    &s.shape,
+                    &mut tick_100_x,
+                    &mut tick_line_xs,
+                    &mut handle_center_x,
+                    &mut slider_label_rect,
+                );
+            }
+            let major_xs: Vec<f32> = tick_line_xs
+                .iter()
+                .filter(|(_, h)| (*h - 7.0).abs() < 0.5)
+                .map(|(x, _)| *x)
+                .collect();
+            assert_eq!(
+                major_xs.len(),
+                4,
+                "应有 85/100/120/140 四根长刻度，实际={major_xs:?}"
+            );
+            let span_idx = match (scale * 100.0).round() as i32 {
+                85 => 0,
+                100 => 1,
+                120 => 2,
+                140 => 3,
+                _ => unreachable!(),
+            };
+            let tick_x = major_xs[span_idx];
+            let handle_x = handle_center_x.expect("应能找到滑杆手柄");
+            let diff = (handle_x - tick_x).abs();
+            worst = worst.max(diff);
+            lines.push(format!(
+                "{}%: handle={handle_x:.1} tick={tick_x:.1} diff={diff:.1} ticks={major_xs:?} label={slider_label_rect:?}",
+                (scale * 100.0).round() as i32
+            ));
+        }
+        assert!(
+            worst < 1.5,
+            "实际设置页滑杆与刻度偏差 {worst:.1}px: {}",
+            lines.join(" || ")
+        );
+    }
 }
 
 #[cfg(test)]

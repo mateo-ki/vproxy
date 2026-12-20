@@ -91,7 +91,7 @@ impl VpnApp {
     }
 
     fn button_small(text: &str) -> egui::Button<'_> {
-        egui::Button::new(RichText::new(text).strong().size(12.5))
+        egui::Button::new(RichText::new(text).strong().size(theme::TEXT_CAPTION))
     }
 
     /// 分流规则表头右侧那组动作（一键更新 Geo 规则 / 导入规则 / 导出 JSON）。
@@ -166,7 +166,7 @@ impl VpnApp {
                 96.0,
                 |ui| {
                     icon_label(ui, Icon::Radar, 16.0, theme::accent());
-                    ui.label(RichText::new("规则命中记录").strong().size(15.0));
+                    ui.label(RichText::new("规则命中记录").strong().size(theme::TEXT_SECTION));
                     let summary_text = format!(
                         "{total} 条连接 · 兜底 MATCH {matched} 条（{pct}%） · \
                          占比按连接数算，一条连接只计一次"
@@ -279,7 +279,7 @@ impl VpnApp {
                 let kw = ui.add(
                     egui::TextEdit::singleline(&mut self.rule_hits_keyword)
                         .hint_text("过滤规则或策略组")
-                        .desired_width(140.0),
+                        .desired_width(theme::INPUT_W_SM),
                 );
                 crate::gui::widgets::note_text_field(ui, &kw);
                 if !self.rule_hits_keyword.is_empty() && ui.small_button("清空").clicked() {
@@ -417,8 +417,11 @@ impl VpnApp {
                             Frame::NONE
                                 .fill(theme::sidebar())
                                 .stroke(Stroke::new(1.0, theme::border_subtle()))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
+                                .inner_margin(Margin::symmetric(
+                                    theme::PAD_COMPACT_X,
+                                    theme::PAD_COMPACT_Y,
+                                ))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     if let Some(list) = details.filter(|l| !l.is_empty()) {
@@ -1050,7 +1053,7 @@ impl VpnApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.rules_filter_query)
-                    .desired_width(210.0)
+                    .desired_width(theme::INPUT_W_LG)
                     .hint_text("过滤规则 (域名 / IP / 端口 / 进程 / 类型)…"),
             );
             if !self.rules_filter_query.is_empty()
@@ -1140,12 +1143,15 @@ impl VpnApp {
             .fill(theme::page_bg())
             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .corner_radius(CornerRadius {
-                nw: 8,
-                ne: 8,
+                nw: theme::RADIUS_NAV,
+                ne: theme::RADIUS_NAV,
                 sw: 0,
                 se: 0,
             })
-            .inner_margin(Margin::symmetric(10, 6))
+            .inner_margin(Margin::symmetric(
+                theme::PAD_COMPACT_X,
+                theme::PAD_COMPACT_Y,
+            ))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1198,8 +1204,8 @@ impl VpnApp {
             .corner_radius(CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 8,
-                se: 8,
+                sw: theme::RADIUS_NAV,
+                se: theme::RADIUS_NAV,
             })
             .inner_margin(Margin::symmetric(4, 4))
             .show(ui, |ui| {
@@ -1247,8 +1253,8 @@ impl VpnApp {
 
                             Frame::NONE
                                 .fill(zebra)
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(6, 4))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                                .inner_margin(Margin::symmetric(theme::PAD_PILL_X, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1302,7 +1308,7 @@ impl VpnApp {
                                         )
                                         .fill(act_bg)
                                         .stroke(Stroke::new(1.0_f32, act_fg.gamma_multiply(0.35)))
-                                        .corner_radius(CornerRadius::same(6))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                                         .min_size(Vec2::new(COL_ACTION - 8.0, 22.0));
                                         if ui
                                             .add_enabled(editable, act_btn)
@@ -1355,7 +1361,9 @@ impl VpnApp {
                                                     1.0_f32,
                                                     theme::danger().gamma_multiply(0.35),
                                                 ))
-                                                .corner_radius(CornerRadius::same(5))
+                                                .corner_radius(CornerRadius::same(
+                                                    theme::RADIUS_PILL,
+                                                ))
                                                 .min_size(Vec2::new(42.0, 20.0));
                                                 if ui
                                                     .add_enabled(editable, del_btn)
@@ -1464,7 +1472,7 @@ impl VpnApp {
             });
         ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, backdrop_id));
 
-        let modal_w = (screen.width() - 48.0).clamp(320.0, 460.0);
+        let modal_w = (screen.width() - 48.0).clamp(320.0, theme::MODAL_W_SM);
         egui::Window::new("添加自定义规则")
             .id(egui::Id::new("vproxy:rule-add-modal"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1648,7 +1656,7 @@ impl VpnApp {
                                             )
                                             .fill(fill)
                                             .stroke(stroke)
-                                            .corner_radius(CornerRadius::same(6))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_BTN))
                                             .min_size(Vec2::new(btn_w, 28.0));
                                             if ui.add(btn).clicked() {
                                                 self.new_rule_action = act;
