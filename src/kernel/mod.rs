@@ -921,6 +921,10 @@ pub fn missing_kernel_for(
     system_mode: bool,
     available: impl Fn(KernelKind) -> bool,
 ) -> Option<KernelKind> {
+    if preference.kernel() == Some(KernelKind::Xray) && !system_mode {
+        // Xray 在 TUN 下是"不支持"，不是"没装"，别拿下载框去挡。
+        return None;
+    }
     if cfg!(target_os = "macos")
         && !system_mode
         && KernelKind::Mihomo.supports_proxy_protocol(protocol)
@@ -928,10 +932,6 @@ pub fn missing_kernel_for(
         return (!available(KernelKind::Mihomo)).then_some(KernelKind::Mihomo);
     }
     if let Some(kind) = preference.kernel() {
-        // Xray 在 TUN 下是"不支持"，不是"没装"，别拿下载框去挡。
-        if kind == KernelKind::Xray && !system_mode {
-            return None;
-        }
         // 点名内核不支持该协议时：如果已有已安装内核支持该协议，不弹下载框；否则默认退回引导安装 Mihomo
         if !kind.supports_proxy_protocol(protocol) {
             if select_proxy_kernel_with(protocol, &available).is_ok() {
