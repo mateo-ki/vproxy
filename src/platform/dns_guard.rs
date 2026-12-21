@@ -438,7 +438,6 @@ pub fn activate_tun_dns_guard(_guard_ipv6: bool) -> DnsGuardOutcome {
     }
     #[cfg(not(windows))]
     {
-        let _ = guard_ipv6;
         DnsGuardOutcome::default()
     }
 }
