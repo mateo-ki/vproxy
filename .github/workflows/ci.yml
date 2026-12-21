@@ -22,6 +22,9 @@ on:
       - 'scoop/**'
       - 'docs/**'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -34,11 +37,18 @@ jobs:
   build-and-test:
     name: 快速测试 (windows-x64)
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 装 stable 工具链
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
 
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
@@ -48,7 +58,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: data/kernels
-          key: proxy-kernels-windows-v2
+          key: proxy-kernels-windows-v3-mihomo-1.19.16-sb-1.13.14-xray-24.12.31
 
       - name: 准备三内核自检环境 (Mihomo, Sing-box, Xray)
         if: steps.cache-kernels.outputs.cache-hit != 'true'
@@ -89,8 +99,14 @@ jobs:
             Write-Warning "Xray download skipped: $_"
           }
 
+      - name: 格式校验 (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: 静态检查 (clippy)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
       - name: 无头模式编译校验 (--no-default-features)
-        run: cargo check --no-default-features
+        run: cargo check --locked --no-default-features
 
       - name: 跑全量测试 (Debug 极速构建 + lld 并行链接)
-        run: cargo test
+        run: cargo test --locked

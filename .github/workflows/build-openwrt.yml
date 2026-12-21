@@ -40,16 +40,42 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
+  test-headless:
+    name: 无头测试 (no-default-features)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 stable 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 无头编译与单测
+        run: |
+          cargo check --locked --no-default-features
+          cargo test --locked --no-default-features --lib
+
   build-ipk:
     name: 构建 OpenWrt 核心微服务 (${{ matrix.arch }})
+    needs: [test-headless]
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -60,6 +86,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 获取版本号
         id: get_version
@@ -87,7 +115,7 @@ jobs:
 
       - name: 交叉编译无头静态 Release 二进制
         run: |
-          cross build --release --no-default-features --target ${{ matrix.target }} --config 'profile.release.codegen-units=16'
+          cross build --locked --release --no-default-features --target ${{ matrix.target }} --config 'profile.release.codegen-units=16'
 
       - name: 安装 apk-tools (OpenWrt 25.x apk 打包环境)
         run: |
@@ -160,14 +188,20 @@ jobs:
             fi
             sleep 5
           done
-          echo "Release 等待超时，尝试先创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag" || true
+          echo "Release 等待超时，创建 prerelease 并上传资产..."
+          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"
 
   build-luci-ipk:
     name: 构建 OpenWrt LuCI 控制面板 (.ipk / .apk)
+    needs: [test-headless]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 获取版本号
         id: get_version
@@ -197,6 +231,14 @@ jobs:
           chmod +x packaging/openwrt-luci/make_luci_apk.sh
           ./packaging/openwrt-luci/make_luci_apk.sh dist "$version" || echo "luci apk packaging skipped"
 
+          (
+            cd dist
+            for f in *; do
+              if [ -f "$f" ] && [[ "$f" != *.sha256 ]]; then
+                sha256sum "$f" > "${f}.sha256"
+              fi
+            done
+          )
           ls -la dist/
 
       - name: 上传 LuCI 构件
@@ -225,5 +267,5 @@ jobs:
             fi
             sleep 5
           done
-          echo "Release 等待超时，尝试先创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag" || true
+          echo "Release 等待超时，创建 prerelease 并上传资产..."
+          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"

@@ -32,7 +32,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,8 +42,13 @@ jobs:
   test:
     name: 测试 (macOS)
     runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 装 stable 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -54,12 +59,16 @@ jobs:
       - name: 跑全量测试
         # --nocapture：字体垂直居中那条断言会打印这台 mac 上每个候选字体的实测偏移，
         # 用户在 mac 上看到的偏差只能在这类真机上量，本机（Windows）看不到。
-        run: cargo test -- --nocapture
+        run: cargo test --locked -- --nocapture
 
   build:
     name: 编译 macOS (${{ matrix.target }})
+    needs: [test]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -68,6 +77,8 @@ jobs:
           - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 核对 tag 与 Cargo.toml 的版本一致
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,7 +105,7 @@ jobs:
       - name: 编译 release 版 (${{ matrix.target }})
         run: |
           set -euo pipefail
-          cargo build --release --target "${{ matrix.target }}" --bin vproxy
+          cargo build --locked --release --target "${{ matrix.target }}" --bin vproxy
           strip "target/${{ matrix.target }}/release/vproxy" || true
 
       - name: 上传单架构二进制
@@ -110,8 +121,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [build]
     runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 清理磁盘空间
         run: |
@@ -299,5 +315,5 @@ jobs:
             fi
             sleep 5
           done
-          echo "Release 等待超时，尝试先创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag" || true
+          echo "Release 等待超时，创建 prerelease 并上传资产..."
+          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"

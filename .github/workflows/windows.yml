@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,8 +27,13 @@ jobs:
     name: 预创建 GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 核对版本并预创建 Release (先标为 prerelease 避免稳定通道提前拉到空资产)
         shell: pwsh
@@ -59,8 +64,13 @@ jobs:
   installer:
     name: 打包 Windows 安装包与便携版并发布
     runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # 版本号的唯一真源是 Cargo.toml，tag 只是它的镜像：安装包文件名、"关于"里的版本、
       # 卸载列表都从 Cargo.toml 来，而「检查更新」是按 tag 去拼资产名找文件的。
@@ -82,15 +92,27 @@ jobs:
 
       - name: 装 stable 工具链
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
 
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
+
+      - name: 发布前测试与门禁校验
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --no-default-features
+          cargo test --locked --lib
 
       - name: 装 Inno Setup
         run: choco install innosetup --no-progress -y
 
       - name: 编译 release 版 (LLVM lld 高速并行链接)
-        run: cargo build --release --bin vproxy
+        run: cargo build --locked --release --bin vproxy
 
       - name: 编译安装包
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/vproxy.iss'
@@ -154,25 +176,16 @@ jobs:
 
           $published = $false
           for ($attempt = 1; $attempt -le 5; $attempt++) {
-            Write-Host "尝试发布/同步 Release (第 $attempt 次)..."
+            Write-Host "尝试上传 Windows 资产到 Release (第 $attempt 次)..."
             if (gh release view "$env:TAG" 2>$null) {
-              Write-Host "Release $env:TAG 已存在，使用 --clobber 上传资产..."
               gh release upload "$env:TAG" @assets --clobber
               if ($LASTEXITCODE -eq 0) {
-                $editArgs = @("$env:TAG")
-                if ($notesValid) {
-                  $editArgs += @("--notes-file", $notesFile)
-                }
-                if ($pre) { $editArgs += "--prerelease" } else { $editArgs += "--prerelease=false" }
-                gh release edit @editArgs
-                if ($LASTEXITCODE -eq 0) {
-                  $published = $true
-                  break
-                }
+                $published = $true
+                break
               }
             } else {
-              $createArgs = @("$env:TAG") + $assets + @("--title", "VProxy $env:TAG")
-              if ($pre) { $createArgs += "--prerelease" }
+              # 先保持 prerelease，等 finalize-release 确认多平台资产齐全后再统一转正
+              $createArgs = @("$env:TAG") + $assets + @("--prerelease", "--title", "VProxy $env:TAG")
               if ($notesValid) { $createArgs += @("--notes-file", $notesFile) } else { $createArgs += "--generate-notes" }
               gh release create @createArgs
               if ($LASTEXITCODE -eq 0) {
@@ -180,19 +193,21 @@ jobs:
                 break
               }
             }
-            Write-Warning "第 $attempt 次发布未成功，等待 10 秒后重试..."
+            Write-Warning "第 $attempt 次上传未成功，等待 10 秒后重试..."
             Start-Sleep -Seconds 10
           }
           if (-not $published) {
-            throw "多次尝试发布/同步 GitHub Release 均失败"
+            throw "多次尝试上传 Windows Release 资产均失败"
           }
 
       - name: 同步更新 Scoop Manifest (vproxy.json)
         if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
         shell: pwsh
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = $env:TAG.TrimStart('v')
           $zipName = "vproxy-$version-windows-x64-portable.zip"
           $shaLine = Get-Content dist/sha256.txt | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1
@@ -202,6 +217,13 @@ jobs:
           }
           $hash = ($shaLine -split '\s+')[0].Trim().ToLower()
           Write-Host "同步 Scoop Manifest: version=$version, hash=$hash"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git -c url."https://x-access-token:$($env:GH_TOKEN)@github.com/".insteadOf="https://github.com/" fetch origin main:main
+          if ($LASTEXITCODE -ne 0) { throw "git fetch origin main 失败" }
+          git checkout main
+          if ($LASTEXITCODE -ne 0) { throw "git checkout main 失败" }
 
           $manifestPath = "vproxy.json"
           if (Test-Path $manifestPath) {
@@ -215,19 +237,78 @@ jobs:
             }
             $json | ConvertTo-Json -Depth 10 | Set-Content $manifestPath -Encoding utf8
             Write-Host "已更新 $manifestPath"
+            git add $manifestPath
+            if ($LASTEXITCODE -ne 0) { throw "git add $manifestPath 失败" }
           }
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin main:main
-          git checkout main
-          if (Test-Path $manifestPath) { git add $manifestPath }
           $status = git status --porcelain
           if ($status) {
             git commit -m "chore(scoop): 自动同步 vproxy.json 至 v$version"
-            git pull --rebase origin main
-            git push origin main
+            if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }
+            git -c url."https://x-access-token:$($env:GH_TOKEN)@github.com/".insteadOf="https://github.com/" pull --rebase origin main
+            if ($LASTEXITCODE -ne 0) { throw "git pull --rebase 失败" }
+            git -c url."https://x-access-token:$($env:GH_TOKEN)@github.com/".insteadOf="https://github.com/" push origin main
+            if ($LASTEXITCODE -ne 0) { throw "git push origin main 失败" }
             Write-Host "已推送最新 Scoop Manifest 到 main 分支"
           } else {
             Write-Host "Scoop Manifest 内容未变，无需提交"
           }
+
+  finalize-release:
+    name: 校验多平台资产齐全并转正 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [installer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 等待各平台资产全部就位后转正
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $pre = $env:TAG -match '-(alpha|beta|rc|dev|preview)(\.|\b)' -or $env:TAG -match '-[0-9A-Za-z]+'
+          $requiredPatterns = @(
+            '-windows-x64-setup\.exe$',
+            '-windows-x64-portable\.zip$',
+            '^sha256\.txt$',
+            '\.deb$',
+            '\.rpm$',
+            '\.AppImage$',
+            '-darwin-universal\.dmg$',
+            '-darwin-universal\.tar\.gz$',
+            '_x86_64\.ipk$',
+            '_aarch64_generic\.ipk$',
+            'luci-app-vproxy.*\.ipk$'
+          )
+          $deadline = (Get-Date).AddMinutes(30)
+          $missing = @()
+          while ((Get-Date) -lt $deadline) {
+            $json = gh release view "$env:TAG" --json assets | ConvertFrom-Json
+            $names = @($json.assets | ForEach-Object { $_.name })
+            $missing = @($requiredPatterns | Where-Object {
+              $pat = $_
+              -not ($names | Where-Object { $_ -match $pat })
+            })
+            if ($missing.Count -eq 0) {
+              Write-Host "全部必需平台资产已到齐 ($($names.Count) 个)"
+              $versionClean = $env:TAG.TrimStart('v')
+              $notesFile = "dist/release_notes_$versionClean.md"
+              & "scripts/build_release_notes.ps1" -Tag $env:TAG -Repo $env:GITHUB_REPOSITORY -OutFile $notesFile
+              $editArgs = @("$env:TAG")
+              if (Test-Path $notesFile) { $editArgs += @("--notes-file", $notesFile) }
+              if ($pre) { $editArgs += "--prerelease" } else { $editArgs += "--prerelease=false" }
+              gh release edit @editArgs
+              if ($LASTEXITCODE -ne 0) { throw "Release 转正失败" }
+              exit 0
+            }
+            Write-Host "等待其他平台资产上传中，尚缺: $($missing -join ', ')"
+            Start-Sleep -Seconds 20
+          }
+          throw "超时未等到全部平台资产齐备，保留 prerelease 状态以防用户拉到残缺版本。缺失匹配: $($missing -join ', ')"
