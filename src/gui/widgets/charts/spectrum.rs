@@ -48,24 +48,12 @@ pub fn render_latency_spectrum(ui: &mut Ui, stats: &LatencySpectrumStats) {
 
     painter.rect_filled(rect, CornerRadius::same(6), theme::sidebar());
 
-    // 方案二：莫兰迪低饱和延迟阶梯色系（柔和护眼 · 语义保留，彻底替代刺眼荧光大红大绿）
+    // 统一收口到主题语义色阶（success / info / warning / danger / muted）
     let tiers: [(&str, usize, Color32); 5] = [
-        (
-            "极速 <200ms",
-            stats.ultra_fast,
-            Color32::from_rgb(82, 121, 111),
-        ), // 莫兰迪鼠尾草绿 #52796F
-        (
-            "良好 200-400ms",
-            stats.fast,
-            Color32::from_rgb(122, 154, 139),
-        ), // 莫兰迪柔和橄榄 #7A9A8B
-        (
-            "中等 400-800ms",
-            stats.medium,
-            Color32::from_rgb(198, 138, 76),
-        ), // 莫兰迪暖沙琥珀 #C68A4C
-        ("迟缓 >800ms", stats.slow, Color32::from_rgb(158, 90, 84)), // 莫兰迪陶土玫瑰粉褐 #9E5A54 替代大红
+        ("极速 <200ms", stats.ultra_fast, theme::success()),
+        ("良好 200-400ms", stats.fast, theme::info()),
+        ("中等 400-800ms", stats.medium, theme::warning()),
+        ("迟缓 >800ms", stats.slow, theme::danger()),
         ("未测速", stats.untested, theme::border_subtle()),
     ];
 

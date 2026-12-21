@@ -1411,7 +1411,7 @@ pub(crate) mod empty_pool_modal_tests {
     #[test]
     fn all_target_buttons_and_widgets_share_unified_27px_height() {
         let ctx = egui::Context::default();
-        theme::apply(&ctx, "theme-champagne", false);
+        theme::apply(&ctx, theme::DEFAULT_THEME, false);
 
         const H: f32 = 27.0;
         let mut kw = String::new();

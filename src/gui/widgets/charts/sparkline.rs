@@ -1,6 +1,6 @@
 use crate::gui::theme;
 use crate::gui::widgets::{clock_of, format_speed};
-use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Sense, Stroke, Ui, Vec2};
 
 /// Catmull-Rom 平滑：把折点采样成曲线，避免心电图式的硬折角。
 pub(crate) fn smooth_polyline(points: &[egui::Pos2], steps: usize) -> Vec<egui::Pos2> {
@@ -201,9 +201,9 @@ pub fn render_signal_bars_with_status(
     let bar_gap = 1.5;
     let heights = [3.5_f32, 6.5_f32, 9.5_f32, 12.5_f32];
 
-    let green = Color32::from_rgb(52, 199, 89);
-    let yellow = Color32::from_rgb(255, 149, 0);
-    let red = Color32::from_rgb(255, 59, 48);
+    let green = theme::success();
+    let yellow = theme::warning();
+    let red = theme::danger();
 
     let (active_bars, bar_color) = match (latency_ms, latency_ok) {
         (Some(ms), _) if ms <= 200 => (4, green),

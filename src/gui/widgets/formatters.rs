@@ -175,9 +175,9 @@ pub fn sanitize_node_name(name: &str) -> String {
 }
 
 pub fn latency_text(n: &NodeSummary) -> RichText {
-    let green = Color32::from_rgb(52, 199, 89);
-    let yellow = Color32::from_rgb(255, 149, 0);
-    let red = Color32::from_rgb(255, 59, 48);
+    let green = theme::success();
+    let yellow = theme::warning();
+    let red = theme::danger();
 
     match (n.latency_ok, n.latency_test_kind.as_deref()) {
         (Some(true), Some(GOOGLE_PROXY_TEST_KIND)) => {

@@ -222,9 +222,9 @@ pub fn render_top_processes_card(ui: &mut Ui, processes: &[(&str, u64, usize)], 
 
     let colors = [
         theme::accent(),
-        Color32::from_rgb(52, 211, 153),
-        Color32::from_rgb(245, 158, 11),
-        Color32::from_rgb(168, 85, 247),
+        theme::success(),
+        theme::warning(),
+        theme::info(),
     ];
 
     ui.vertical(|ui| {
@@ -292,20 +292,10 @@ pub fn render_top_processes_card(ui: &mut Ui, processes: &[(&str, u64, usize)], 
 
 /// 24 小时出口健康条：一小时一格，最右是"现在"。
 /// 红=那一小时至少有一次不通，绿=那一小时全部实测通过，浅描边=那一小时没测到。
-/// 方案二：莫兰迪低饱和出海健康度状态色（陶土玫瑰粉褐替代鲜红大红，鼠尾草绿替代大绿）
-pub const HEALTH_FAILED: Color32 = Color32::from_rgb(158, 90, 84);
-
-/// 夜间那支未通/异常色：莫兰迪陶土玫瑰粉褐 #9E5A54。
-pub const HEALTH_FAILED_DARK: Color32 = Color32::from_rgb(158, 90, 84);
-
-/// 当前主题下该用哪支未通状态色（克制中性色替代大红）。
+/// 当前主题下该用哪支未通状态色（统一收口到 theme::danger）。
 #[inline]
 pub fn health_failed_color() -> Color32 {
-    if theme::is_light() {
-        HEALTH_FAILED
-    } else {
-        HEALTH_FAILED_DARK
-    }
+    theme::danger()
 }
 
 /// 把实测行归进最近 24 个小时的桶：0 = 那一小时没有实测；1 = 全通；-1 = 至少一次不通

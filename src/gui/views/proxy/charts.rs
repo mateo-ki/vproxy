@@ -21,80 +21,51 @@ use std::collections::VecDeque;
 // 4. 具备多档响应式自适应断点（宽屏 >= 1060px、中屏 750-1060px、小屏 < 750px）自适应收缩复原。
 // ---------------------------------------------------------------------------
 
-// 常用 Apple 配色代币（支持浅深主题适配）
+// 统一转接 `theme::*` 语义色令牌，彻底告别页面局部硬编码配色
 #[inline]
 fn apple_stroke() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(227, 230, 235) // #E3E6EB
-    } else {
-        theme::border_subtle()
-    }
+    theme::border()
 }
 
 #[inline]
 fn apple_stroke2() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(238, 240, 244) // #EEF0F4
-    } else {
-        theme::border_subtle()
-    }
+    theme::border_subtle()
 }
 
 #[inline]
 fn apple_sub_bg() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(244, 246, 249) // #EBEEF2 / 略浅衬底
-    } else {
-        theme::sidebar()
-    }
+    theme::surface_subtle()
 }
 
 #[inline]
 fn apple_blue() -> Color32 {
-    Color32::from_rgb(0, 113, 227) // #0071E3
+    theme::accent()
 }
 
 #[inline]
 fn apple_green_dot() -> Color32 {
-    Color32::from_rgb(52, 199, 89) // #34C759
+    theme::success()
 }
 
 #[inline]
 fn apple_amber_dot() -> Color32 {
-    Color32::from_rgb(255, 149, 0) // #FF9500
-}
-
-#[inline]
-fn apple_red_dot() -> Color32 {
-    Color32::from_rgb(255, 59, 48) // #FF3B30
+    theme::warning()
 }
 
 /// 延迟着色：优 / 良 / 差（与状态卡质量分档一致）。
 #[allow(dead_code)]
 fn ok_fg_green() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(27, 122, 58)
-    } else {
-        theme::success()
-    }
+    theme::success()
 }
 
 #[allow(dead_code)]
 fn ok_fg_amber() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(180, 83, 9)
-    } else {
-        theme::warning()
-    }
+    theme::warning()
 }
 
 #[allow(dead_code)]
 fn ok_fg_red() -> Color32 {
-    if theme::is_light() {
-        Color32::from_rgb(201, 42, 42)
-    } else {
-        theme::danger()
-    }
+    theme::danger()
 }
 
 /// 卡片外框：Apple 设计稿 v4 —— 圆角 14px 白卡 + 细边框 + 微阴影。
@@ -103,12 +74,8 @@ fn dash_card_at(ui: &mut Ui, rect: Rect) {
     let painter = ui.painter().clone();
     let cr = CornerRadius::same(14);
     painter.rect_filled(rect, cr, theme::panel());
-    painter.rect_stroke(
-        rect,
-        cr,
-        Stroke::new(1.0_f32, apple_stroke()),
-        egui::StrokeKind::Inside,
-    );
+    let stroke = theme::card_stroke();
+    painter.rect_stroke(rect, cr, stroke, egui::StrokeKind::Inside);
 }
 
 /// 速率卡片右上角的统计图表小按钮：迷你柱状图，点击呼出流量统计抽屉
@@ -139,7 +106,6 @@ fn dash_dot(ui: &mut Ui, color: Color32) -> egui::Response {
 fn dash_pill(ui: &mut Ui, text: &str, bg_color: Color32, text_color: Color32) -> egui::Response {
     let inner = Frame::NONE
         .fill(bg_color)
-        .stroke(Stroke::new(1.0_f32, apple_stroke2()))
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
@@ -201,40 +167,34 @@ fn dash_svc_card(
     let is_hovered = resp.hovered();
     let is_down = resp.is_pointer_button_down_on();
     let fill = if selected {
-        if theme::is_light() {
-            Color32::from_rgb(228, 240, 255)
-        } else {
-            theme::accent_bg()
-        }
+        theme::accent_bg()
     } else if is_down {
-        if theme::is_light() {
-            Color32::from_rgb(218, 232, 250)
-        } else {
-            Color32::from_rgb(42, 54, 76)
-        }
+        theme::blend(theme::accent_bg(), theme::accent(), 0.14)
     } else if is_hovered {
         theme::panel_hover()
     } else {
         apple_sub_bg()
     };
-    let stroke = if selected || is_down {
-        Stroke::new(1.2_f32, apple_blue())
+    let stroke = if is_down {
+        Stroke::new(1.0_f32, theme::accent())
     } else {
-        Stroke::new(1.0_f32, apple_stroke2())
+        Stroke::NONE
     };
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(11),
-        stroke,
-        egui::StrokeKind::Inside,
-    );
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(11),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let inner_rect = rect.shrink2(Vec2::new(6.0, 1.5));
     let dot_center = egui::pos2(inner_rect.left() + 3.0, inner_rect.center().y);
-    painter.circle_filled(dot_center, 3.0, dot_color);
+    painter.circle_filled(dot_center, 2.5, dot_color);
 
     let name_font = egui::FontId::proportional(theme::TEXT_CAPTION);
     let status_font = egui::FontId::proportional(theme::TEXT_MICRO);
@@ -299,13 +259,15 @@ fn dash_svc_card(
     }
 }
 
-/// iOS 风格开关（40x22），返回点击响应。
+/// iOS 风格开关（40x22），暗黑模式下关闭态用柔灰滑块，避免纯白刺眼。
 fn dash_switch(ui: &mut Ui, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
     let bg = if on {
-        apple_green_dot()
+        theme::accent()
+    } else if theme::is_light() {
+        theme::grid_line()
     } else {
-        Color32::from_rgb(214, 218, 225).gamma_multiply(if theme::is_light() { 1.0 } else { 0.35 })
+        theme::surface_elevated()
     };
     let knob_r = 8.0_f32;
     let knob_x = if on {
@@ -313,9 +275,14 @@ fn dash_switch(ui: &mut Ui, on: bool) -> egui::Response {
     } else {
         rect.left() + 3.0 + knob_r
     };
+    let knob_col = if on || theme::is_light() {
+        Color32::WHITE
+    } else {
+        theme::muted()
+    };
     let center = egui::pos2(knob_x, rect.center().y);
     ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
-    ui.painter().circle_filled(center, knob_r, Color32::WHITE);
+    ui.painter().circle_filled(center, knob_r, knob_col);
     resp
 }
 
@@ -328,11 +295,13 @@ fn dash_switch_compact(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 16.0), sense);
     let bg = if !enabled {
-        Color32::from_rgb(214, 218, 225).gamma_multiply(if theme::is_light() { 0.45 } else { 0.18 })
+        theme::surface_subtle()
     } else if on {
-        apple_green_dot()
+        theme::accent()
+    } else if theme::is_light() {
+        theme::grid_line()
     } else {
-        Color32::from_rgb(214, 218, 225).gamma_multiply(if theme::is_light() { 1.0 } else { 0.35 })
+        theme::surface_elevated()
     };
     let knob_r = 5.8_f32;
     let knob_x = if on && enabled {
@@ -340,17 +309,16 @@ fn dash_switch_compact(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
     } else {
         rect.left() + 2.2 + knob_r
     };
+    let knob_col = if !enabled {
+        theme::muted().gamma_multiply(0.55)
+    } else if on || theme::is_light() {
+        Color32::WHITE
+    } else {
+        theme::muted()
+    };
     let center = egui::pos2(knob_x, rect.center().y);
     ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-    ui.painter().circle_filled(
-        center,
-        knob_r,
-        if enabled {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(175)
-        },
-    );
+    ui.painter().circle_filled(center, knob_r, knob_col);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -400,16 +368,13 @@ fn dash_bottom_proxy_item(
                 };
                 let (icon_rect, icon_resp) = ui.allocate_exact_size(Vec2::splat(icon_size), sense);
                 let is_hovered = can_open_drawer && icon_resp.hovered();
-                let icon_bg = if theme::is_light() {
-                    if is_hovered {
-                        icon_color.gamma_multiply(0.22)
-                    } else {
-                        icon_color.gamma_multiply(0.12)
-                    }
+                let is_active_col = icon_color != theme::muted();
+                let icon_bg = if !is_active_col {
+                    theme::surface_subtle()
                 } else if is_hovered {
-                    theme::accent_bg()
+                    theme::blend(theme::accent_bg(), icon_color, 0.14)
                 } else {
-                    theme::sidebar()
+                    theme::accent_bg()
                 };
                 ui.painter()
                     .rect_filled(icon_rect, CornerRadius::same(8), icon_bg);
@@ -583,16 +548,9 @@ fn dash_dual_sparkline(
     let painter = ui.painter();
     let mid_y = rect.center().y;
     let max_h = (rect.height() * 0.5 - 5.0).max(2.0);
-    let guide_color = if theme::is_light() {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-    };
-    let axis_color = if theme::is_light() {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 38)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-    };
+    let guide_color =
+        theme::grid_line().gamma_multiply(if theme::is_light() { 0.55 } else { 0.45 });
+    let axis_color = theme::grid_line();
 
     // 上下参考虚线（约 60% 振幅刻度）
     for gy in [mid_y - max_h * 0.6, mid_y + max_h * 0.6] {
@@ -617,15 +575,13 @@ fn dash_dual_sparkline(
         .filter(|v| v.is_finite())
         .fold(10.0_f32, f32::max);
 
-    let fill_alpha = if theme::is_light() { 72 } else { 88 };
     let paint_half = |vals: &[f32], is_top: bool, color: Color32| {
         let pts = mirrored_wave_points(rect, vals, is_top, common_max);
         if pts.len() < 2 {
             return;
         }
-        let edge_fill =
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
-        let base_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
+        let edge_fill = color.gamma_multiply(if theme::is_light() { 0.28 } else { 0.34 });
+        let base_fill = color.gamma_multiply(0.02);
         painter.add(egui::Shape::mesh(build_area_gradient_mesh(
             &pts, mid_y, edge_fill, base_fill,
         )));
@@ -663,11 +619,8 @@ fn dash_dual_sparkline(
                 .unwrap_or(0);
             let hx = rect.left() + (ref_idx as f32 / (ref_len - 1) as f32) * rect.width();
 
-            let crosshair = if theme::is_light() {
-                Color32::from_rgba_unmultiplied(15, 23, 42, 70)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 95)
-            };
+            let crosshair =
+                theme::muted().gamma_multiply(if theme::is_light() { 0.45 } else { 0.55 });
             painter.vline(
                 hx,
                 (rect.top() + 2.0)..=(rect.bottom() - 2.0),
@@ -712,12 +665,7 @@ fn dash_dual_sparkline(
                 (hx - 8.0 - tip_size.x).max(rect.left() + 2.0)
             };
             let tip_rect = Rect::from_min_size(egui::pos2(tip_x, rect.top() + 2.0), tip_size);
-            let tip_bg = if theme::is_light() {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 235)
-            } else {
-                Color32::from_rgba_unmultiplied(24, 24, 27, 235)
-            };
-            painter.rect_filled(tip_rect, CornerRadius::same(6), tip_bg);
+            painter.rect_filled(tip_rect, CornerRadius::same(6), theme::overlay_bg());
             painter.rect_stroke(
                 tip_rect,
                 CornerRadius::same(6),
@@ -799,7 +747,7 @@ pub(crate) fn node_ip_kind(view: &EgressRiskView) -> NodeIpKind {
 fn node_ip_kind_color(kind: NodeIpKind) -> Color32 {
     match kind {
         NodeIpKind::PublicProxy | NodeIpKind::Datacenter => theme::warning(),
-        NodeIpKind::Residential => Color32::from_rgb(52, 199, 89),
+        NodeIpKind::Residential => theme::success(),
         NodeIpKind::Checking => theme::text_secondary(),
         NodeIpKind::Failed => theme::danger(),
         NodeIpKind::Unknown => theme::muted(),
@@ -2189,6 +2137,8 @@ impl VpnApp {
         // 画框不推进 cursor：显式把光标拨到卡右侧，行内下一元素从这继续
         ui.advance_cursor_after_rect(outer);
         let inner = outer.shrink2(Vec2::new(20.0, 10.0));
+        // 在收缩 clip_rect 到 inner 之前拿到外卡区域的 painter，避免大按钮外圈光晕在 inner.right() 被一刀切半
+        let card_bg_painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(outer));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(inner));
             ui.vertical(|ui| {
@@ -2209,10 +2159,13 @@ impl VpnApp {
                 } else if prepared {
                     ("准备中", theme::accent(), apple_blue())
                 } else {
-                    ("已停止", theme::muted(), apple_red_dot())
+                    ("已停止", theme::muted(), theme::muted())
                 };
 
                 ui.horizontal(|ui| {
+                    let dot_r = 3.0_f32;
+                    let (d_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(d_rect.center(), dot_r, dot_color);
                     let status_lbl_resp = ui.add(
                         egui::Label::new(
                             RichText::new(state_text)
@@ -2228,11 +2181,7 @@ impl VpnApp {
                         self.open_logs_drawer();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 状态指示圆点放到状态卡片右上角
-                        dash_dot(ui, dot_color).on_hover_text(format!("代理状态：{state_text}"));
-                        ui.add_space(8.0);
-
-                        // 卡片右上角活跃连接入口：位于内核管理图标后面（右侧），点击滑出网络连接与 DNS 审计抽屉
+                        // 卡片右上角活跃连接入口：点击滑出网络连接与 DNS 审计抽屉
                         let (conn_rect, conn_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
                         let conn_color = if conn_resp.hovered() { theme::accent() } else { theme::text_secondary() };
                         draw_icon(ui.painter(), conn_rect.shrink(1.0), Icon::Plug, conn_color);
@@ -2483,45 +2432,11 @@ impl VpnApp {
                             }
                             dc_resp.on_hover_text("点击检测 IP 归属与风控");
 
-                            let good_bg = if theme::is_light() {
-                                Color32::from_rgb(232, 246, 237)
-                            } else {
-                                theme::accent_bg()
-                            };
-                            let good_fg = if theme::is_light() {
-                                Color32::from_rgb(27, 122, 58)
-                            } else {
-                                theme::success()
-                            };
-                            let mid_bg = if theme::is_light() {
-                                Color32::from_rgb(253, 243, 228)
-                            } else {
-                                theme::accent_bg()
-                            };
-                            let mid_fg = if theme::is_light() {
-                                Color32::from_rgb(180, 83, 9)
-                            } else {
-                                theme::warning()
-                            };
-                            let bad_bg = if theme::is_light() {
-                                Color32::from_rgb(252, 235, 234)
-                            } else {
-                                theme::accent_bg()
-                            };
-                            let bad_fg = if theme::is_light() {
-                                Color32::from_rgb(201, 42, 42)
-                            } else {
-                                theme::danger()
-                            };
-                            // 质量按当前节点实测延迟分档（真实数据，非固定文案）。
-                            // 这里的延迟是"完整走一遍代理隧道"的 HTTP 实测值：中转/WS 节点
-                            // 光建链就要几百毫秒，150/300 的旧阈值会把所有可用节点都打成
-                            // "质度差"，与实际可用性脱节 —— 按隧道链路常见分布放宽到 300/800。
                             let latency = selected_node.as_ref().and_then(|n| n.latency_ms);
                             let (tag_q, q_bg, q_fg) = match latency {
-                                Some(ms) if ms <= 300 => ("质度优", good_bg, good_fg),
-                                Some(ms) if ms <= 800 => ("质度良", mid_bg, mid_fg),
-                                Some(_) => ("质度差", bad_bg, bad_fg),
+                                Some(ms) if ms <= 300 => ("质度优", theme::success_bg(), theme::success()),
+                                Some(ms) if ms <= 800 => ("质度良", apple_sub_bg(), theme::text_secondary()),
+                                Some(_) => ("质度差", apple_sub_bg(), theme::danger().gamma_multiply(0.85)),
                                 None => ("未测速", apple_sub_bg(), theme::muted()),
                             };
                             let q_resp = dash_pill(ui, tag_q, q_bg, q_fg);
@@ -2620,6 +2535,7 @@ impl VpnApp {
 
                     // ---- 右侧：86px 拟物启停大按钮 ----
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
                         let can_start = !self.proxy_busy
                             && !is_starting
                             && (self.selected_proxy_node_id.is_some()
@@ -2632,14 +2548,26 @@ impl VpnApp {
                         let radius = btn_diameter / 2.0;
                         let painter = ui.painter();
 
-                        let btn_color = if is_running {
-                            apple_red_dot()
+                        // 启停大按钮统一走单一主强调色（避免大红圆形撕裂冷蓝主题）；外卡空间画双层柔光晕，不被 inner 裁半
+                        let btn_color = if is_running && resp.hovered() {
+                            theme::danger()
                         } else {
-                            apple_blue()
+                            theme::accent()
                         };
 
+                        let aura_alpha = if theme::is_light() { 0.045 } else { 0.065 };
+                        card_bg_painter.circle_filled(
+                            center,
+                            radius * 2.05,
+                            theme::accent().gamma_multiply(aura_alpha * 0.6),
+                        );
+                        card_bg_painter.circle_filled(
+                            center,
+                            radius * 1.5,
+                            theme::accent().gamma_multiply(aura_alpha),
+                        );
                         if resp.hovered() {
-                            painter.circle_filled(center, radius + 2.0, btn_color.gamma_multiply(0.25));
+                            card_bg_painter.circle_filled(center, radius + 4.0, btn_color.gamma_multiply(0.22));
                         }
                         painter.circle_filled(center, radius, btn_color);
 
@@ -2798,7 +2726,7 @@ impl VpnApp {
                     ui,
                     left_rect,
                     "下载",
-                    apple_blue(),
+                    theme::accent(),
                     self.traffic_down_rate,
                     self.traffic_down_total,
                     &down_peak,
@@ -2807,7 +2735,7 @@ impl VpnApp {
                     ui,
                     right_rect,
                     "上传",
-                    apple_green_dot(),
+                    theme::text_secondary(),
                     self.traffic_up_rate,
                     self.traffic_up_total,
                     &up_peak,
@@ -2828,8 +2756,8 @@ impl VpnApp {
                     spark_h,
                     &down_series,
                     &up_series,
-                    apple_blue(),
-                    apple_green_dot(),
+                    theme::accent(),
+                    theme::text_secondary().gamma_multiply(0.75),
                 );
             });
         });
@@ -2922,9 +2850,9 @@ impl VpnApp {
                         }
 
                         let dot_color = if row.rate > 0 {
-                            apple_green_dot()
+                            theme::accent()
                         } else if row.active_conns > 0 {
-                            apple_blue()
+                            theme::accent().gamma_multiply(0.65)
                         } else {
                             theme::muted().gamma_multiply(0.45)
                         };
@@ -2942,7 +2870,7 @@ impl VpnApp {
                             format_bytes(row.total_bytes)
                         };
                         let val_color = if row.rate > 0 {
-                            apple_blue()
+                            theme::accent_strong()
                         } else {
                             theme::text_secondary()
                         };
@@ -2979,9 +2907,9 @@ impl VpnApp {
                         painter.rect_filled(bar_rect, CornerRadius::same(2), apple_sub_bg());
                         let ratio = (row.total_bytes as f32 / max_total as f32).clamp(0.06, 1.0);
                         let fill_color = if row.rate > 0 || row.active_conns > 0 {
-                            apple_blue()
+                            theme::accent()
                         } else {
-                            theme::accent().gamma_multiply(0.65)
+                            theme::accent().gamma_multiply(0.45)
                         };
                         let fill_rect = Rect::from_min_size(
                             bar_rect.min,
@@ -3077,7 +3005,11 @@ impl VpnApp {
             (
                 ProxyItemKind::Terminal,
                 Icon::Terminal,
-                apple_blue(),
+                if terminal_on {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
                 "终端代理",
                 if terminal_on {
                     "环境变量已配置".into()
@@ -3088,14 +3020,22 @@ impl VpnApp {
             (
                 ProxyItemKind::Port,
                 Icon::Globe,
-                apple_green_dot(),
+                if running {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
                 "端口代理",
                 "混合端口".into(),
             ),
             (
                 ProxyItemKind::Lan,
                 Icon::Radar,
-                Color32::from_rgb(8, 145, 178),
+                if lan_on {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
                 "局域网代理",
                 if lan_on && !self.lan_ip.is_empty() {
                     format!("{} 监听", self.lan_ip)
@@ -3108,7 +3048,11 @@ impl VpnApp {
             (
                 ProxyItemKind::System,
                 Icon::Shield,
-                apple_blue(),
+                if sys_on {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
                 if sys_supported {
                     "系统代理"
                 } else {
@@ -3119,7 +3063,11 @@ impl VpnApp {
             (
                 ProxyItemKind::Tun,
                 Icon::Rocket,
-                Color32::from_rgb(124, 92, 214),
+                if tun_on {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
                 "TUN 模式",
                 "虚拟网卡接管".into(),
             ),
@@ -3181,10 +3129,13 @@ impl VpnApp {
                         Some("点击打开活动节点列表（独立端口映射）"),
                         24.0,
                         |ui| {
-                            dash_dot(
-                                ui,
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                3.0,
                                 if running {
-                                    apple_green_dot()
+                                    theme::accent().gamma_multiply(0.85)
                                 } else {
                                     theme::muted()
                                 },
@@ -3383,24 +3334,11 @@ impl VpnApp {
                 });
                 ui.add_space(if h > 120.0 { 6.0 } else { 2.0 });
 
-                let ok_fg = if theme::is_light() {
-                    Color32::from_rgb(27, 122, 58)
-                } else {
-                    theme::success()
-                };
-                let mid_fg = if theme::is_light() {
-                    Color32::from_rgb(180, 83, 9)
-                } else {
-                    theme::warning()
-                };
-                let bad_fg = if theme::is_light() {
-                    Color32::from_rgb(201, 42, 42)
-                } else {
-                    theme::danger()
-                };
-                let _off_fg = theme::muted();
+                let ok_dot = theme::success();
+                let mid_dot = theme::warning().gamma_multiply(0.8);
+                let bad_dot = theme::danger().gamma_multiply(0.8);
 
-                // 按最近一轮实测结果渲染；结果缺失或检测中显示对应状态
+                // 按最近一轮实测结果渲染：文字统一克制中性色，只靠 2.5px 状态小点表达通断与快慢
                 let lookup = |name: &str| -> (String, Color32, Color32) {
                     let result = self
                         .service_checks
@@ -3408,12 +3346,12 @@ impl VpnApp {
                         .and_then(|rs| rs.iter().find(|r| r.name == name));
                     match result {
                         Some(r) => match r.latency_ms {
-                            Some(ms) if ms <= 800 => (format!("{ms} ms"), apple_green_dot(), ok_fg),
-                            Some(ms) if ms <= 2000 => (format!("{ms} ms"), apple_amber_dot(), mid_fg),
-                            Some(ms) => (format!("{ms} ms"), apple_red_dot(), bad_fg),
-                            None => ("超时".into(), apple_red_dot(), bad_fg),
+                            Some(ms) if ms <= 800 => (format!("{ms} ms"), ok_dot, theme::text_secondary()),
+                            Some(ms) if ms <= 2000 => (format!("{ms} ms"), mid_dot, theme::text_secondary()),
+                            Some(ms) => (format!("{ms} ms"), bad_dot, theme::muted()),
+                            None => ("超时".into(), bad_dot, theme::muted()),
                         },
-                        None => ("检测中…".into(), apple_amber_dot(), mid_fg),
+                        None => ("检测中…".into(), theme::muted(), theme::muted()),
                     }
                 };
 
@@ -3554,32 +3492,12 @@ impl VpnApp {
                         );
                     });
                 } else {
-                    let reject_bg = if theme::is_light() {
-                        Color32::from_rgb(252, 235, 234)
-                    } else {
-                        theme::accent_bg()
-                    };
-                    let reject_fg = if theme::is_light() {
-                        Color32::from_rgb(201, 42, 42)
-                    } else {
-                        theme::danger()
-                    };
-                    let direct_bg = if theme::is_light() {
-                        Color32::from_rgb(232, 246, 237)
-                    } else {
-                        theme::accent_bg()
-                    };
-                    let direct_fg = if theme::is_light() {
-                        Color32::from_rgb(27, 122, 58)
-                    } else {
-                        theme::success()
-                    };
-                    let proxy_bg = if theme::is_light() {
-                        Color32::from_rgb(234, 243, 255)
-                    } else {
-                        theme::accent_bg()
-                    };
-                    let proxy_fg = apple_blue();
+                    let reject_bg = theme::danger_bg();
+                    let reject_fg = theme::danger();
+                    let direct_bg = theme::surface_subtle();
+                    let direct_fg = theme::text_secondary();
+                    let proxy_bg = theme::accent_bg();
+                    let proxy_fg = theme::accent_strong();
 
                     // 最多展示前 3/4 条规则，配合舒适行距，确保永远不溢出卡片下边缘
                     for (idx, (rule, target, count)) in
@@ -3795,7 +3713,7 @@ impl VpnApp {
                         .fill(if !supports_chain {
                             apple_sub_bg().gamma_multiply(0.5)
                         } else if chain_on {
-                            if theme::is_light() { Color32::from_rgb(236, 244, 255) } else { theme::accent_bg() }
+                            theme::accent_bg()
                         } else {
                             apple_sub_bg()
                         })
@@ -3834,7 +3752,7 @@ impl VpnApp {
                         );
                         let clr_hovered = can_interact && clr_resp.hovered();
                         let clr_bg = if clr_hovered {
-                            if theme::is_light() { Color32::from_rgb(254, 242, 242) } else { Color32::from_rgb(45, 20, 20) }
+                            theme::danger_bg()
                         } else {
                             apple_sub_bg()
                         };
@@ -3922,7 +3840,7 @@ impl VpnApp {
                         .fill(if !supports_chain {
                             apple_sub_bg().gamma_multiply(0.5)
                         } else if chain_on {
-                            if theme::is_light() { Color32::from_rgb(236, 244, 255) } else { theme::accent_bg() }
+                            theme::accent_bg()
                         } else {
                             apple_sub_bg()
                         })
@@ -3961,7 +3879,7 @@ impl VpnApp {
                         );
                         let clr_hovered = can_interact && clr_resp.hovered();
                         let clr_bg = if clr_hovered {
-                            if theme::is_light() { Color32::from_rgb(254, 242, 242) } else { Color32::from_rgb(45, 20, 20) }
+                            theme::danger_bg()
                         } else {
                             apple_sub_bg()
                         };
@@ -4055,21 +3973,9 @@ impl VpnApp {
                         }
                     });
                 });
-                let ok_fg = if theme::is_light() {
-                    Color32::from_rgb(27, 122, 58)
-                } else {
-                    theme::success()
-                };
-                let warn_fg = if theme::is_light() {
-                    Color32::from_rgb(180, 83, 9)
-                } else {
-                    theme::warning()
-                };
-                let bad_fg = if theme::is_light() {
-                    Color32::from_rgb(201, 42, 42)
-                } else {
-                    theme::danger()
-                };
+                let ok_dot = theme::success();
+                let warn_dot = theme::warning().gamma_multiply(0.8);
+                let bad_dot = theme::danger().gamma_multiply(0.8);
 
                 // 策略组单列逐行滚动区域：超出卡片高度自动裁剪并支持上下滚动
                 ui.add_space(4.0);
@@ -4103,9 +4009,9 @@ impl VpnApp {
                                         .and_then(|n| n.latency_ms)
                                 });
                             let (status_str, dot_col, text_col) = match latency {
-                                Some(ms) if ms <= 300 => (format!("{ms} ms"), apple_green_dot(), ok_fg),
-                                Some(ms) if ms <= 800 => (format!("{ms} ms"), apple_amber_dot(), warn_fg),
-                                Some(ms) => (format!("{ms} ms"), apple_red_dot(), bad_fg),
+                                Some(ms) if ms <= 300 => (format!("{ms} ms"), ok_dot, theme::text_secondary()),
+                                Some(ms) if ms <= 800 => (format!("{ms} ms"), warn_dot, theme::text_secondary()),
+                                Some(ms) => (format!("{ms} ms"), bad_dot, theme::muted()),
                                 None => ("—".into(), theme::muted(), theme::muted()),
                             };
 
@@ -4214,14 +4120,14 @@ impl VpnApp {
                                             // 协议标签
                                             let is_udp = c.network.eq_ignore_ascii_case("UDP");
                                             let proto_bg = if is_udp {
-                                                Color32::from_rgb(255, 149, 0).gamma_multiply(0.18)
+                                                theme::surface_subtle()
                                             } else {
-                                                Color32::from_rgb(0, 122, 255).gamma_multiply(0.18)
+                                                theme::accent_bg()
                                             };
                                             let proto_fg = if is_udp {
-                                                Color32::from_rgb(255, 149, 0)
+                                                theme::text_secondary()
                                             } else {
-                                                Color32::from_rgb(0, 122, 255)
+                                                theme::accent_strong()
                                             };
                                             Frame::NONE
                                                 .fill(proto_bg)
@@ -4348,14 +4254,14 @@ impl VpnApp {
                 let disk_ratio = (disk / 5.0).clamp(0.0, 1.0);
 
                 let cpu_col = if cpu > 80.0 {
-                    Color32::from_rgb(255, 59, 48)
+                    theme::danger()
                 } else if cpu > 40.0 {
-                    Color32::from_rgb(255, 149, 0)
+                    theme::warning()
                 } else {
-                    Color32::from_rgb(0, 122, 255)
+                    theme::accent()
                 };
-                let mem_col = Color32::from_rgb(52, 199, 89);
-                let disk_col = Color32::from_rgb(175, 82, 222);
+                let mem_col = theme::text_secondary();
+                let disk_col = theme::muted();
 
                 let cpu_center = format!("{:.0}%", cpu);
                 let mem_center = format!("{:.0}M", mem);
@@ -4481,14 +4387,14 @@ impl VpnApp {
                 };
 
                 let cpu_col = if cpu > 80.0 {
-                    Color32::from_rgb(255, 59, 48)
+                    theme::danger()
                 } else if cpu > 40.0 {
-                    Color32::from_rgb(255, 149, 0)
+                    theme::warning()
                 } else {
-                    Color32::from_rgb(0, 122, 255)
+                    theme::accent()
                 };
-                let mem_col = Color32::from_rgb(52, 199, 89);
-                let disk_col = Color32::from_rgb(175, 82, 222);
+                let mem_col = theme::text_secondary();
+                let disk_col = theme::muted();
 
                 let cpu_center = format!("{:.0}%", cpu);
                 let mem_center = format!("{:.0}M", mem);
@@ -4553,11 +4459,7 @@ fn render_ring_gauge(
     let center = egui::pos2(rect.center().x, rect.min.y + ring_radius + 3.0);
 
     // 1. 底轨 (Track)：克制弱化背景环
-    let track_color = if theme::is_light() {
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 35)
-    } else {
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42)
-    };
+    let track_color = color.gamma_multiply(if theme::is_light() { 0.14 } else { 0.18 });
     painter.circle_stroke(center, ring_radius, Stroke::new(stroke_width, track_color));
 
     // 2. 高亮进度弧 (Progress Arc)
@@ -4903,8 +4805,8 @@ mod top_traffic_card_tests {
         let mesh = super::build_area_gradient_mesh(
             &top_pts,
             mid_y,
-            Color32::from_rgba_unmultiplied(0, 113, 227, 88),
-            Color32::from_rgba_unmultiplied(0, 113, 227, 4),
+            theme::info().gamma_multiply(0.35),
+            theme::info().gamma_multiply(0.02),
         );
         assert_eq!(mesh.vertices.len(), top_pts.len() * 2);
         assert_eq!(mesh.indices.len(), (top_pts.len() - 1) * 6);

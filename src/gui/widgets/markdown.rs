@@ -149,33 +149,15 @@ fn parse_list_item_prefix(text: &str) -> ListItemPrefix<'_> {
         ("fix", "修复", || (theme::warning(), theme::warning_bg())),
         ("bug", "修复", || (theme::warning(), theme::warning_bg())),
         ("perf", "优化", || (theme::accent(), theme::accent_bg())),
-        ("refactor", "重构", || {
-            (
-                Color32::from_rgb(168, 85, 247),
-                Color32::from_rgb(168, 85, 247).gamma_multiply(0.18),
-            )
-        }),
+        ("refactor", "重构", || (theme::info(), theme::info_bg())),
         ("chore", "维护", || {
             (theme::text_secondary(), theme::panel_hover())
         }),
-        ("docs", "文档", || {
-            (
-                Color32::from_rgb(2, 132, 199),
-                Color32::from_rgb(2, 132, 199).gamma_multiply(0.18),
-            )
-        }),
+        ("docs", "文档", || (theme::info(), theme::info_bg())),
         ("style", "样式", || {
-            (
-                Color32::from_rgb(236, 72, 153),
-                Color32::from_rgb(236, 72, 153).gamma_multiply(0.18),
-            )
+            (theme::accent_strong(), theme::accent_bg())
         }),
-        ("test", "测试", || {
-            (
-                Color32::from_rgb(16, 185, 129),
-                Color32::from_rgb(16, 185, 129).gamma_multiply(0.18),
-            )
-        }),
+        ("test", "测试", || (theme::success(), theme::success_bg())),
         ("breaking", "破坏性", || {
             (theme::danger(), theme::danger_bg())
         }),
@@ -580,11 +562,7 @@ pub fn render_markdown(ui: &mut Ui, markdown: &str) {
 
                 ui.add_space(4.0);
                 Frame::NONE
-                    .fill(if theme::is_light() {
-                        Color32::from_rgb(245, 247, 250)
-                    } else {
-                        Color32::from_rgb(20, 22, 26)
-                    })
+                    .fill(theme::surface_subtle())
                     .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(14, 10))

@@ -362,21 +362,12 @@ pub fn macos_segmented_tabs<T: PartialEq + Copy>(
                 let pill_id = ui.id().with(("seg_tab", label));
                 let hover_t = animated_hover(ui, pill_id, !selected);
                 let (fill, stroke, text_color, icon_color) = if selected {
-                    if theme::is_light() {
-                        (
-                            Color32::WHITE,
-                            Stroke::new(1.0_f32, Color32::from_black_alpha(20)),
-                            theme::text_primary(),
-                            theme::accent(),
-                        )
-                    } else {
-                        (
-                            Color32::from_rgb(44, 44, 50),
-                            Stroke::new(1.0_f32, Color32::from_white_alpha(24)),
-                            Color32::WHITE,
-                            theme::accent(),
-                        )
-                    }
+                    (
+                        theme::surface_elevated(),
+                        Stroke::new(1.0_f32, theme::border()),
+                        theme::text_primary(),
+                        theme::accent(),
+                    )
                 } else if hover_t > 0.02 {
                     (
                         theme::panel_hover().gamma_multiply(0.75 * hover_t),

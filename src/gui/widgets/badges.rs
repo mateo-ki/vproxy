@@ -30,12 +30,11 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
         .response
 }
 
-/// 协议小胶囊：微晶磨砂色彩微标
+/// 协议小胶囊：统一中性微晶质感（方案 A 去彩虹化）
 pub fn protocol_pill(ui: &mut Ui, protocol: &str) {
-    let color = protocol_color(protocol);
+    let fg = protocol_color(protocol);
     Frame::NONE
-        .fill(color.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.35)))
+        .fill(theme::surface_subtle())
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(theme::PAD_PILL_X, theme::PAD_PILL_Y))
         .show(ui, |ui| {
@@ -43,7 +42,7 @@ pub fn protocol_pill(ui: &mut Ui, protocol: &str) {
                 RichText::new(protocol)
                     .strong()
                     .size(theme::TEXT_MICRO)
-                    .color(color),
+                    .color(fg),
             );
         });
 }
@@ -83,20 +82,9 @@ pub fn subscription_pill(ui: &mut Ui, source_name: &str, max_text_width: f32) {
         });
 }
 
-/// 协议专属色彩标识
-pub fn protocol_color(protocol: &str) -> Color32 {
-    let lower = protocol.to_lowercase();
-    match lower.as_str() {
-        "vless" | "vl" => theme::accent(),
-        "vmess" | "vm" => Color32::from_rgb(2, 132, 199),
-        "trojan" | "tr" => Color32::from_rgb(245, 158, 11),
-        "shadowsocks" | "ss" | "shadowsocksr" | "ssr" => Color32::from_rgb(16, 185, 129),
-        "hysteria" | "hysteria2" | "hy" | "hy2" => Color32::from_rgb(168, 85, 247),
-        "wireguard" | "wg" => Color32::from_rgb(99, 102, 241),
-        "tuic" | "tu" => Color32::from_rgb(236, 72, 153),
-        "masque" | "mq" => Color32::from_rgb(13, 148, 136),
-        _ => theme::text_secondary(),
-    }
+/// 协议色彩标识：收口到统一主题中性色，避免列表区出现彩虹色过载
+pub fn protocol_color(_protocol: &str) -> Color32 {
+    theme::text_secondary()
 }
 
 #[allow(dead_code)]
@@ -196,29 +184,13 @@ pub fn protocol_stat_chip(
         }
     };
 
-    // 协议首字母/缩写双字母个性化配色
-    let (badge_bg, badge_fg) = match code {
-        "All" => (theme::panel_hover(), theme::text_primary()),
-        "VL" => (theme::accent_bg(), theme::accent_strong()),
-        "VM" => (
-            Color32::from_rgb(224, 242, 254),
-            Color32::from_rgb(2, 132, 199),
-        ),
-        "TR" => (theme::warning_bg(), theme::warning()),
-        "SS" | "SR" => (theme::success_bg(), theme::success()),
-        "HY" => (
-            Color32::from_rgb(243, 232, 255),
-            Color32::from_rgb(147, 51, 234),
-        ),
-        "WG" => (
-            Color32::from_rgb(238, 242, 255),
-            Color32::from_rgb(79, 70, 229),
-        ),
-        "MQ" => (
-            Color32::from_rgb(204, 251, 241),
-            Color32::from_rgb(13, 148, 136),
-        ),
-        _ => (theme::panel_hover(), theme::text_secondary()),
+    // 统一采用主题中性层与选中强调层（避免协议色相过多）
+    let (badge_bg, badge_fg) = if is_active {
+        (theme::accent(), theme::on_primary())
+    } else if code == "All" {
+        (theme::panel_hover(), theme::text_primary())
+    } else {
+        (theme::surface_subtle(), theme::text_secondary())
     };
 
     const PAD_X: f32 = 7.0;
@@ -349,31 +321,32 @@ pub fn country_flag_and_name(code: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// 方案 B：国家/地区专属两字母大写代码与鲜明地域色彩 (Pure Typography)
+/// 国家/地区两字母代码与统一中性色（方案 A 去彩虹化）
 pub fn country_code_and_color(code: &str) -> (&'static str, Color32) {
-    match code.to_ascii_uppercase().as_str() {
-        "HK" => ("HK", Color32::from_rgb(168, 85, 247)), // 紫荆洋紫
-        "JP" => ("JP", Color32::from_rgb(239, 68, 68)),  // 樱花绯红
-        "US" => ("US", Color32::from_rgb(59, 130, 246)), // 经典钴蓝
-        "SG" => ("SG", Color32::from_rgb(244, 63, 94)),  // 鱼尾狮红
-        "TW" => ("TW", Color32::from_rgb(6, 182, 212)),  // 海岛翠碧
-        "KR" => ("KR", Color32::from_rgb(99, 102, 241)), // 太极靛蓝
-        "GB" | "UK" => ("UK", Color32::from_rgb(79, 70, 229)), // 大英深蓝
-        "DE" => ("DE", Color32::from_rgb(245, 158, 11)), // 黑金暖琥珀
-        "FR" => ("FR", Color32::from_rgb(37, 99, 235)),  // 法兰西蓝
-        "CA" => ("CA", Color32::from_rgb(248, 113, 113)), // 枫叶艳红
-        "AU" => ("AU", Color32::from_rgb(16, 185, 129)), // 欧泊翠绿
-        "CN" => ("CN", Color32::from_rgb(225, 29, 72)),  // 中国红
-        "RU" => ("RU", Color32::from_rgb(100, 116, 139)), // 石板蓝灰
-        "IN" => ("IN", Color32::from_rgb(234, 88, 12)),  // 藏红花橙
-        "NL" => ("NL", Color32::from_rgb(249, 115, 22)), // 郁金香橙
-        "MY" => ("MY", Color32::from_rgb(234, 179, 8)),  // 马来琥珀黄
-        "TH" => ("TH", Color32::from_rgb(139, 92, 246)), // 暹罗紫
-        "PH" => ("PH", Color32::from_rgb(2, 132, 199)),  // 菲律宾海蓝
-        "VN" => ("VN", Color32::from_rgb(220, 38, 38)),  // 越南赤红
-        "TR" => ("TR", Color32::from_rgb(225, 29, 72)),  // 土耳其红
-        _ => ("GL", Color32::from_rgb(142, 142, 147)),   // 全球/未知 (中性灰)
-    }
+    let abbr = match code.to_ascii_uppercase().as_str() {
+        "HK" => "HK",
+        "JP" => "JP",
+        "US" => "US",
+        "SG" => "SG",
+        "TW" => "TW",
+        "KR" => "KR",
+        "GB" | "UK" => "UK",
+        "DE" => "DE",
+        "FR" => "FR",
+        "CA" => "CA",
+        "AU" => "AU",
+        "CN" => "CN",
+        "RU" => "RU",
+        "IN" => "IN",
+        "NL" => "NL",
+        "MY" => "MY",
+        "TH" => "TH",
+        "PH" => "PH",
+        "VN" => "VN",
+        "TR" => "TR",
+        _ => "GL",
+    };
+    (abbr, theme::text_secondary())
 }
 
 /// 方案 B：极简双色无框字母国旗标识 (Pure Typography Country Code)

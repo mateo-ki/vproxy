@@ -577,13 +577,13 @@ impl VpnApp {
                                                 let ratio = (alive as f32 / total as f32).clamp(0.0, 1.0);
                                                 let pct = ratio * 100.0;
                                                 let color = if pct >= 80.0 {
-                                                    Color32::from_rgb(52, 199, 89)
+                                                    theme::success()
                                                 } else if pct >= 50.0 {
-                                                    Color32::from_rgb(0, 122, 255)
+                                                    theme::info()
                                                 } else if pct >= 20.0 {
-                                                    Color32::from_rgb(255, 149, 0)
+                                                    theme::warning()
                                                 } else {
-                                                    Color32::from_rgb(255, 59, 48)
+                                                    theme::danger()
                                                 };
                                                 let bar_w = (w4 - 44.0).clamp(48.0, 85.0);
 
@@ -648,11 +648,11 @@ impl VpnApp {
                                                 };
 
                                                 let bar_color = if rem_ratio <= 0.10 {
-                                                    Color32::from_rgb(255, 59, 48)   // 剩余不足 10% 红色警告
+                                                    theme::danger()  // 剩余不足 10% 红色警告
                                                 } else if rem_ratio <= 0.25 {
-                                                    Color32::from_rgb(255, 149, 0)   // 剩余不足 25% 橙色提示
+                                                    theme::warning() // 剩余不足 25% 橙色提示
                                                 } else {
-                                                    Color32::from_rgb(0, 122, 255)   // 正常蓝色
+                                                    theme::info()    // 正常信息蓝
                                                 };
 
                                                 let bar_width = (w5 - 55.0).clamp(55.0, 140.0);
@@ -1981,16 +1981,8 @@ fn render_bar_chart(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    let track_bg = if theme::is_light() {
-        Color32::from_rgb(228, 231, 236)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-    };
-    let border_col = if theme::is_light() {
-        Color32::from_rgb(212, 215, 222)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 35)
-    };
+    let track_bg = theme::surface_subtle();
+    let border_col = theme::border_subtle();
     painter.rect_filled(rect, CornerRadius::same(3), track_bg);
     painter.rect_stroke(
         rect,
@@ -2013,7 +2005,7 @@ fn render_bar_chart(
             painter.rect_filled(
                 highlight_rect,
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 50),
+                Color32::WHITE.gamma_multiply(0.20),
             );
         }
     }
@@ -2246,7 +2238,7 @@ mod source_filter_tests {
         use eframe::egui::{self, Vec2};
 
         let ctx = egui::Context::default();
-        theme::apply(&ctx, "theme-champagne", false);
+        theme::apply(&ctx, theme::DEFAULT_THEME, false);
 
         const H: f32 = 27.0;
         let mut filter_name = String::new();

@@ -46,18 +46,12 @@ fn draw_speedometer_dial(ui: &mut Ui, w: f32, mbps: f32, is_busy: bool, phase: u
     let start_deg = 150.0_f32;
     let span_deg = 240.0_f32;
 
-    let bg_track_col = if theme::is_light() {
-        Color32::from_rgb(230, 234, 232)
-    } else {
-        Color32::from_rgb(45, 49, 58)
-    };
+    let bg_track_col = theme::grid_line();
 
     let active_track_col = if is_busy && phase == 3 {
-        Color32::from_rgb(124, 58, 237) // 上传阶段紫色高亮
-    } else if theme::is_light() {
-        Color32::from_rgb(35, 88, 99) // 经典 Teal 原宿青 #235863
+        theme::text_secondary()
     } else {
-        Color32::from_rgb(52, 148, 168)
+        theme::accent()
     };
 
     // 1. 底色背景灰轨道
@@ -136,11 +130,7 @@ fn draw_speedometer_dial(ui: &mut Ui, w: f32, mbps: f32, is_busy: bool, phase: u
         center.x + r_outer * current_a.cos(),
         center.y + r_outer * current_a.sin(),
     );
-    let needle_col = if theme::is_light() {
-        Color32::from_rgb(17, 24, 39)
-    } else {
-        Color32::WHITE
-    };
+    let needle_col = theme::text_primary();
     painter.line_segment([p_inner, p_outer], Stroke::new(2.4_f32, needle_col));
 
     // 轨道游标指示圆点 (在轨道上显示当前速率精准落点)
@@ -165,11 +155,7 @@ fn draw_speedometer_dial(ui: &mut Ui, w: f32, mbps: f32, is_busy: bool, phase: u
     // 单位胶囊: 位于中央数字正下方，彻底拉开间距，不与指针产生任何遮挡
     let unit_rect =
         Rect::from_center_size(Pos2::new(center.x, center.y + 32.0), Vec2::new(76.0, 18.0));
-    let unit_bg = if theme::is_light() {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(38, 42, 50)
-    };
+    let unit_bg = theme::panel();
     painter.rect_filled(unit_rect, CornerRadius::same(9), unit_bg);
     painter.rect_stroke(
         unit_rect,
@@ -210,16 +196,8 @@ fn draw_stage_flow(ui: &mut Ui, w: f32, phase: usize) {
     let steps = ["延迟", "下载", "上传"];
     let step_x_offsets = [-72.0_f32, 0.0, 72.0];
 
-    let active_col = if theme::is_light() {
-        Color32::from_rgb(35, 88, 99)
-    } else {
-        Color32::from_rgb(52, 148, 168)
-    };
-    let inactive_col = if theme::is_light() {
-        Color32::from_rgb(209, 213, 219)
-    } else {
-        Color32::from_rgb(70, 75, 85)
-    };
+    let active_col = theme::accent();
+    let inactive_col = theme::grid_line();
 
     // 阶段连接横线
     for i in 0..2 {
@@ -287,11 +265,7 @@ fn draw_metric_subcard(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter();
 
-    let card_bg = if theme::is_light() {
-        Color32::from_rgb(248, 250, 252)
-    } else {
-        Color32::from_rgb(38, 42, 50)
-    };
+    let card_bg = theme::surface_subtle();
     painter.rect_filled(rect, CornerRadius::same(12), card_bg);
     painter.rect_stroke(
         rect,
@@ -346,11 +320,7 @@ fn draw_realtime_rate_chart(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter();
 
-    let card_bg = if theme::is_light() {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(34, 37, 44)
-    };
+    let card_bg = theme::panel();
     painter.rect_filled(rect, CornerRadius::same(16), card_bg);
     painter.rect_stroke(
         rect,
@@ -377,11 +347,9 @@ fn draw_realtime_rate_chart(
 
     let title_col = if is_busy {
         if phase == 3 {
-            Color32::from_rgb(124, 58, 237)
-        } else if theme::is_light() {
-            Color32::from_rgb(35, 88, 99)
+            theme::text_secondary()
         } else {
-            Color32::from_rgb(52, 148, 168)
+            theme::accent()
         }
     } else {
         theme::text_primary()
@@ -406,7 +374,7 @@ fn draw_realtime_rate_chart(
 
     // 中间图例
     let dl_dot_pos = Pos2::new(inner.center().x - 36.0, header_rect.center().y);
-    painter.circle_filled(dl_dot_pos, 3.5, Color32::from_rgb(35, 88, 99));
+    painter.circle_filled(dl_dot_pos, 3.5, theme::accent());
     painter.text(
         Pos2::new(dl_dot_pos.x + 6.0, dl_dot_pos.y),
         egui::Align2::LEFT_CENTER,
@@ -416,7 +384,7 @@ fn draw_realtime_rate_chart(
     );
 
     let ul_dot_pos = Pos2::new(inner.center().x + 16.0, header_rect.center().y);
-    painter.circle_filled(ul_dot_pos, 3.5, Color32::from_rgb(124, 58, 237));
+    painter.circle_filled(ul_dot_pos, 3.5, theme::text_secondary());
     painter.text(
         Pos2::new(ul_dot_pos.x + 6.0, ul_dot_pos.y),
         egui::Align2::LEFT_CENTER,
@@ -466,22 +434,8 @@ fn draw_realtime_rate_chart(
         (max_rate * 1.15 / 50.0).ceil() * 50.0
     };
 
-    let grid_stroke = Stroke::new(
-        0.7_f32,
-        if theme::is_light() {
-            Color32::from_rgb(238, 241, 246)
-        } else {
-            Color32::from_rgb(46, 50, 60)
-        },
-    );
-    let axis_stroke = Stroke::new(
-        1.0_f32,
-        if theme::is_light() {
-            Color32::from_rgb(215, 220, 228)
-        } else {
-            Color32::from_rgb(58, 63, 75)
-        },
-    );
+    let grid_stroke = Stroke::new(0.7_f32, theme::grid_line().gamma_multiply(0.55));
+    let axis_stroke = Stroke::new(1.0_f32, theme::grid_line());
 
     // 1. 绘制 Y 轴（速率轴）水平辅助线与刻度值
     let y_ticks = [
@@ -563,16 +517,8 @@ fn draw_realtime_rate_chart(
     }
 
     // 3. 收集并绘制【下载曲线】（完整保留，上传时不被覆盖）
-    let dl_color = if theme::is_light() {
-        Color32::from_rgb(35, 88, 99)
-    } else {
-        Color32::from_rgb(52, 148, 168)
-    };
-    let dl_fill = if theme::is_light() {
-        Color32::from_rgba_premultiplied(35, 88, 99, 28)
-    } else {
-        Color32::from_rgba_premultiplied(52, 148, 168, 36)
-    };
+    let dl_color = theme::accent();
+    let dl_fill = dl_color.gamma_multiply(if theme::is_light() { 0.12 } else { 0.16 });
 
     let mut dl_pts = Vec::new();
     if !dl_history.is_empty() {
@@ -624,9 +570,9 @@ fn draw_realtime_rate_chart(
         }
     }
 
-    // 4. 收集并绘制【上传曲线】（与下载曲线同台共存，绝不擦除下载数据）
-    let ul_color = Color32::from_rgb(124, 58, 237);
-    let ul_fill = Color32::from_rgba_premultiplied(124, 58, 237, 24);
+    // 4. 收集并绘制【上传曲线】（同色系次级中性线，不与下载抢色）
+    let ul_color = theme::text_secondary().gamma_multiply(0.8);
+    let ul_fill = ul_color.gamma_multiply(0.08);
 
     let mut ul_pts = Vec::new();
     if !ul_history.is_empty() {
@@ -716,14 +662,7 @@ fn draw_realtime_rate_chart(
 
             if dl_val.is_some() || ul_val.is_some() {
                 // A. 垂直指示游标线
-                let cursor_stroke = Stroke::new(
-                    1.0_f32,
-                    if theme::is_light() {
-                        Color32::from_rgb(165, 175, 192)
-                    } else {
-                        Color32::from_rgb(85, 95, 115)
-                    },
-                );
+                let cursor_stroke = Stroke::new(1.0_f32, theme::muted().gamma_multiply(0.55));
                 painter.line_segment(
                     [
                         Pos2::new(mouse_x, plot_rect.top()),
@@ -765,12 +704,7 @@ fn draw_realtime_rate_chart(
                 let tip_rect =
                     Rect::from_min_size(Pos2::new(tip_x, tip_y), Vec2::new(tip_w, tip_h));
 
-                let tip_bg = if theme::is_light() {
-                    Color32::from_rgba_premultiplied(255, 255, 255, 245)
-                } else {
-                    Color32::from_rgba_premultiplied(28, 31, 38, 245)
-                };
-                painter.rect_filled(tip_rect, CornerRadius::same(8), tip_bg);
+                painter.rect_filled(tip_rect, CornerRadius::same(8), theme::overlay_bg());
                 painter.rect_stroke(
                     tip_rect,
                     CornerRadius::same(8),
@@ -801,11 +735,7 @@ fn draw_realtime_rate_chart(
                         egui::Align2::LEFT_TOP,
                         format!("下载: {:.1} Mbps", dl),
                         egui::FontId::proportional(10.5),
-                        if theme::is_light() {
-                            Color32::from_rgb(25, 75, 85)
-                        } else {
-                            Color32::from_rgb(100, 200, 220)
-                        },
+                        theme::accent_strong(),
                     );
                     cur_y += 16.0;
                 }
@@ -822,11 +752,7 @@ fn draw_realtime_rate_chart(
                         egui::Align2::LEFT_TOP,
                         format!("上传: {:.1} Mbps", ul),
                         egui::FontId::proportional(10.5),
-                        if theme::is_light() {
-                            Color32::from_rgb(105, 45, 210)
-                        } else {
-                            Color32::from_rgb(175, 130, 255)
-                        },
+                        theme::text_secondary(),
                     );
                 }
             }
@@ -916,11 +842,7 @@ impl VpnApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 Frame::NONE
-                    .fill(if theme::is_light() {
-                        Color32::from_rgb(245, 247, 249) // Mac Light 纯净灰白
-                    } else {
-                        Color32::from_rgb(24, 26, 30)
-                    })
+                    .fill(theme::page_bg())
                     .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                     .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
                     .inner_margin(Margin::same(theme::PAD_MODAL)),
@@ -996,11 +918,7 @@ impl VpnApp {
                         // 左列：大表盘测速主卡片
                         // ==========================================
                         Frame::NONE
-                            .fill(if theme::is_light() {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(34, 37, 44)
-                            })
+                            .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
                             .inner_margin(Margin::same(theme::PAD_TOOLBAR_X))
@@ -1030,16 +948,12 @@ impl VpnApp {
                                         let btn_painter = ui.painter();
                                         let is_hover = btn_resp.hovered();
 
-                                        let pill_bg = if theme::is_light() {
-                                            if is_hover { Color32::from_rgb(212, 230, 225) } else { Color32::from_rgb(226, 237, 234) }
+                                        let pill_bg = if is_hover {
+                                            theme::blend(theme::accent_bg(), theme::accent(), 0.10)
                                         } else {
-                                            if is_hover { Color32::from_rgb(38, 74, 66) } else { Color32::from_rgb(28, 58, 52) }
+                                            theme::accent_bg()
                                         };
-                                        let pill_fg = if theme::is_light() {
-                                            Color32::from_rgb(26, 84, 72)
-                                        } else {
-                                            Color32::from_rgb(140, 224, 200)
-                                        };
+                                        let pill_fg = theme::accent_strong();
 
                                         btn_painter.rect_filled(btn_rect, CornerRadius::same(18), pill_bg);
                                         let btn_text_str = if selected_node.is_some() { "开始节点测速" } else { "请选择节点测速" };
@@ -1116,8 +1030,8 @@ impl VpnApp {
                                             sub_w,
                                             sub_h,
                                             "↓",
-                                            Color32::from_rgb(211, 237, 229),
-                                            Color32::from_rgb(22, 100, 83),
+                                            theme::accent_bg(),
+                                            theme::accent_strong(),
                                             "下载",
                                             &dl_val_str,
                                         );
@@ -1126,8 +1040,8 @@ impl VpnApp {
                                             sub_w,
                                             sub_h,
                                             "↑",
-                                            Color32::from_rgb(237, 231, 248),
-                                            Color32::from_rgb(105, 65, 198),
+                                            theme::surface_subtle(),
+                                            theme::text_secondary(),
                                             "上传",
                                             &ul_val_str,
                                         );
@@ -1142,8 +1056,8 @@ impl VpnApp {
                                             sub_w,
                                             sub_h,
                                             "⏱",
-                                            Color32::from_rgb(215, 241, 240),
-                                            Color32::from_rgb(14, 116, 144),
+                                            theme::surface_subtle(),
+                                            theme::text_secondary(),
                                             "延迟",
                                             &ping_val_str,
                                         );
@@ -1152,8 +1066,8 @@ impl VpnApp {
                                             sub_w,
                                             sub_h,
                                             "〰",
-                                            Color32::from_rgb(229, 231, 235),
-                                            Color32::from_rgb(71, 85, 105),
+                                            theme::surface_subtle(),
+                                            theme::muted(),
                                             "抖动",
                                             &jit_val_str,
                                         );
@@ -1169,11 +1083,7 @@ impl VpnApp {
 
                             // 1. 出站节点与目标配置卡片
                             Frame::NONE
-                                .fill(if theme::is_light() {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(34, 37, 44)
-                                })
+                                .fill(theme::panel())
                                 .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                                 .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
                                 .inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 18 })
@@ -1290,26 +1200,26 @@ impl VpnApp {
                                                         if is_curr_chain {
                                                             (
                                                                 "当前活动链路".to_string(),
-                                                                Color32::from_rgb(0, 122, 255),
+                                                                theme::info(),
                                                                 format!("链式直测：通过当前运行中的「{entry_name} ➔ {}」链路测速", node.name),
                                                             )
                                                         } else {
                                                             (
                                                                 "链式独立测速".to_string(),
-                                                                Color32::from_rgb(99, 102, 241),
+                                                                theme::accent_strong(),
                                                                 format!("链式临时内核测速：经前置「{entry_name} ➔ {}」双跳出站，不干扰主代理", node.name),
                                                             )
                                                         }
                                                     } else if self.selected_proxy_node_id.as_deref() == Some(&node.id) && is_proxy_active {
                                                         (
                                                             "当前活动节点".to_string(),
-                                                            Color32::from_rgb(0, 122, 255), // 醒目 Apple 蓝
+                                                            theme::info(),
                                                             "当前代理节点：直接通过运行中代理端口出站测速".to_string(),
                                                         )
                                                     } else {
                                                         (
                                                             "独立测速".to_string(),
-                                                            Color32::from_rgb(16, 185, 129), // 绿色
+                                                            theme::success(),
                                                             "独立临时内核测速：不影响且不切换当前主代理活动节点".to_string(),
                                                         )
                                                     }
@@ -1435,11 +1345,7 @@ impl VpnApp {
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(if theme::is_light() {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(34, 37, 44)
-            })
+            .fill(theme::panel())
             .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(theme::PAD_MODAL))

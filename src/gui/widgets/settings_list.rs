@@ -102,10 +102,8 @@ pub fn pill_toggle(ui: &mut Ui, value: &mut bool) -> egui::Response {
         let on = *value;
         let track_fill = if on {
             theme::accent()
-        } else if theme::is_light() {
-            Color32::from_rgb(206, 210, 218)
         } else {
-            Color32::from_rgb(66, 70, 82)
+            theme::grid_line()
         };
         let border = if response.hovered() {
             theme::accent().gamma_multiply(0.6)
@@ -129,7 +127,7 @@ pub fn pill_toggle(ui: &mut Ui, value: &mut bool) -> egui::Response {
         let knob_fill = if on || theme::is_light() {
             Color32::WHITE
         } else {
-            Color32::from_rgb(220, 224, 232)
+            theme::text_primary()
         };
         painter.circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, knob_fill);
     }
@@ -183,17 +181,10 @@ pub fn segmented_pills<T: PartialEq + Copy>(
     );
 
     ui.allocate_ui_with_layout(outer_size, Layout::left_to_right(Align::Center), |ui| {
-        let (track_fill, track_stroke) = if theme::is_light() {
-            (
-                Color32::from_rgb(224, 227, 234),
-                Stroke::new(1.0, Color32::from_black_alpha(16)),
-            )
-        } else {
-            (
-                Color32::from_rgb(24, 26, 32),
-                Stroke::new(1.0, Color32::from_white_alpha(18)),
-            )
-        };
+        let (track_fill, track_stroke) = (
+            theme::surface_subtle(),
+            Stroke::new(1.0, theme::border_subtle()),
+        );
         Frame::NONE
             .fill(track_fill)
             .stroke(track_stroke)
@@ -206,17 +197,7 @@ pub fn segmented_pills<T: PartialEq + Copy>(
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if ui.is_rect_visible(rect) {
                         let (fill, stroke) = if selected {
-                            if theme::is_light() {
-                                (
-                                    Color32::WHITE,
-                                    Stroke::new(1.0, Color32::from_black_alpha(18)),
-                                )
-                            } else {
-                                (
-                                    Color32::from_rgb(56, 60, 70),
-                                    Stroke::new(1.0, Color32::from_white_alpha(28)),
-                                )
-                            }
+                            (theme::surface_elevated(), Stroke::new(1.0, theme::border()))
                         } else if resp.hovered() {
                             if theme::is_light() {
                                 (Color32::from_black_alpha(10), Stroke::NONE)

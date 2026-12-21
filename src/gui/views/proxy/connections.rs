@@ -449,7 +449,7 @@ impl VpnApp {
                     } else if unmatched_count > 0 {
                         (
                             format!("⚠️ 筛选未匹配规则 ({unmatched_count})"),
-                            if theme::is_light() { Color32::from_rgb(254, 243, 199) } else { theme::warning().gamma_multiply(0.12) },
+                            theme::warning_bg(),
                             Stroke::new(1.0, theme::warning().gamma_multiply(0.65)),
                             theme::warning(),
                             format!("点击开启筛选：展示走 MATCH/FINAL 兜底的连接（当前活跃 {active_unmatched_count} 条 + 最近已断开 {recent_unmatched_total} 条），方便事后点「➕ 规则」补充规则。"),

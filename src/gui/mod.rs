@@ -6420,12 +6420,13 @@ mod tests {
         assert_eq!(country_code_and_color("GB").0, "UK");
         assert_eq!(country_code_and_color("unknown").0, "GL");
 
-        // 验证特定国家色彩非黑且鲜明
+        // 方案 A 去彩虹化：所有地区码统一走主题中性次级色，避免列表区色相过载
         let (_, us_color) = country_code_and_color("US");
         let (_, sg_color) = country_code_and_color("SG");
         let (_, hk_color) = country_code_and_color("HK");
-        assert_ne!(us_color, sg_color);
-        assert_ne!(us_color, hk_color);
+        assert_eq!(us_color, theme::text_secondary());
+        assert_eq!(us_color, sg_color);
+        assert_eq!(us_color, hk_color);
     }
 
     #[test]

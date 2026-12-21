@@ -5,7 +5,7 @@ use crate::gui::widgets::{
     render_signal_bars_with_status, sanitize_node_name, subscription_pill,
 };
 use crate::models::NodeSummary;
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
 pub fn compact_node_card(
     ui: &mut Ui,
@@ -107,11 +107,11 @@ pub fn compact_node_card(
                     );
 
                     if is_active {
-                        let active_green = Color32::from_rgb(52, 199, 89);
+                        let active_green = theme::success();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             Frame::NONE
-                                .fill(active_green.gamma_multiply(0.18))
-                                .stroke(Stroke::new(1.0_f32, active_green.gamma_multiply(0.4)))
+                                .fill(theme::success_bg())
+                                .stroke(Stroke::new(1.0_f32, active_green.gamma_multiply(0.45)))
                                 .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
                                 .inner_margin(Margin::symmetric(theme::PAD_PILL_X, 1))
                                 .show(ui, |ui| {

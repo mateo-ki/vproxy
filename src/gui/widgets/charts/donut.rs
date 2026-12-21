@@ -1,5 +1,5 @@
 use crate::gui::theme;
-use eframe::egui::{self, Color32, Sense, Stroke, Ui};
+use eframe::egui::{self, Sense, Stroke, Ui};
 
 /// 协议分布环形图 (Donut Chart)
 /// 呈现节点协议的占比圆环、中心总数与交互提示
@@ -72,13 +72,13 @@ pub fn render_protocol_donut_chart_sized(
             })
             .collect();
 
-        // 方案二：莫兰迪低饱和环形图色彩体系 (柔和护眼 · 层次丰富)
+        // 统一使用主题色调明度阶梯，消除独立多色相
         let color = match idx {
             0 => theme::accent(),
-            1 => Color32::from_rgb(82, 121, 111), // 莫兰迪鼠尾草绿 #52796F
-            2 => Color32::from_rgb(168, 101, 116), // 莫兰迪陶土玫瑰 #A86574
-            3 => Color32::from_rgb(122, 154, 139), // 莫兰迪柔和橄榄 #7A9A8B
-            4 => Color32::from_rgb(136, 132, 158), // 莫兰迪雾霭紫 #88849E
+            1 => theme::info(),
+            2 => theme::success(),
+            3 => theme::muted(),
+            4 => theme::text_secondary(),
             _ => theme::border(),
         };
         painter.add(egui::Shape::line(

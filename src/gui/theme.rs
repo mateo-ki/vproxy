@@ -15,8 +15,16 @@ pub struct Palette {
     pub sidebar: Color32,
     pub panel: Color32,
     pub panel_hover: Color32,
+    /// 次级衬底 / 嵌套小卡片 / 进度槽底色
+    pub surface_subtle: Color32,
+    /// 浅浮层 / 分段控件选中块底色
+    pub surface_elevated: Color32,
+    /// 悬浮提示框 / Tooltip 半透明背景
+    pub overlay_bg: Color32,
     pub border: Color32,
     pub border_subtle: Color32,
+    /// 图表网格线 / 轴线基准色
+    pub grid_line: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub muted: Color32,
@@ -38,6 +46,9 @@ pub struct Palette {
     pub danger_bg: Color32,
     /// 危险按钮的描边：从 danger 与底色推出来，保证浅底主题下也不会糊成一片。
     pub danger_stroke: Color32,
+    /// 信息蓝语义色（下载速率、链接与中性信息状态）
+    pub info: Color32,
+    pub info_bg: Color32,
     pub sidebar_text: Color32,
     pub sidebar_muted: Color32,
     /// 方案 A：温润木炭黑图标层级色彩
@@ -54,7 +65,11 @@ struct Ink {
     sidebar: Color32,
     panel: Color32,
     panel_hover: Color32,
+    surface_subtle: Color32,
+    surface_elevated: Color32,
+    overlay_bg: Color32,
     border: Color32,
+    grid_line: Color32,
     text: Color32,
     text_secondary: Color32,
     muted: Color32,
@@ -62,10 +77,15 @@ struct Ink {
     success: Color32,
     warning: Color32,
     danger: Color32,
+    info: Color32,
     light: bool,
 }
 
 /// 线性混色：`t=0` 全 a，`t=1` 全 b。状态的淡底（*_bg）都靠它从主题自己的颜色推出来。
+pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    mix(a, b, t)
+}
+
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let lerp = |x: u8, y: u8| -> u8 {
         let v = (x as f32) * (1.0 - t) + (y as f32) * t;
@@ -163,8 +183,12 @@ impl Palette {
             sidebar: ink.sidebar,
             panel: ink.panel,
             panel_hover: ink.panel_hover,
+            surface_subtle: ink.surface_subtle,
+            surface_elevated: ink.surface_elevated,
+            overlay_bg: ink.overlay_bg,
             border: ink.border,
-            border_subtle: mix(ink.border, ink.panel, 0.45),
+            border_subtle: mix(ink.border, ink.panel, if ink.light { 0.45 } else { 0.55 }),
+            grid_line: ink.grid_line,
             text_primary: ink.text,
             text_secondary: ink.text_secondary,
             muted: ink.muted,
@@ -177,12 +201,14 @@ impl Palette {
             primary_btn_press,
             on_primary,
             success: ink.success,
-            success_bg: mix(ink.page, ink.success, if ink.light { 0.12 } else { 0.18 }),
+            success_bg: mix(ink.panel, ink.success, if ink.light { 0.10 } else { 0.16 }),
             warning: ink.warning,
-            warning_bg: mix(ink.page, ink.warning, if ink.light { 0.14 } else { 0.20 }),
+            warning_bg: mix(ink.panel, ink.warning, if ink.light { 0.10 } else { 0.16 }),
             danger: ink.danger,
-            danger_bg: mix(ink.page, ink.danger, if ink.light { 0.12 } else { 0.20 }),
-            danger_stroke: mix(ink.page, ink.danger, if ink.light { 0.55 } else { 0.42 }),
+            danger_bg: mix(ink.panel, ink.danger, if ink.light { 0.09 } else { 0.16 }),
+            danger_stroke: mix(ink.panel, ink.danger, if ink.light { 0.50 } else { 0.42 }),
+            info: ink.info,
+            info_bg: mix(ink.panel, ink.info, if ink.light { 0.10 } else { 0.18 }),
             sidebar_text: ink.text,
             sidebar_muted: if ink.light {
                 Color32::from_rgb(112, 112, 118) // 方案 A 柔和次级中性灰 #707076，彻底消除硬黑刺眼感
@@ -214,11 +240,16 @@ pub struct Theme {
     pub accent: u32,
 }
 
-/// 顺序就是设置页里的顺序。保留默认香槟金，并加入莫兰迪低饱和、Surge 拓扑绿与 Apple Store 晶紫。
-pub const THEMES: [Theme; 4] = [
+/// 顺序就是设置页里的顺序。默认 Apple 极简蓝（方案 A），保留香槟金、莫兰迪低饱和、Surge 拓扑绿与 Apple Store 晶紫。
+pub const THEMES: [Theme; 5] = [
+    Theme {
+        id: "theme-apple-blue",
+        name: "曜石雾蓝（默认）",
+        accent: 0x00_71_E3,
+    },
     Theme {
         id: "theme-champagne",
-        name: "香槟金（默认）",
+        name: "香槟金",
         accent: 0xD4_AF_37,
     },
     Theme {
@@ -250,10 +281,11 @@ pub fn rgb(hex: u32) -> Color32 {
 
 pub fn theme_by_id(id: &str) -> &'static Theme {
     match id {
-        "theme-morandi" | "morandi" => &THEMES[1],
-        "theme-surge" | "surge" | "theme-emerald" | "emerald" => &THEMES[2],
-        "theme-apple-store" | "apple-store" | "theme-violet" | "violet" => &THEMES[3],
-        "theme-champagne" | "champagne" | "mac-sequoia" | "soft-cobalt" => &THEMES[0],
+        "theme-apple-blue" | "apple-blue" | "mac-sequoia" | "soft-cobalt" => &THEMES[0],
+        "theme-champagne" | "champagne" => &THEMES[1],
+        "theme-morandi" | "morandi" => &THEMES[2],
+        "theme-surge" | "surge" | "theme-emerald" | "emerald" => &THEMES[3],
+        "theme-apple-store" | "apple-store" | "theme-violet" | "violet" => &THEMES[4],
         _ => THEMES
             .iter()
             .find(|theme| theme.id == id)
@@ -267,44 +299,51 @@ pub fn theme_by_id(id: &str) -> &'static Theme {
 /// 侧边栏与卡片纯白 (#FFFFFF)，配合 Apple 经典极细边框 (#E5E5EA)，悬停 (#F8F9FA)；
 /// 正文采用 Apple SF Text 墨黑 (#1D1D1F)，次级文本 (#424245)，辅助灰 (#737377)；
 /// 语义色彩全面恢复鲜明生机：原生绿 (#1B7A3A)、原生琥珀橙 (#B45309)、原生珊瑚红 (#C92A2A)。
+/// 方案 2（曜石雾蓝 · 浅色）：纯净中性浅灰白 (#F0F2F5)，柔和对比与克制语义色。
 fn light_ink(accent: Color32) -> Ink {
     Ink {
-        page: rgb(0xEB_EE_F2),
-        sidebar: rgb(0xFF_FF_FF),
+        page: rgb(0xF0_F2_F5),
+        sidebar: rgb(0xFA_FB_FC),
         panel: rgb(0xFF_FF_FF),
-        panel_hover: rgb(0xF8_F9_FA),
-        border: rgb(0xE5_E5_EA),
-        text: rgb(0x1D_1D_1F),
-        text_secondary: rgb(0x42_42_45),
-        muted: rgb(0x73_73_77),
+        panel_hover: rgb(0xF5_F7_FA),
+        surface_subtle: rgb(0xF3_F5_F8),
+        surface_elevated: rgb(0xFF_FF_FF),
+        overlay_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+        border: rgb(0xE4_E7_EE),
+        grid_line: rgb(0xD4_DA_E4),
+        text: rgb(0x18_1C_24),
+        text_secondary: rgb(0x4B_53_63),
+        muted: rgb(0x76_7E_8E),
         accent,
         success: rgb(0x1B_7A_3A),
         warning: rgb(0xB4_53_09),
         danger: rgb(0xC9_2A_2A),
+        info: rgb(0x00_71_E3),
         light: true,
     }
 }
 
-/// 夜间模式（macOS / Linear 风格纯净深空暗黑调色板）：
-/// 页面采用纯正中性深空黑 (#121316)，彻底告别脏冷泛蓝塑料感；
-/// 侧栏一体纯净 (#121316)，卡片层柔和微浮起 (#1F2228)，hover 反馈 (#282B33)；
-/// 边框细腻克制中性微灰 (#2D313A)，不产生生硬割裂感；
-/// 正文采用温润高品质冰玉白 (#F0F1F3)，次级文本 (#9EA4B0)，辅助灰 (#828894)；
-/// 语义色彩全面恢复鲜活生机与警示辨识度：活力翠绿 (#34D399)、温暖琥珀金 (#FBBF24)、鲜明珊瑚红 (#F87171)。
+/// 方案 2（曜石雾蓝 · 暗黑）：中性深石墨灰仅带极微弱冷调 (#131417 → #202228 → #272931)，
+/// 避免发蓝发紫的脏面板感；边缘克制无硬框线，靠明度差分层。
 fn dark_ink(accent: Color32) -> Ink {
     Ink {
-        page: rgb(0x121316),
-        sidebar: rgb(0x121316),
-        panel: rgb(0x1F_22_28),
-        panel_hover: rgb(0x28_2B_33),
-        border: rgb(0x2D_31_3A),
-        text: rgb(0xF0_F1_F3),
-        text_secondary: rgb(0x9E_A4_B0),
-        muted: rgb(0x86_8C_98),
+        page: rgb(0x13_14_17),
+        sidebar: rgb(0x13_14_17),
+        panel: rgb(0x20_22_28),
+        panel_hover: rgb(0x282A32),
+        surface_subtle: rgb(0x27_29_31),
+        surface_elevated: rgb(0x2E_31_3A),
+        overlay_bg: Color32::from_rgba_unmultiplied(24, 26, 32, 242),
+        border: rgb(0x2A_2D_36),
+        grid_line: rgb(0x32_36_42),
+        text: rgb(0xEE_F0_F4),
+        text_secondary: rgb(0x9C_A2_AE),
+        muted: rgb(0x86_8C_99),
         accent,
-        success: rgb(0x34_D3_99),
-        warning: rgb(0xFB_BF_24),
-        danger: rgb(0xF8_71_71),
+        success: rgb(0x4C_C8_90),
+        warning: rgb(0xE8_B3_49),
+        danger: rgb(0xE8_72_72),
+        info: rgb(0x60_A5_FA),
         light: false,
     }
 }
@@ -346,8 +385,12 @@ token_accessors! {
     sidebar => sidebar,
     panel => panel,
     panel_hover => panel_hover,
+    surface_subtle => surface_subtle,
+    surface_elevated => surface_elevated,
+    overlay_bg => overlay_bg,
     border => border,
     border_subtle => border_subtle,
+    grid_line => grid_line,
     text_primary => text_primary,
     text_secondary => text_secondary,
     muted => muted,
@@ -366,6 +409,8 @@ token_accessors! {
     danger => danger,
     danger_bg => danger_bg,
     danger_stroke => danger_stroke,
+    info => info,
+    info_bg => info_bg,
     sidebar_text => sidebar_text,
     sidebar_muted => sidebar_muted,
     icon_primary => icon_primary,
@@ -428,10 +473,10 @@ pub const MODAL_W_SM: f32 = 440.0;
 pub const MODAL_W_MD: f32 = 540.0;
 pub const MODAL_W_LG: f32 = 680.0;
 
-/// 卡片描边：浅色与深色均保留 1px 精细边框，层次分明通透。
+/// 卡片描边：弱化硬边框，优先靠表面明度差与微投影分层（去框线感）。
 #[inline]
 pub fn card_stroke() -> Stroke {
-    Stroke::new(1.0_f32, border())
+    Stroke::new(1.0_f32, border_subtle())
 }
 
 /// 卡片投影，配 [`card_stroke`] 使用；浅色温和微浮起，深色无厚重漫射。
@@ -589,6 +634,8 @@ mod tests {
                 ("success_bg", p.success_bg),
                 ("warning_bg", p.warning_bg),
                 ("danger_bg", p.danger_bg),
+                ("info_bg", p.info_bg),
+                ("surface_subtle", p.surface_subtle),
             ] {
                 assert!(
                     contrast(p.text_primary, bg) >= 3.0,
@@ -749,6 +796,8 @@ mod dark_mode_tests {
                 ("成功/卡片", p.success, p.panel, 4.5),
                 ("警告/卡片", p.warning, p.panel, 4.5),
                 ("危险/卡片", p.danger, p.panel, 4.5),
+                ("信息/卡片", p.info, p.panel, 4.5),
+                ("正文/次级衬底", p.text_primary, p.surface_subtle, 7.0),
             ] {
                 let got = contrast(fg, bg);
                 assert!(
@@ -830,17 +879,17 @@ mod dark_mode_tests {
         assert!(!is_light(), "装了夜间，is_light() 还说自己是浅色");
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
-            Color32::from_rgb(0x12, 0x13, 0x16),
+            Color32::from_rgb(0x13, 0x14, 0x17),
             "egui 的面板底色没跟着夜间走"
         );
         assert_eq!(
             panel(),
-            Color32::from_rgb(0x1F, 0x22, 0x28),
+            Color32::from_rgb(0x20, 0x22, 0x28),
             "卡片色没跟着走"
         );
         assert_eq!(
             ctx.global_style().visuals.widgets.inactive.bg_fill,
-            Color32::from_rgb(0x1F, 0x22, 0x28),
+            Color32::from_rgb(0x20, 0x22, 0x28),
             "原生控件的底色没跟着走"
         );
 
@@ -848,7 +897,7 @@ mod dark_mode_tests {
         assert!(is_light(), "关掉夜间之后没回到浅白");
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
-            Color32::from_rgb(0xEB, 0xEE, 0xF2),
+            Color32::from_rgb(0xF0, 0xF2, 0xF5),
             "回到浅色时面板底色没换回来"
         );
     }
@@ -867,5 +916,49 @@ mod dark_mode_tests {
                 spec.name
             );
         }
+    }
+
+    /// 守卫：除 `theme.rs` 与 macOS 原生红黄绿交通灯（`window.rs`）外，GUI 代码不得再散落硬编码颜色。
+    #[test]
+    fn no_hardcoded_colors_outside_theme_and_window_traffic_lights() {
+        fn scan(dir: &std::path::Path, violations: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, violations);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname == "theme.rs" || fname == "window.rs" {
+                        continue;
+                    }
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        for (idx, line) in content.lines().enumerate() {
+                            if line.contains("Color32::from_rgb")
+                                || line.contains("Color32::from_rgba")
+                                || line.contains("Color32::from_gray")
+                            {
+                                violations.push(format!(
+                                    "{}:{}: {}",
+                                    path.display(),
+                                    idx + 1,
+                                    line.trim()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let gui_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui");
+        let mut violations = Vec::new();
+        scan(&gui_root, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "发现绕过 theme::* 的硬编码颜色（请改用 theme 语义色）：\n{}",
+            violations.join("\n")
+        );
     }
 }

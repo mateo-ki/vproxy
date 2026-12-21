@@ -96,7 +96,7 @@ impl VpnApp {
                                     ui.label(
                                         RichText::new(format!("⚠️ {issue}"))
                                             .small()
-                                            .color(Color32::from_rgb(234, 179, 8)),
+                                            .color(theme::warning()),
                                     );
                                 }
                             }
@@ -127,7 +127,7 @@ impl VpnApp {
                                 if has_gsettings {
                                     ui.label(RichText::new("✓ GNOME gsettings 环境就绪").small().color(theme::accent_strong()));
                                 } else {
-                                    ui.label(RichText::new("ℹ️ 非 GNOME 环境 (无 gsettings 全局代理)").small().color(Color32::from_rgb(234, 179, 8)));
+                                    ui.label(RichText::new("ℹ️ 非 GNOME 环境 (无 gsettings 全局代理)").small().color(theme::warning()));
                                 }
                             }
                             if self.proxy_config.mode.has_tun() {
@@ -136,7 +136,7 @@ impl VpnApp {
                                     ui.label(RichText::new("✓ Linux CAP_NET_ADMIN 权限就绪").small().color(theme::accent_strong()));
                                 } else {
                                     let cmd = crate::platform::tun_capability_command(&kernel_path);
-                                    ui.label(RichText::new(format!("⚠️ 缺少 CAP_NET_ADMIN，TUN 可能起不来。授权命令：{cmd}")).small().color(Color32::from_rgb(234, 179, 8)));
+                                    ui.label(RichText::new(format!("⚠️ 缺少 CAP_NET_ADMIN，TUN 可能起不来。授权命令：{cmd}")).small().color(theme::warning()));
                                 }
                             }
                         }
@@ -328,7 +328,7 @@ impl VpnApp {
                                     "严格 DNS Guard",
                                 )
                                 .on_hover_text(
-                                    "开启后在管理员 TUN 启动时快照并把物理网卡 DNS 临时重指到 TUN 对端网关 (198.18.0.2 / fdfe:dcba:9876::2)，验证可用后再放行，退出或异常恢复时按快照还原，防止多宿主与 Win11 DoH 泄露。",
+                                    "默认开启：管理员 TUN 启动时自动关闭多宿主并发 DNS 解析（SMHNR），并快照物理网卡（含 IPv4 与物理网卡残留 IPv6 DNS）重指到 TUN 网关对端，探活成功后放行，退出或异常恢复时按快照自动还原。",
                                 );
                             });
                         }
@@ -547,30 +547,28 @@ impl VpnApp {
                 _ => false,
             };
 
-        // 各内核品牌视觉配色（沉稳高雅的莫兰迪/科技质感色系）
-        let brand_color = match kernel.kind {
-            // 科技天蓝
-            KernelKind::Mihomo => Color32::from_rgb(56, 189, 248),
-            // 极光紫罗兰
-            KernelKind::SingBox => Color32::from_rgb(167, 139, 250),
-            // 翡翠薄荷绿
-            KernelKind::Xray => Color32::from_rgb(52, 211, 153),
-            // 暖阳琥珀金
-            KernelKind::Meow => Color32::from_rgb(251, 191, 36),
-            // 量子极速靛蓝
-            KernelKind::VpCore => Color32::from_rgb(129, 140, 248),
+        // 统一状态色调：运行中走 success，首选项走 accent，其余中性描边
+        let brand_color = if is_running {
+            theme::success()
+        } else if is_preferred {
+            theme::accent()
+        } else {
+            theme::text_secondary()
         };
 
-        // 柔和微底色：暗色模式仅融入 5% 品牌色（浅色模式 4%），保持底色沉稳深邃，确保卡片内文字极度清晰易读
-        let tint_factor = if theme::is_light() { 0.04 } else { 0.05 };
-        let card_bg = blend_tint(theme::panel(), brand_color, tint_factor);
+        let tint_factor = if theme::is_light() { 0.04 } else { 0.06 };
+        let card_bg = if is_running || is_preferred {
+            theme::blend(theme::panel(), brand_color, tint_factor)
+        } else {
+            theme::panel()
+        };
 
         let card_stroke = if is_running {
-            Stroke::new(1.5_f32, brand_color)
+            Stroke::new(1.5_f32, theme::success())
         } else if is_preferred {
-            Stroke::new(1.0_f32, brand_color.gamma_multiply(0.55))
+            Stroke::new(1.0_f32, theme::accent())
         } else {
-            Stroke::new(1.0_f32, brand_color.gamma_multiply(0.25))
+            Stroke::new(1.0_f32, theme::border())
         };
 
         Frame::NONE
@@ -926,7 +924,7 @@ impl VpnApp {
 
         Frame::NONE
             .fill(theme::sidebar())
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(234, 179, 8).linear_multiply(0.6)))
+            .stroke(Stroke::new(1.0_f32, theme::warning().gamma_multiply(0.6)))
             .corner_radius(CornerRadius::same(theme::RADIUS_SUBCARD))
             .inner_margin(Margin::symmetric(
                 theme::PAD_TOOLBAR_X,
@@ -934,7 +932,7 @@ impl VpnApp {
             ))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icon_label(ui, Icon::Lightbulb, 15.0, Color32::from_rgb(234, 179, 8));
+                    icon_label(ui, Icon::Lightbulb, 15.0, theme::warning());
                     ui.label(
                         RichText::new("Linux 平铺/非 GNOME 桌面环境代理指引")
                             .strong()
@@ -1085,16 +1083,6 @@ impl VpnApp {
                 });
         });
     }
-}
-
-fn blend_tint(base: Color32, tint: Color32, factor: f32) -> Color32 {
-    let f = factor.clamp(0.0, 1.0);
-    let inv = 1.0 - f;
-    Color32::from_rgb(
-        (base.r() as f32 * inv + tint.r() as f32 * f).round() as u8,
-        (base.g() as f32 * inv + tint.g() as f32 * f).round() as u8,
-        (base.b() as f32 * inv + tint.b() as f32 * f).round() as u8,
-    )
 }
 
 pub use crate::kernel::clean_kernel_version;

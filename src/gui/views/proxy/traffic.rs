@@ -133,10 +133,8 @@ impl VpnApp {
                 let selected = self.traffic_stat_tab == tab;
                 let bg = if selected {
                     theme::accent_bg()
-                } else if theme::is_light() {
-                    Color32::from_rgb(240, 242, 245)
                 } else {
-                    Color32::from_rgb(38, 42, 50)
+                    theme::surface_subtle()
                 };
                 let fg = if selected {
                     theme::accent()
@@ -674,10 +672,8 @@ impl VpnApp {
                 };
                 let bg = if is_selected {
                     theme::accent_bg()
-                } else if theme::is_light() {
-                    Color32::from_rgb(240, 242, 245)
                 } else {
-                    Color32::from_rgb(38, 42, 50)
+                    theme::surface_subtle()
                 };
                 let fg = if is_selected {
                     theme::accent()
@@ -1098,11 +1094,7 @@ impl VpnApp {
                     };
 
                     let card_bg = if is_active {
-                        if theme::is_light() {
-                            Color32::from_rgb(243, 250, 246)
-                        } else {
-                            Color32::from_rgb(26, 36, 30)
-                        }
+                        theme::success_bg()
                     } else {
                         theme::panel()
                     };
@@ -1339,33 +1331,13 @@ impl VpnApp {
     }
 }
 
-/// 排名徽标：Top 1 金牌，Top 2 银牌，Top 3 铜牌，其他灰色编号
+/// 排名徽标：统一收口到主题强调色与中性灰阶
 fn render_rank_badge(ui: &mut Ui, rank: usize) {
     let (bg, fg, label) = match rank {
-        1 => (
-            Color32::from_rgb(255, 185, 30),
-            Color32::from_rgb(90, 45, 0),
-            "Top 1",
-        ),
-        2 => (
-            Color32::from_rgb(195, 205, 218),
-            Color32::from_rgb(45, 55, 68),
-            "Top 2",
-        ),
-        3 => (
-            Color32::from_rgb(220, 145, 95),
-            Color32::from_rgb(70, 30, 10),
-            "Top 3",
-        ),
-        _ => (
-            if theme::is_light() {
-                Color32::from_rgb(235, 238, 242)
-            } else {
-                Color32::from_rgb(40, 44, 52)
-            },
-            theme::muted(),
-            "",
-        ),
+        1 => (theme::accent(), theme::on_primary(), "Top 1"),
+        2 => (theme::accent_bg(), theme::accent_strong(), "Top 2"),
+        3 => (theme::surface_elevated(), theme::text_primary(), "Top 3"),
+        _ => (theme::surface_subtle(), theme::muted(), ""),
     };
 
     let text = if rank <= 3 {
@@ -1389,11 +1361,7 @@ fn render_traffic_bar(ui: &mut Ui, ratio: f32, is_top: bool, bar_w: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
 
     let painter = ui.painter();
-    let bg_color = if theme::is_light() {
-        Color32::from_rgb(230, 233, 238)
-    } else {
-        Color32::from_rgb(45, 50, 60)
-    };
+    let bg_color = theme::surface_subtle();
     painter.rect_filled(rect, CornerRadius::same(3), bg_color);
 
     if ratio > 0.0 {

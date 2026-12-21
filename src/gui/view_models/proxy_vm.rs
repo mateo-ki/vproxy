@@ -27,15 +27,15 @@ impl ProxyViewModel {
             } else {
                 "预备 · 等待启动".to_string()
             };
-            (text, Color32::from_rgb(234, 179, 8))
+            (text, theme::warning())
         } else {
             match proxy_state {
                 ProxyState::Running => ("运行中".to_string(), theme::accent()),
-                ProxyState::Degraded => ("降级运行".to_string(), Color32::from_rgb(249, 115, 22)),
-                ProxyState::Starting => ("正在启动".to_string(), Color32::from_rgb(59, 130, 246)),
-                ProxyState::Stopping => ("正在停止".to_string(), Color32::from_rgb(168, 85, 247)),
-                ProxyState::Stopped => ("未运行".to_string(), Color32::from_rgb(100, 116, 139)),
-                ProxyState::Failed => ("启动失败".to_string(), Color32::from_rgb(239, 68, 68)),
+                ProxyState::Degraded => ("降级运行".to_string(), theme::warning()),
+                ProxyState::Starting => ("正在启动".to_string(), theme::info()),
+                ProxyState::Stopping => ("正在停止".to_string(), theme::warning()),
+                ProxyState::Stopped => ("未运行".to_string(), theme::muted()),
+                ProxyState::Failed => ("启动失败".to_string(), theme::danger()),
             }
         }
     }

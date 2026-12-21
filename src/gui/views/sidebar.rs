@@ -145,16 +145,17 @@ impl VpnApp {
                 let painter = ui.painter_at(rect);
                 let is_hovered = resp.hovered();
 
-                // 方案 C：科技翡翠绿就绪微光底框与轮廓
+                // 方案 A 语义绿就绪微标底框与轮廓
+                let dot_color = theme::success();
                 let bg_fill = if is_hovered {
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 72)
+                    dot_color.gamma_multiply(0.24)
                 } else {
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 38)
+                    theme::success_bg()
                 };
                 let stroke_color = if is_hovered {
-                    Color32::from_rgb(16, 185, 129)
+                    dot_color
                 } else {
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 115)
+                    dot_color.gamma_multiply(0.45)
                 };
 
                 painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_NAV), bg_fill);
@@ -167,17 +168,16 @@ impl VpnApp {
 
                 // 居中绘制 20px 向上大箭头
                 let arrow_color = if is_hovered {
-                    Color32::from_rgb(110, 231, 183)
+                    theme::blend(dot_color, Color32::WHITE, 0.25)
                 } else {
-                    Color32::from_rgb(52, 211, 153)
+                    dot_color
                 };
                 let arrow_rect =
                     egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0));
                 crate::gui::icons::draw_icon(&painter, arrow_rect, Icon::ArrowUp, arrow_color);
 
-                // 右上角科技翡翠绿发光微标圆点
+                // 右上角微标圆点
                 let dot_pos = egui::pos2(rect.right() - 8.0, rect.top() + 7.0);
-                let dot_color = Color32::from_rgb(16, 185, 129);
                 painter.circle_filled(dot_pos, 4.0, dot_color.gamma_multiply(0.35));
                 painter.circle_filled(dot_pos, 2.5, dot_color);
 

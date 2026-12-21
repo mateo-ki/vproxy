@@ -34,7 +34,7 @@ pub const DEFAULT_PROFILE_BACKUP_NAME: &str = "VProxy 配置备份";
 pub const DEFAULT_PROFILE_FILE_NAME: &str = "vproxy-profile.yaml";
 
 /// 默认 UI 主题 ID
-pub const DEFAULT_THEME: &str = "theme-champagne";
+pub const DEFAULT_THEME: &str = "theme-apple-blue";
 
 /// SHA-256 校验文件名
 pub const HASH_INDEX_NAME: &str = "sha256.txt";
