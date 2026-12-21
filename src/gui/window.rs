@@ -556,6 +556,11 @@ impl VpnApp {
         self.source_modal_nodes.shrink_to_fit();
         self.proxy_nodes.clear();
         self.proxy_nodes.shrink_to_fit();
+        self.group_drawer_nodes.clear();
+        self.group_drawer_nodes.shrink_to_fit();
+        self.group_drawer_nodes_key = None;
+        self.group_drawer_nodes_loading = false;
+        self.group_drawer_nodes_req_id = self.group_drawer_nodes_req_id.wrapping_add(1);
         self.proxy_view = None;
         self.proxy_nodes_rev = self.proxy_nodes_rev.wrapping_add(1);
     }
@@ -962,6 +967,8 @@ mod tray_cache_release_tests {
         app.nodes.push(node.clone());
         app.source_modal_nodes.push(node.clone());
         app.proxy_nodes.push(node.clone());
+        app.group_drawer_nodes.push(node.clone());
+        app.group_drawer_nodes_key = Some((Some("src-1".into()), "US".into()));
         app.selected_proxy_node_id = Some("node-1".into());
         app.selected_proxy_node_name = Some("Selected-US".into());
         app.selected_proxy_node_snapshot = Some(node);
@@ -972,6 +979,8 @@ mod tray_cache_release_tests {
         assert!(app.nodes.is_empty());
         assert!(app.source_modal_nodes.is_empty());
         assert!(app.proxy_nodes.is_empty());
+        assert!(app.group_drawer_nodes.is_empty());
+        assert!(app.group_drawer_nodes_key.is_none());
         assert!(app.proxy_view.is_none());
         assert_ne!(app.proxy_nodes_rev, rev_before);
         assert_eq!(app.selected_proxy_node_id.as_deref(), Some("node-1"));

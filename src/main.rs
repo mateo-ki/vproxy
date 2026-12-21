@@ -991,8 +991,9 @@ fn main() -> Result<()> {
     }
 
     // Background scheduler: auto-fetch / auto-speedtest
+    let scheduler_handle = Scheduler::new(db.clone(), collector.clone(), speedtester.clone());
     {
-        let scheduler = Scheduler::new(db.clone(), collector.clone(), speedtester.clone());
+        let scheduler = scheduler_handle.clone();
         rt.spawn(async move {
             scheduler.run_loop().await;
         });
@@ -1105,6 +1106,7 @@ fn main() -> Result<()> {
             if let Err(error) = proxy_manager.stop().await {
                 tracing::error!(%error, "restore system proxy on headless exit failed");
             }
+            scheduler_handle.stop();
         });
         return Ok(());
     }
@@ -1317,6 +1319,7 @@ fn main() -> Result<()> {
             gui_res = run_gui(fallback_label, fallback_renderer);
             startup_log(&format!("{fallback_label} run_native result: {gui_res:?}"));
         }
+        scheduler_handle.stop();
         if let Err(error) = gui_res {
             startup_log(&format!("GUI failed permanently: {error}"));
             vproxy::platform::show_error(

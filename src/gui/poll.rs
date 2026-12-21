@@ -27,6 +27,9 @@ impl VpnApp {
         if let Some(node) = self.proxy_nodes.iter_mut().find(|n| n.id == node_id) {
             node.country = Some(code.clone());
         }
+        if let Some(node) = self.group_drawer_nodes.iter_mut().find(|n| n.id == node_id) {
+            node.country = Some(code.clone());
+        }
         if let Some(snap) = self
             .selected_proxy_node_snapshot
             .as_mut()
@@ -231,6 +234,12 @@ impl VpnApp {
                                     }
                                 }
                             }
+                            if let Some(ref sel_source) = self.group_drawer_source {
+                                if !list.iter().any(|s| &s.id == sel_source) {
+                                    self.group_drawer_source = None;
+                                    self.invalidate_group_drawer_nodes();
+                                }
+                            }
                             self.sources = list;
                         }
                         BgMsg::Sources(Err(e)) => self.status = format!("加载订阅源失败: {e}"),
@@ -301,6 +310,18 @@ impl VpnApp {
                             self.proxy_nodes_rev = self.proxy_nodes_rev.wrapping_add(1);
                         }
                         BgMsg::ProxyNodes(Err(e)) => self.status = format!("加载可用节点失败: {e}"),
+                        BgMsg::GroupDrawerNodes { req_id, result } => {
+                            if req_id == self.group_drawer_nodes_req_id {
+                                self.group_drawer_nodes_loading = false;
+                                match result {
+                                    Ok(nodes) => self.group_drawer_nodes = nodes,
+                                    Err(e) => {
+                                        self.group_drawer_nodes.clear();
+                                        self.status = format!("加载策略组筛选节点失败: {e}");
+                                    }
+                                }
+                            }
+                        }
                         BgMsg::AutoAnchorStart { request, result } => {
                             if !self.proxy_manager.request_is_current(request) {
                                 continue;
@@ -558,6 +579,61 @@ impl VpnApp {
                             }
                         }
                         BgMsg::RuleHits(rows) => self.rule_hits_today = rows,
+                        BgMsg::ClipboardRulesImported {
+                            rules,
+                            nodes_parsed,
+                            nodes_stored,
+                            rules_only,
+                        } => {
+                            self.busy = false;
+                            let (rules_added, rules_changed) = if !rules.is_empty() {
+                                let before_rules = self.proxy_config.rules.clone();
+                                let before = before_rules.len();
+                                let mut combined = before_rules.clone();
+                                combined.extend(rules);
+                                self.proxy_config.rules =
+                                    crate::gui::optimize_traffic_rules(&combined);
+                                let added = self.proxy_config.rules.len().saturating_sub(before);
+                                let changed = self.proxy_config.rules != before_rules;
+                                if changed {
+                                    self.save_proxy_config();
+                                }
+                                (added, changed)
+                            } else {
+                                (0, false)
+                            };
+                            if rules_only {
+                                self.status = if rules_added > 0 {
+                                    format!("分流规则导入完成：成功合并追加 {rules_added} 条规则")
+                                } else if rules_changed {
+                                    "分流规则导入完成：已整理并保存规则变更".into()
+                                } else {
+                                    "剪贴板中的规则均已存在于列表中，无需重复添加".into()
+                                };
+                            } else {
+                                match nodes_stored {
+                                    Some(Ok(stored)) => {
+                                        self.reload_nodes();
+                                        self.invalidate_group_drawer_nodes();
+                                        self.status = if rules_added > 0 {
+                                            format!("Clash 配置导入完成：解析 {nodes_parsed} 个节点，入库 {stored} 个，已自动合并 {rules_added} 条自带分流规则")
+                                        } else {
+                                            format!("Clash 配置导入完成：解析 {nodes_parsed} 个节点，入库 {stored} 个")
+                                        };
+                                    }
+                                    Some(Err(err)) => {
+                                        self.status = format!("导入失败: {err}");
+                                    }
+                                    None => {
+                                        self.status = if rules_added > 0 {
+                                            format!("Clash 配置导入完成：未发现新代理节点，已合并 {rules_added} 条分流规则")
+                                        } else {
+                                            "未从剪贴板解析出任何节点或有效规则".into()
+                                        };
+                                    }
+                                }
+                            }
+                        }
                         BgMsg::LocalFileSelectedForSource(path) => {
                             self.form_url = path.clone();
                             if self.form_name.trim().is_empty() {
@@ -602,6 +678,7 @@ impl VpnApp {
                                     ));
                                 self.reload_sources();
                                 self.reload_nodes();
+                                self.invalidate_group_drawer_nodes();
                                 self.reload_settings();
                                 let db = self.db.clone();
                                 let tx = self.tx.clone();
@@ -664,6 +741,7 @@ impl VpnApp {
                             self.status = summary;
                             self.reload_sources();
                             self.reload_nodes();
+                            self.invalidate_group_drawer_nodes();
                             self.reload_stats();
                         }
                         BgMsg::GistDiscoveryDone(Err(e)) => {

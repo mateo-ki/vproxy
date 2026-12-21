@@ -408,6 +408,11 @@ pub struct VpnApp {
     pub(crate) group_drawer_region: String,
     /// 策略组抽屉的订阅源筛选（None = 全部源，Some(source_id) = 只看该源节点）。
     pub(crate) group_drawer_source: Option<String>,
+    /// 策略组抽屉按地区/订阅源直查数据库得到的节点池（避免被全局 200 条延迟截断淹没）。
+    pub(crate) group_drawer_nodes: Vec<NodeSummary>,
+    pub(crate) group_drawer_nodes_key: Option<(Option<String>, String)>,
+    pub(crate) group_drawer_nodes_req_id: u64,
+    pub(crate) group_drawer_nodes_loading: bool,
     /// 各策略组选定的调度方式（组名 → 延迟选优/故障转移/负载均衡/手动指定）。
     pub(crate) group_scheduling: std::collections::HashMap<String, String>,
     /// 未启动代理时在抽屉里记住的调度选择（组名, 成员），进入 Running 后自动应用。
@@ -791,6 +796,10 @@ impl VpnApp {
             group_drawer_filter: String::new(),
             group_drawer_region: "all".into(),
             group_drawer_source: None,
+            group_drawer_nodes: Vec::new(),
+            group_drawer_nodes_key: None,
+            group_drawer_nodes_req_id: 0,
+            group_drawer_nodes_loading: false,
             pending_group_pick: None,
             group_scheduling: std::collections::HashMap::new(),
             gist_pages: 100,
@@ -1329,6 +1338,13 @@ impl VpnApp {
         if self.source_modal_open {
             self.reload_source_modal_nodes();
         }
+        if self.group_drawer.is_some()
+            && (self.group_drawer_source.is_some() || self.group_drawer_region != "all")
+        {
+            self.reload_group_drawer_nodes();
+        } else {
+            self.invalidate_group_drawer_nodes();
+        }
     }
 
     fn reload_fetch_history(&self) {
@@ -1690,6 +1706,48 @@ impl VpnApp {
         });
     }
 
+    pub(crate) fn invalidate_group_drawer_nodes(&mut self) {
+        self.group_drawer_nodes_req_id = self.group_drawer_nodes_req_id.wrapping_add(1);
+        self.group_drawer_nodes_key = None;
+        self.group_drawer_nodes_loading = false;
+        self.group_drawer_nodes.clear();
+    }
+
+    /// 按策略组抽屉当前的「订阅源 / 地区」直查 SQLite（最多 500 条），确保切换指定订阅源与地区时
+    /// 不会被全局前 200 名低延迟节点的截断或跨源去重遮蔽。
+    pub(crate) fn reload_group_drawer_nodes(&mut self) {
+        let source_id = self.group_drawer_source.clone();
+        let region = self.group_drawer_region.clone();
+        if source_id.is_none() && region == "all" {
+            self.invalidate_group_drawer_nodes();
+            return;
+        }
+        self.group_drawer_nodes_req_id = self.group_drawer_nodes_req_id.wrapping_add(1);
+        let req_id = self.group_drawer_nodes_req_id;
+        self.group_drawer_nodes.clear();
+        self.group_drawer_nodes_loading = true;
+        let country_filter = (region != "all").then_some(region);
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = db
+                .list_nodes(
+                    None,
+                    source_id.as_deref(),
+                    None,
+                    None,
+                    country_filter.as_deref(),
+                    1,
+                    500,
+                    Some("latency"),
+                )
+                .await
+                .map(|page| page.items)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(BgMsg::GroupDrawerNodes { req_id, result });
+        });
+    }
+
     pub(crate) fn reload_settings(&mut self) {
         let db = self.db.clone();
         let tx = self.tx.clone();
@@ -1799,101 +1857,125 @@ impl VpnApp {
     }
 
     pub(crate) fn import_clash_from_clipboard(&mut self) {
-        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(text) => text.trim().to_string(),
-            Err(error) => {
-                self.status = format!("读取剪贴板失败: {error}");
-                return;
-            }
-        };
-        if text.is_empty() {
-            self.status = "剪贴板为空".into();
+        if self.busy {
+            self.status = "已有其他任务正在运行，请稍后再试".into();
             return;
         }
-
-        // 1) 提取并自动合并自带的分流规则
-        let rules = crate::parser::extract_subscription_rules(&text);
-        let rules_added = if !rules.is_empty() {
-            let before = self.proxy_config.rules.len();
-            let mut combined = self.proxy_config.rules.clone();
-            combined.extend(rules);
-            self.proxy_config.rules = optimize_traffic_rules(&combined);
-            let added = self.proxy_config.rules.len().saturating_sub(before);
-            if added > 0 {
-                self.save_proxy_config();
-            }
-            added
-        } else {
-            0
-        };
-
-        // 2) 解析并入库节点
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.busy = true;
         self.status = "正在从剪贴板解析 Clash 配置并导入...".into();
         self.rt.spawn(async move {
-            let nodes = crate::parser::parse_subscription(&text, None);
-            let parsed = nodes.len();
-            let res = if parsed == 0 {
-                if rules_added > 0 {
-                    Ok(format!("Clash 配置导入完成：未发现新代理节点，已合并 {rules_added} 条分流规则"))
-                } else {
-                    Err("未从剪贴板解析出任何节点或有效规则".to_string())
+            let text = tokio::task::spawn_blocking(|| {
+                arboard::Clipboard::new().and_then(|mut c| c.get_text())
+            })
+            .await;
+            let text = match text {
+                Ok(Ok(t)) => t.trim().to_string(),
+                Ok(Err(error)) => {
+                    let _ = tx.send(BgMsg::OpDone {
+                        result: Err(format!("读取剪贴板失败: {error}")),
+                        unlock: true,
+                    });
+                    return;
                 }
-            } else {
-                db.import_nodes(&nodes)
-                    .await
-                    .map(|stored| {
-                        if rules_added > 0 {
-                            format!("Clash 配置导入完成：解析 {parsed} 个节点，入库 {stored} 个，已自动合并 {rules_added} 条自带分流规则")
-                        } else {
-                            format!("Clash 配置导入完成：解析 {parsed} 个节点，入库 {stored} 个")
-                        }
-                    })
-                    .map_err(|e| e.to_string())
+                Err(error) => {
+                    let _ = tx.send(BgMsg::OpDone {
+                        result: Err(format!("读取剪贴板任务失败: {error}")),
+                        unlock: true,
+                    });
+                    return;
+                }
             };
-            let _ = tx.send(BgMsg::OpDone {
-                result: res,
-                unlock: true,
+            if text.is_empty() {
+                let _ = tx.send(BgMsg::OpDone {
+                    result: Err("剪贴板为空".to_string()),
+                    unlock: true,
+                });
+                return;
+            }
+            let (rules, nodes) = tokio::task::spawn_blocking(move || {
+                let rules = crate::parser::extract_subscription_rules(&text);
+                let nodes = crate::parser::parse_subscription(&text, None);
+                (rules, nodes)
+            })
+            .await
+            .unwrap_or_default();
+            let nodes_parsed = nodes.len();
+            let nodes_stored = if nodes_parsed == 0 {
+                None
+            } else {
+                Some(db.import_nodes(&nodes).await.map_err(|e| e.to_string()))
+            };
+            let _ = tx.send(BgMsg::ClipboardRulesImported {
+                rules,
+                nodes_parsed,
+                nodes_stored,
+                rules_only: false,
             });
         });
     }
 
     pub(crate) fn import_rules_from_clipboard(&mut self) {
-        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(text) => text.trim().to_string(),
-            Err(error) => {
-                self.status = format!("读取剪贴板失败: {error}");
+        if self.busy {
+            self.status = "已有其他任务正在运行，请稍后再试".into();
+            return;
+        }
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.status = "正在从剪贴板解析分流规则...".into();
+        self.rt.spawn(async move {
+            let text = tokio::task::spawn_blocking(|| {
+                arboard::Clipboard::new().and_then(|mut c| c.get_text())
+            })
+            .await;
+            let text = match text {
+                Ok(Ok(t)) => t.trim().to_string(),
+                Ok(Err(error)) => {
+                    let _ = tx.send(BgMsg::OpDone {
+                        result: Err(format!("读取剪贴板失败: {error}")),
+                        unlock: true,
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let _ = tx.send(BgMsg::OpDone {
+                        result: Err(format!("读取剪贴板任务失败: {error}")),
+                        unlock: true,
+                    });
+                    return;
+                }
+            };
+            if text.is_empty() {
+                let _ = tx.send(BgMsg::OpDone {
+                    result: Err("剪贴板为空".to_string()),
+                    unlock: true,
+                });
                 return;
             }
-        };
-        if text.is_empty() {
-            self.status = "剪贴板为空".into();
-            return;
-        }
-
-        let mut parsed_rules = crate::proxy::rule_io::parse_rules_text(&text).rules;
-        if parsed_rules.is_empty() {
-            parsed_rules = crate::parser::extract_subscription_rules(&text);
-        }
-
-        if parsed_rules.is_empty() {
-            self.status = "未能从剪贴板识别出有效的分流规则".into();
-            return;
-        }
-
-        let before = self.proxy_config.rules.len();
-        let mut combined = self.proxy_config.rules.clone();
-        combined.extend(parsed_rules);
-        self.proxy_config.rules = optimize_traffic_rules(&combined);
-        let added = self.proxy_config.rules.len().saturating_sub(before);
-        if added > 0 {
-            self.save_proxy_config();
-            self.status = format!("分流规则导入完成：成功合并追加 {added} 条规则");
-        } else {
-            self.status = "剪贴板中的规则均已存在于列表中，无需重复添加".into();
-        }
+            let parsed_rules = tokio::task::spawn_blocking(move || {
+                let mut rules = crate::proxy::rule_io::parse_rules_text(&text).rules;
+                if rules.is_empty() {
+                    rules = crate::parser::extract_subscription_rules(&text);
+                }
+                rules
+            })
+            .await
+            .unwrap_or_default();
+            if parsed_rules.is_empty() {
+                let _ = tx.send(BgMsg::OpDone {
+                    result: Err("未能从剪贴板识别出有效的分流规则".to_string()),
+                    unlock: true,
+                });
+                return;
+            }
+            let _ = tx.send(BgMsg::ClipboardRulesImported {
+                rules: parsed_rules,
+                nodes_parsed: 0,
+                nodes_stored: None,
+                rules_only: true,
+            });
+        });
     }
 
     pub(crate) fn import_from_local_yaml_file(
@@ -5520,7 +5602,8 @@ impl VpnApp {
         if self.pending_exit_after_handoff {
             self.pending_exit_after_handoff = false;
             self.force_quit = true;
-            self.tray.shutdown();
+            self.tray
+                .shutdown_and_wait(std::time::Duration::from_millis(500));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return false;
         }
@@ -5645,12 +5728,14 @@ impl VpnApp {
         ctx.request_repaint_after(heartbeat);
 
         if self.close_after_elevation {
-            // 提权实例已经接管，这个普通权限实例必须真的退掉，否则本机留下两个实例 =
-            // 两个托盘图标、两个都自认为拥有系统代理。
-            crate::startup_log("close_after_elevation -> shutting down tray and exiting parent process immediately");
-            self.tray.shutdown();
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            std::process::exit(0);
+            // 提权实例已经接管，走正常关闭路径释放托盘和资源，避免跳过 Drop。
+            crate::startup_log("close_after_elevation -> shutting down tray and closing window");
+            self.close_after_elevation = false;
+            self.force_quit = true;
+            self.tray
+                .shutdown_and_wait(std::time::Duration::from_millis(500));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return false;
         }
 
         if let Some(url) = self.pending_open_url.take() {
@@ -6004,6 +6089,8 @@ impl eframe::App for VpnApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray
+            .shutdown_and_wait(std::time::Duration::from_millis(500));
         self.proxy_maintenance_task.take();
         let _rt_guard = self.rt.enter();
         // 退出路径必须同步完成（runtime 马上要关），但要加超时上限：

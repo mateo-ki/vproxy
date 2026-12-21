@@ -119,7 +119,7 @@ impl TaskTracker {
             elapsed_ms: 0,
             sources: Vec::new(),
         };
-        let mut tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tasks.insert(
             0,
             TaskState {
@@ -128,7 +128,14 @@ impl TaskTracker {
                 sources: states,
             },
         );
-        tasks.truncate(MAX_TASK_HISTORY);
+        // 仅淘汰已结束的历史任务，绝不把仍在运行中的任务挤掉。
+        while tasks.len() > MAX_TASK_HISTORY {
+            if let Some(pos) = tasks.iter().rposition(|t| t.snapshot.finished_at.is_some()) {
+                tasks.remove(pos);
+            } else {
+                break;
+            }
+        }
         id
     }
 
@@ -180,7 +187,7 @@ impl TaskTracker {
     }
 
     pub fn snapshots(&self, limit: usize) -> Vec<TaskSnapshot> {
-        let tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tasks
             .iter()
             .take(limit.clamp(1, MAX_TASK_HISTORY))
@@ -189,7 +196,7 @@ impl TaskTracker {
     }
 
     pub fn is_source_active(&self, source_id: &str) -> bool {
-        let tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tasks.iter().any(|task| {
             task.sources.get(source_id).is_some_and(|source| {
                 !matches!(
@@ -201,14 +208,14 @@ impl TaskTracker {
     }
 
     pub fn has_active_fetch(&self) -> bool {
-        let tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         tasks.iter().any(|task| {
             task.snapshot.kind == TaskKind::Fetch && task.snapshot.finished_at.is_none()
         })
     }
 
     fn update(&self, task_id: &str, source_id: &str, update: impl FnOnce(&mut SourceTaskSnapshot)) {
-        let mut tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.iter_mut().find(|task| task.snapshot.id == task_id) {
             if let Some(source) = task.sources.get_mut(source_id) {
                 update(&mut source.snapshot);
@@ -218,7 +225,7 @@ impl TaskTracker {
     }
 
     fn finish_source(&self, task_id: &str, source_id: &str, ok: bool, text: String) {
-        let mut tasks = self.inner.lock().expect("task tracker lock poisoned");
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(task) = tasks.iter_mut().find(|task| task.snapshot.id == task_id) else {
             return;
         };
@@ -322,6 +329,21 @@ mod tests {
         tracker.fail(&id, "a", "broken");
 
         assert!(!tracker.is_source_active("a"));
+        assert!(!tracker.has_active_fetch());
+    }
+
+    #[test]
+    fn history_trim_never_evicts_running_tasks() {
+        let tracker = TaskTracker::default();
+        let active_id = tracker.start(TaskKind::Fetch, [("active".into(), "Active".into())]);
+        for i in 0..(MAX_TASK_HISTORY + 5) {
+            let sid = format!("s-{i}");
+            let tid = tracker.start(TaskKind::Fetch, [(sid.clone(), sid.clone())]);
+            tracker.complete(&tid, &sid, "done");
+        }
+        assert!(tracker.has_active_fetch(), "活跃拉取不能被历史截断淘汰");
+        assert!(tracker.is_source_active("active"));
+        tracker.complete(&active_id, "active", "done");
         assert!(!tracker.has_active_fetch());
     }
 }

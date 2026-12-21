@@ -497,6 +497,10 @@ pub enum BgMsg {
     NodeGroups(Result<Vec<NodeGroupSummary>, String>),
     ProxyNodeGroups(Result<Vec<NodeGroupSummary>, String>),
     ProxyNodes(Result<Vec<NodeSummary>, String>),
+    GroupDrawerNodes {
+        req_id: u64,
+        result: Result<Vec<NodeSummary>, String>,
+    },
     /// 防火墙允许规则的写入结果（启动时自动、或弹框里手动点「现在加入」）。
     FirewallApplied(Result<String, String>),
     /// 自动选路模式下替用户挑一个锚点节点（id, name）：左键点卡片不再选节点，
@@ -553,6 +557,13 @@ pub enum BgMsg {
     ProxyDrift(crate::system_proxy::Drift),
     /// 今天的规则命中聚合。
     RuleHits(Vec<crate::db::telemetry::RuleHitRow>),
+    /// 后台剪贴板解析完成：返回待合并的分流规则与节点导入结果文案。
+    ClipboardRulesImported {
+        rules: Vec<crate::proxy::TrafficRule>,
+        nodes_parsed: usize,
+        nodes_stored: Option<Result<usize, String>>,
+        rules_only: bool,
+    },
     /// 所有源最近的拉取历史（一次全取，界面自己按 source_id 分桶）。
     FetchHistory(Vec<(String, crate::db::telemetry::FetchHistoryRow)>),
     /// 本地文件选择回调：新建/编辑订阅源中选取本地文件路径。

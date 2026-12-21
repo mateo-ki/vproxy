@@ -319,6 +319,10 @@ impl VpnApp {
             self.proxy_config.selected_node_name = None;
             self.proxy_config.selected_node_snapshot = None;
         }
+        if self.group_drawer_source.as_deref() == Some(id.as_str()) {
+            self.group_drawer_source = None;
+            self.invalidate_group_drawer_nodes();
+        }
         let db = self.db.clone();
         let tx = self.tx.clone();
         let manager = self.proxy_manager.clone();

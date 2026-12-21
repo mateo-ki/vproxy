@@ -1,4 +1,5 @@
-use anyhow::{anyhow, Result};
+#[allow(unused_imports)]
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::sync::Arc;
@@ -206,7 +207,7 @@ impl SystemProxyControl for PlatformSystemProxy {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| s.starts_with('['));
+            .filter(|s| s.starts_with('[') || s.starts_with("@as "));
 
         Ok(SystemProxySnapshot {
             enabled,
@@ -233,42 +234,46 @@ impl SystemProxyControl for PlatformSystemProxy {
         let host_arg = format!("'{host}'");
         let port_arg = port.to_string();
 
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.http", "host", &host_arg])
-            .output();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.http", "port", &port_arg])
-            .output();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.https", "host", &host_arg])
-            .output();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.https", "port", &port_arg])
-            .output();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.socks", "host", &host_arg])
-            .output();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy.socks", "port", &port_arg])
-            .output();
+        let run_gsettings = |args: &[&str]| -> Result<()> {
+            let output = Command::new("gsettings")
+                .args(args)
+                .output()
+                .with_context(|| format!("调用 gsettings {:?} 失败", args))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(anyhow!(
+                    "gsettings {:?} 返回失败（退出码 {:?}）{}",
+                    args,
+                    output.status.code(),
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    }
+                ));
+            }
+            Ok(())
+        };
+
+        run_gsettings(&["set", "org.gnome.system.proxy.http", "host", &host_arg])?;
+        run_gsettings(&["set", "org.gnome.system.proxy.http", "port", &port_arg])?;
+        run_gsettings(&["set", "org.gnome.system.proxy.https", "host", &host_arg])?;
+        run_gsettings(&["set", "org.gnome.system.proxy.https", "port", &port_arg])?;
+        run_gsettings(&["set", "org.gnome.system.proxy.socks", "host", &host_arg])?;
+        run_gsettings(&["set", "org.gnome.system.proxy.socks", "port", &port_arg])?;
         if !bypass.is_empty() {
             let quoted: Vec<String> = bypass
                 .iter()
-                .map(|item| format!("'{}'", item.replace('\'', "")))
+                .map(|item| {
+                    let escaped = item.replace('\\', "\\\\").replace('\'', "\\'");
+                    format!("'{escaped}'")
+                })
                 .collect();
             let list_arg = format!("[{}]", quoted.join(", "));
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "ignore-hosts", &list_arg])
-                .output();
+            run_gsettings(&["set", "org.gnome.system.proxy", "ignore-hosts", &list_arg])?;
         }
 
-        let status = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy", "mode", "'manual'"])
-            .status()?;
-
-        if !status.success() {
-            return Err(anyhow!("执行 gsettings 设置系统代理失败"));
-        }
+        run_gsettings(&["set", "org.gnome.system.proxy", "mode", "'manual'"])?;
 
         tracing::info!(host = %host, port = port, "已成功通过 GSettings 启用 Linux 桌面系统代理");
         Ok(())
@@ -286,7 +291,8 @@ impl SystemProxyControl for PlatformSystemProxy {
         let mode_arg = format!("'{original_mode}'");
 
         if let Some(ref original_ignore) = snapshot.override_list {
-            if original_ignore.trim_start().starts_with('[') {
+            let trimmed = original_ignore.trim_start();
+            if trimmed.starts_with('[') || trimmed.starts_with("@as ") {
                 let _ = Command::new("gsettings")
                     .args([
                         "set",

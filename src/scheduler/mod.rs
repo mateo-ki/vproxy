@@ -14,6 +14,28 @@ const SPARSE_VERIFIED_FLOOR: i64 = 20;
 const REFILL_COOLDOWN_MIN: i64 = 30;
 /// 自动补测的并发上限：这是后台活，不许把用户的带宽抢走（手动测速仍按设置里那个数）。
 const REFILL_CONCURRENCY: u32 = 8;
+/// 自动拉取失败后的基础退避与上限（指数退避，防止断网时每 30s 连续轰炸订阅源）。
+const FETCH_FAILURE_BACKOFF_BASE_SECS: u64 = 30;
+const FETCH_FAILURE_BACKOFF_MAX_SECS: u64 = 3600;
+
+fn failure_backoff(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    let shift = failures.saturating_sub(1).min(10);
+    let secs = FETCH_FAILURE_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(FETCH_FAILURE_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
+}
+
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// 该不该补一轮全量测速。四个条件都成立才跑：开关开着、库里真的有节点可测、
 /// 测通数低于地板、距上次自动测速（或从来没测过）够久。
@@ -56,30 +78,61 @@ pub struct Scheduler {
     collector: Collector,
     speedtester: SpeedTester,
     running: Arc<AtomicBool>,
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Scheduler {
     pub fn new(db: Database, collector: Collector, speedtester: SpeedTester) -> Self {
+        let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             db,
             collector,
             speedtester,
             running: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(shutdown),
         }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.shutdown.send(true);
     }
 
     pub async fn run_loop(self) {
         // Check every 30s whether it's time to run.
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut shutdown_rx = self.shutdown.subscribe();
+        if *shutdown_rx.borrow() {
+            return;
+        }
         // Skip immediate first tick fire.
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = shutdown_rx.changed() => return,
+        }
+
+        let mut consecutive_fetch_failures: u32 = 0;
+        let mut next_fetch_retry_at: Option<tokio::time::Instant> = None;
 
         loop {
-            ticker.tick().await;
-            if self.running.load(Ordering::Relaxed) {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown_rx.changed() => break,
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if self
+                .running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 continue;
             }
+            let _running_guard = RunningGuard(self.running.clone());
 
             let settings = match self.db.get_settings().await {
                 Ok(s) => s,
@@ -97,7 +150,6 @@ impl Scheduler {
                 let counts = self.db.node_verification_counts().await;
                 match counts {
                     Ok((total, verified)) if refill_needed(&settings, total, verified, now) => {
-                        self.running.store(true, Ordering::Relaxed);
                         info!(
                             verified,
                             total,
@@ -120,13 +172,8 @@ impl Scheduler {
                             }
                             Err(e) => warn!(error = %e, "scheduler: 自动补测失败"),
                         }
-                        // 成败都要记这个时间戳。2026-10-08 实测：环境坏掉的时候这一条
-                        // 每次都返回 Err（测速内核起不来），时间戳一直是 NULL，
-                        // `refill_needed` 就永远成立 —— 于是每 30 秒无条件重跑一轮全量
-                        // 测速，跑几个小时：分片库的 -shm 每隔半分钟被整批重建，线程数
-                        // 从 31 涨到 63 停不下来。冷却是给失败用的，不是只给成功用的。
+                        // 成败都要记这个时间戳：失败同样进入冷却窗口，避免异常环境下每 30 秒死循环重建分片。
                         let _ = self.db.touch_auto_speedtest().await;
-                        self.running.store(false, Ordering::Relaxed);
                     }
                     Ok(_) => {}
                     Err(e) => warn!(error = %e, "scheduler: 数不出一共有多少节点"),
@@ -135,6 +182,12 @@ impl Scheduler {
 
             if !settings.auto_fetch_enabled {
                 continue;
+            }
+
+            if let Some(retry_at) = next_fetch_retry_at {
+                if tokio::time::Instant::now() < retry_at {
+                    continue;
+                }
             }
 
             let interval_secs = (settings.auto_fetch_interval_min.max(5) as u64) * 60;
@@ -154,7 +207,6 @@ impl Scheduler {
                 continue;
             }
 
-            self.running.store(true, Ordering::Relaxed);
             info!(
                 interval_min = settings.auto_fetch_interval_min,
                 "scheduler: auto-fetch starting"
@@ -171,6 +223,14 @@ impl Scheduler {
                         "scheduler: auto-fetch done"
                     );
                     let _ = self.db.touch_auto_fetch().await;
+                    if !results.is_empty() && ok == 0 {
+                        consecutive_fetch_failures = consecutive_fetch_failures.saturating_add(1);
+                        let backoff = failure_backoff(consecutive_fetch_failures);
+                        next_fetch_retry_at = Some(tokio::time::Instant::now() + backoff);
+                    } else {
+                        consecutive_fetch_failures = 0;
+                        next_fetch_retry_at = None;
+                    }
 
                     if settings.auto_speedtest_enabled && nodes > 0 {
                         info!("scheduler: auto-speedtest starting");
@@ -200,16 +260,20 @@ impl Scheduler {
                                     avg_dl = ?sum.avg_download_kbps,
                                     "scheduler: auto-speedtest done"
                                 );
-                                let _ = self.db.touch_auto_speedtest().await;
                             }
                             Err(e) => warn!(error = %e, "scheduler: auto-speedtest failed"),
                         }
+                        let _ = self.db.touch_auto_speedtest().await;
                     }
                 }
-                Err(e) => warn!(error = %e, "scheduler: auto-fetch failed"),
+                Err(e) => {
+                    warn!(error = %e, "scheduler: auto-fetch failed");
+                    consecutive_fetch_failures = consecutive_fetch_failures.saturating_add(1);
+                    let backoff = failure_backoff(consecutive_fetch_failures);
+                    next_fetch_retry_at = Some(tokio::time::Instant::now() + backoff);
+                    let _ = self.db.touch_auto_fetch().await;
+                }
             }
-
-            self.running.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -294,5 +358,23 @@ mod refill_tests {
         );
         assert_eq!(opts.timeout_ms, 2500, "超时仍跟随他的设置");
         assert_eq!(opts.reuse_verified_minutes, 30, "刚测通的不该再测一遍");
+    }
+
+    #[test]
+    fn failure_backoff_scales_exponentially_and_running_guard_resets() {
+        assert_eq!(failure_backoff(0), Duration::ZERO);
+        assert_eq!(failure_backoff(1), Duration::from_secs(30));
+        assert_eq!(failure_backoff(2), Duration::from_secs(60));
+        assert_eq!(
+            failure_backoff(10),
+            Duration::from_secs(FETCH_FAILURE_BACKOFF_MAX_SECS)
+        );
+
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = RunningGuard(flag.clone());
+            assert!(flag.load(Ordering::Acquire));
+        }
+        assert!(!flag.load(Ordering::Acquire));
     }
 }

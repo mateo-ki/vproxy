@@ -283,7 +283,7 @@ fn dash_switch(ui: &mut Ui, on: bool) -> egui::Response {
     let center = egui::pos2(knob_x, rect.center().y);
     ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
     ui.painter().circle_filled(center, knob_r, knob_col);
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 紧凑型 iOS 风格开关（38x16，加长轨道，高度紧凑），与系统代理开关同款外观。
@@ -337,11 +337,12 @@ fn dash_bottom_proxy_item(
     icon_color: Color32,
     title: &str,
     sub: &str,
+    hover_tip: &str,
     icon_tooltip: Option<&str>,
     right_reserve: f32,
     widget: impl FnOnce(&mut Ui),
 ) -> Option<egui::Response> {
-    let mut icon_clicked_resp = None;
+    let mut drawer_trigger_resp: Option<egui::Response> = None;
     let can_open_drawer = icon_tooltip.is_some();
     // 画框式精确外框：外框宽严格 = w + 28（内容不再撑宽卡片）
     let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(w + 28.0, h + 20.0));
@@ -360,6 +361,10 @@ fn dash_bottom_proxy_item(
             let icon_size = if w >= 148.0 { 32.0 } else { 26.0 };
             let icon_gap = if w >= 148.0 { 8.0 } else { 6.0 };
             let icon_pad = if w >= 148.0 { 8.0 } else { 6.5 };
+            let combined_tip = match icon_tooltip {
+                Some(tip) => format!("{hover_tip}\n{tip}"),
+                None => hover_tip.to_string(),
+            };
             if show_icon {
                 let sense = if can_open_drawer {
                     Sense::click()
@@ -379,10 +384,10 @@ fn dash_bottom_proxy_item(
                 ui.painter()
                     .rect_filled(icon_rect, CornerRadius::same(8), icon_bg);
                 draw_icon(ui.painter(), icon_rect.shrink(icon_pad), icon, icon_color);
-                if let Some(tip) = icon_tooltip {
+                if can_open_drawer {
                     let icon_resp = icon_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tip);
+                        .on_hover_text(combined_tip.clone());
                     if is_hovered {
                         ui.painter().rect_stroke(
                             icon_rect,
@@ -391,7 +396,9 @@ fn dash_bottom_proxy_item(
                             egui::StrokeKind::Inside,
                         );
                     }
-                    icon_clicked_resp = Some(icon_resp);
+                    drawer_trigger_resp = Some(icon_resp);
+                } else {
+                    icon_resp.on_hover_text(hover_tip);
                 }
                 ui.add_space(icon_gap);
             }
@@ -399,12 +406,16 @@ fn dash_bottom_proxy_item(
             // 文字列（宽度严格扣减右侧控件预留与间隙，并加裁剪框防重叠）
             let painter = ui.painter().clone();
             let text_w = if show_icon {
-                (w - icon_size - icon_gap - right_reserve).max(8.0)
+                (w - icon_size - icon_gap - right_reserve).max(0.0)
             } else {
-                (w - right_reserve).max(8.0)
+                (w - right_reserve).max(0.0)
             };
-            let (text_rect, text_resp) =
-                ui.allocate_exact_size(Vec2::new(text_w, h), Sense::hover());
+            let text_sense = if !show_icon && can_open_drawer {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (text_rect, text_resp) = ui.allocate_exact_size(Vec2::new(text_w, h), text_sense);
             let title_size = if !show_icon {
                 10.5
             } else if text_w < 64.0 {
@@ -435,8 +446,24 @@ fn dash_bottom_proxy_item(
                 sub_galley,
                 theme::muted(),
             );
-            if is_truncated {
-                text_resp.on_hover_text(format!("{title}\n{sub}"));
+            let base_text_tip = if !show_icon && can_open_drawer {
+                combined_tip
+            } else {
+                hover_tip.to_string()
+            };
+            let tip_text = if is_truncated {
+                format!("{title} · {sub}\n{base_text_tip}")
+            } else {
+                base_text_tip
+            };
+            let text_resp = if !show_icon && can_open_drawer {
+                text_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                text_resp
+            };
+            let text_resp = text_resp.on_hover_text(tip_text);
+            if !show_icon && can_open_drawer {
+                drawer_trigger_resp = Some(text_resp);
             }
 
             // 右侧操作小部件（开关或状态圆点，统一留 6px 右边距）
@@ -447,7 +474,7 @@ fn dash_bottom_proxy_item(
         });
     });
 
-    icon_clicked_resp
+    drawer_trigger_resp
 }
 
 fn mirrored_sample_y(rect: Rect, v: f32, is_top: bool, denom: f32) -> f32 {
@@ -1411,6 +1438,8 @@ impl VpnApp {
                             ("SG", "新加坡"),
                             ("TW", "台湾"),
                             ("KR", "韩国"),
+                            ("GB", "英国"),
+                            ("DE", "德国"),
                             ("OTHER", "其它"),
                         ];
                         for (code, label) in regions {
@@ -1443,30 +1472,64 @@ impl VpnApp {
                         }
                     });
                     ui.add_space(4.0);
+                    let need_drawer_query =
+                        self.group_drawer_source.is_some() || self.group_drawer_region != "all";
+                    if need_drawer_query {
+                        let wanted_key = (
+                            self.group_drawer_source.clone(),
+                            self.group_drawer_region.clone(),
+                        );
+                        if self.group_drawer_nodes_key.as_ref() != Some(&wanted_key) {
+                            self.group_drawer_nodes_key = Some(wanted_key);
+                            self.reload_group_drawer_nodes();
+                        }
+                    } else if !self.group_drawer_nodes.is_empty()
+                        || self.group_drawer_nodes_key.is_some()
+                        || self.group_drawer_nodes_loading
+                    {
+                        self.invalidate_group_drawer_nodes();
+                    }
+
+                    let source_matches = |n: &crate::models::NodeSummary| -> bool {
+                        match &self.group_drawer_source {
+                            Some(sid) => n.source_id.as_deref() == Some(sid.as_str()),
+                            None => true,
+                        }
+                    };
                     let candidate_pool: Vec<crate::models::NodeSummary> = {
                         let mut list = Vec::new();
                         let mut seen_ids = std::collections::HashSet::new();
                         let mut names = std::collections::HashSet::new();
-                        let source_iter: &[crate::models::NodeSummary] =
-                            if self.proxy_nodes.is_empty() {
-                                &self.nodes
-                            } else {
-                                &self.proxy_nodes
-                            };
-                        for n in source_iter {
-                            if seen_ids.insert(n.id.clone()) {
-                                names.insert(n.name.clone());
-                                list.push(n.clone());
-                            }
-                        }
-                        if !self.proxy_nodes.is_empty() {
-                            for n in &self.nodes {
-                                if seen_ids.insert(n.id.clone())
-                                    && !names.contains(&n.name)
-                                    && group.members.iter().any(|m| m == &n.name)
-                                {
+                        if need_drawer_query {
+                            // 指定了订阅源或地区时，以直查数据库的独立结果为准（不与全局 200 条混叠膨胀计数）
+                            for n in &self.group_drawer_nodes {
+                                if source_matches(n) && seen_ids.insert(n.id.clone()) {
                                     names.insert(n.name.clone());
                                     list.push(n.clone());
+                                }
+                            }
+                        } else {
+                            let source_iter: &[crate::models::NodeSummary] =
+                                if self.proxy_nodes.is_empty() {
+                                    &self.nodes
+                                } else {
+                                    &self.proxy_nodes
+                                };
+                            for n in source_iter {
+                                if seen_ids.insert(n.id.clone()) {
+                                    names.insert(n.name.clone());
+                                    list.push(n.clone());
+                                }
+                            }
+                            if !self.proxy_nodes.is_empty() {
+                                for n in &self.nodes {
+                                    if seen_ids.insert(n.id.clone())
+                                        && !names.contains(&n.name)
+                                        && group.members.iter().any(|m| m == &n.name)
+                                    {
+                                        names.insert(n.name.clone());
+                                        list.push(n.clone());
+                                    }
                                 }
                             }
                         }
@@ -1476,15 +1539,16 @@ impl VpnApp {
                     let mut group_nodes: Vec<crate::models::NodeSummary> = candidate_pool
                         .iter()
                         .filter(|n| node_matches_group(n, &group.name, &self.kernel_groups))
-                        // 订阅源筛选（None = 全部源）
-                        .filter(|n| match &self.group_drawer_source {
-                            Some(source_id) => n.source_id.as_deref() == Some(source_id.as_str()),
-                            None => true,
-                        })
+                        .filter(|n| source_matches(n))
                         .cloned()
                         .collect();
 
-                    if group_nodes.is_empty() && (super::groups::is_universal_proxy_group(&group.name) || group.members.is_empty()) {
+                    if group_nodes.is_empty()
+                        && self.group_drawer_source.is_none()
+                        && self.group_drawer_region == "all"
+                        && (super::groups::is_universal_proxy_group(&group.name)
+                            || group.members.is_empty())
+                    {
                         group_nodes = candidate_pool.clone();
                     }
 
@@ -1494,6 +1558,23 @@ impl VpnApp {
                         });
                     }
                     let total_group_count = group_nodes.len();
+
+                    let filter = self.group_drawer_filter.trim().to_lowercase();
+                    let region_key = self.group_drawer_region.clone();
+                    let nodes: Vec<crate::models::NodeSummary> = group_nodes
+                        .into_iter()
+                        .filter(|n| {
+                            let country = super::groups::group_drawer_country_of(n);
+                            let region_hit =
+                                super::groups::group_drawer_region_hit(&country, &region_key);
+                            let name_hit =
+                                filter.is_empty() || n.name.to_lowercase().contains(&filter);
+                            region_hit && name_hit
+                        })
+                        .collect();
+                    let filtered_ids: Vec<String> =
+                        nodes.iter().map(|n| n.id.clone()).collect();
+                    let match_count = nodes.len();
 
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
@@ -1531,24 +1612,9 @@ impl VpnApp {
                                 .hint_text("筛选节点")
                                 .desired_width(theme::INPUT_W_SM),
                         );
-                        let filter = self.group_drawer_filter.trim().to_lowercase();
-                        let region_key = &self.group_drawer_region;
                         let count_text = if filter.is_empty() && region_key == "all" {
                             format!("{total_group_count} 个节点")
                         } else {
-                            let match_count = group_nodes
-                                .iter()
-                                .filter(|n| {
-                                    let country = super::groups::group_drawer_country_of(n);
-                                    let region_hit = super::groups::group_drawer_region_hit(
-                                        &country,
-                                        region_key,
-                                    );
-                                    let name_hit = filter.is_empty()
-                                        || n.name.to_lowercase().contains(&filter);
-                                    region_hit && name_hit
-                                })
-                                .count();
                             format!("{match_count}/{total_group_count} 个节点")
                         };
                         ui.label(
@@ -1557,20 +1623,6 @@ impl VpnApp {
                                 .color(theme::muted()),
                         );
                         // 测试当前筛选命中的节点（复用测速管线，进度与取消共用主界面）
-                        let filtered_ids: Vec<String> = group_nodes
-                            .iter()
-                            .filter(|n| {
-                                let country = super::groups::group_drawer_country_of(n);
-                                let region_hit = super::groups::group_drawer_region_hit(
-                                    &country,
-                                    region_key,
-                                );
-                                let name_hit = filter.is_empty()
-                                    || n.name.to_lowercase().contains(&filter);
-                                region_hit && name_hit
-                            })
-                            .map(|n| n.id.clone())
-                            .collect();
                         let test_count = filtered_ids.len();
                         let can_test = !self.speedtest_busy && test_count > 0;
                         let test_btn = egui::Button::new(
@@ -1617,25 +1669,12 @@ impl VpnApp {
                         .max_height(avail_scroll_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let filter = self.group_drawer_filter.trim().to_lowercase();
-                            let region_key = self.group_drawer_region.clone();
-                            let nodes: Vec<crate::models::NodeSummary> = group_nodes
-                                .into_iter()
-                                .filter(|n| {
-                                    let country = super::groups::group_drawer_country_of(n);
-                                    let region_hit = super::groups::group_drawer_region_hit(
-                                        &country,
-                                        &region_key,
-                                    );
-                                    let name_hit = filter.is_empty()
-                                        || n.name.to_lowercase().contains(&filter);
-                                    region_hit && name_hit
-                                })
-                                .collect();
                             if nodes.is_empty() {
                                 ui.horizontal(|ui| {
                                     ui.add_space(16.0);
-                                    let empty_tip = if total_group_count == 0 {
+                                    let empty_tip = if self.group_drawer_nodes_loading {
+                                        "正在加载筛选节点..."
+                                    } else if total_group_count == 0 {
                                         "当前策略组暂无匹配节点，请在订阅源拉取节点或检查分流配置"
                                     } else {
                                         "没有匹配筛选条件的节点"
@@ -3168,6 +3207,7 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
+                        "为命令行终端设置代理环境变量（并同步 Git 代理），让 git、curl、pip 等命令也能走代理。",
                         None,
                         52.0,
                         |ui| {
@@ -3207,7 +3247,8 @@ impl VpnApp {
                         icon_col,
                         title,
                         &port_sub,
-                        Some("点击打开活动节点列表（独立端口映射）"),
+                        "提供本地混合代理端口（HTTP/SOCKS5），也可在图标入口配置多端口独立转发。",
+                        Some("点击打开多端口映射配置，将指定本地端口固定转发到特定节点"),
                         24.0,
                         |ui| {
                             let (rect, _) =
@@ -3236,6 +3277,7 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
+                        "开启后，同一 Wi-Fi / 局域网下的手机、平板、电视等设备可借这台电脑走代理；公共网络请勿开启。",
                         None,
                         52.0,
                         |ui| {
@@ -3249,6 +3291,11 @@ impl VpnApp {
                 }
                 ProxyItemKind::System => {
                     let sys_sub = format!("{}:{}", sub, self.proxy_status.mixed_port);
+                    let sys_tip = if sys_supported {
+                        "开启后，浏览器等支持系统代理的软件会自动走代理；不支持系统代理的软件不受影响。"
+                    } else {
+                        "当前环境不支持全局系统代理自动配置，可改用本地混合端口或开启 TUN 模式。"
+                    };
                     let card_resp = dash_bottom_proxy_item(
                         ui,
                         item_w,
@@ -3257,6 +3304,7 @@ impl VpnApp {
                         icon_col,
                         title,
                         &sys_sub,
+                        sys_tip,
                         Some("点击打开网络设置抽屉（DNS 协议与 TUN 虚拟网卡配置）"),
                         52.0,
                         |ui| {
@@ -3301,6 +3349,7 @@ impl VpnApp {
                         icon_col,
                         title,
                         sub,
+                        "虚拟一张网卡接管全电脑流量，游戏和不支持系统代理的软件也能走代理；需要管理员权限。",
                         Some("点击打开网络设置抽屉（DNS 协议与 TUN 虚拟网卡配置）"),
                         52.0,
                         |ui| {
@@ -5101,5 +5150,144 @@ mod top_traffic_card_tests {
             "非通用自动调度组应诚实提示不可手动指定: {}",
             app.status
         );
+    }
+
+    #[test]
+    fn group_drawer_shows_source_us_nodes_even_when_proxy_nodes_only_has_other_sources() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let now = chrono::Utc::now();
+        let make =
+            |id: &str, source_id: &str, name: &str, country: &str| crate::models::NodeSummary {
+                id: id.into(),
+                source_id: Some(source_id.into()),
+                protocol: "vless".into(),
+                name: name.into(),
+                server: "1.1.1.1".into(),
+                port: 443,
+                country: Some(country.into()),
+                latency_ms: Some(90),
+                latency_ok: Some(true),
+                download_kbps: None,
+                latency_kernel: None,
+                latency_test_kind: None,
+                latency_tested_at: None,
+                updated_at: now,
+            };
+        app.sources = vec![
+            crate::models::Source::scratch("src-other", "other-sub", ""),
+            crate::models::Source::scratch("src-loukas", "loukas.ccwu.cc", ""),
+        ];
+        // 全局前 200 延迟池只有其它订阅源的 HK 节点，不含 loukas.ccwu.cc 的美国节点
+        app.proxy_nodes = vec![make("hk-other", "src-other", "HK-Other-01", "HK")];
+        let us_loukas = make("us-loukas", "src-loukas", "Loukas-US-LAX-01", "US");
+        app.group_drawer = Some("PROXY".into());
+        app.group_drawer_region = "US".into();
+        app.group_drawer_source = Some("src-loukas".into());
+        app.group_drawer_nodes_key = Some((Some("src-loukas".into()), "US".into()));
+        app.group_drawer_nodes = vec![us_loukas];
+        app.group_scheduling
+            .insert("PROXY".into(), "手动指定".into());
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut drawn_text = String::new();
+        fn collect_shape_text(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        collect_shape_text(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // egui Area 在首帧布局后次帧完整绘制，跑两帧后读取 FullOutput.shapes
+        for _ in 0..2 {
+            let out = crate::gui::run_test_ui(&ctx, input.clone(), |ui| {
+                app.render_group_drawer(ui.ctx());
+            });
+            drawn_text.clear();
+            for clipped in &out.shapes {
+                collect_shape_text(&clipped.shape, &mut drawn_text);
+            }
+        }
+
+        assert!(
+            drawn_text.contains("Loukas-US-LAX-01"),
+            "指定订阅源+美国筛选时应显示直查到的美国节点: {drawn_text}"
+        );
+        assert!(
+            !drawn_text.contains("HK-Other-01"),
+            "不应回退混入其它订阅源节点: {drawn_text}"
+        );
+    }
+
+    #[test]
+    fn group_drawer_nodes_ignores_stale_req_id_and_narrow_bottom_item_remains_clickable() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.rx = rx;
+        app.last_service_check = std::time::Instant::now();
+        app.last_lan_ip_check = std::time::Instant::now();
+        app.group_drawer_nodes_req_id = 5;
+        app.group_drawer_nodes_loading = true;
+
+        let stale_node = crate::models::NodeSummary {
+            id: "stale-id".into(),
+            source_id: Some("src-1".into()),
+            protocol: "vless".into(),
+            name: "Stale-Node".into(),
+            server: "1.1.1.1".into(),
+            port: 443,
+            country: Some("US".into()),
+            latency_ms: Some(100),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: chrono::Utc::now(),
+        };
+        app.tx
+            .send(crate::gui::types::BgMsg::GroupDrawerNodes {
+                req_id: 4,
+                result: Ok(vec![stale_node]),
+            })
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.poll_bg(&ctx);
+        assert!(app.group_drawer_nodes.is_empty());
+        assert!(app.group_drawer_nodes_loading);
+
+        // 验证窄卡片（w < 110.0 隐藏图标时）文字区仍返回可点击句柄，抽屉入口不丢失
+        let mut has_trigger = false;
+        let _ = crate::gui::run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            let resp = super::dash_bottom_proxy_item(
+                ui,
+                92.0,
+                46.0,
+                crate::gui::icons::Icon::Globe,
+                theme::accent(),
+                "端口代理",
+                "混合端口 · 9980",
+                "白话说明",
+                Some("点击打开"),
+                24.0,
+                |_ui| {},
+            );
+            has_trigger = resp.is_some();
+        });
+        assert!(has_trigger, "极窄窗口隐藏图标时仍应保留抽屉点击入口");
     }
 }

@@ -114,6 +114,22 @@ impl TrayHandle {
         let _ = self.update_tx.send(TrayUpdate::Shutdown);
     }
 
+    pub fn shutdown_and_wait(&mut self, timeout: std::time::Duration) {
+        let _ = self.update_tx.send(TrayUpdate::Shutdown);
+        #[cfg(windows)]
+        if let Some(handle) = self._thread.take() {
+            let deadline = std::time::Instant::now() + timeout;
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = timeout;
+    }
+
     pub fn is_supported() -> bool {
         #[cfg(windows)]
         {
