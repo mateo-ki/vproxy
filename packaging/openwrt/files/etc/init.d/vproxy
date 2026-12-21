@@ -18,23 +18,37 @@ start_service() {
     config_get_bool enabled "main" "enabled" 1
     [ "$enabled" -eq 1 ] || return 0
 
-    config_get listen "main" "listen" "0.0.0.0:8080"
+    config_get listen "main" "listen" "127.0.0.1:8080"
     config_get db "main" "db" "/etc/vproxy/vproxy.db"
     config_get api_token "main" "api_token" ""
 
+    if [ -z "$api_token" ]; then
+        api_token=$(tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32)
+        [ -n "$api_token" ] || api_token=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-')
+        if [ -n "$api_token" ]; then
+            uci set vproxy.main.api_token="$api_token" 2>/dev/null && uci commit vproxy 2>/dev/null
+        fi
+    fi
+    [ -f /etc/config/vproxy ] && chmod 600 /etc/config/vproxy
+
     local db_dir
     db_dir=$(dirname "$db")
-    [ -d "$db_dir" ] || mkdir -p "$db_dir"
+    if [ ! -d "$db_dir" ]; then
+        mkdir -p "$db_dir"
+        chmod 700 "$db_dir" 2>/dev/null || true
+    elif [ "$db_dir" = "/etc/vproxy" ]; then
+        chmod 700 "$db_dir" 2>/dev/null || true
+    fi
 
     procd_open_instance "vproxy"
     procd_set_param command "$PROG" --headless --listen "$listen" --db "$db"
 
-    [ -n "$api_token" ] && procd_append_param command --api-token "$api_token"
+    [ -n "$api_token" ] && procd_set_param env VPROXY_API_TOKEN="$api_token"
 
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1
-    procd_set_param limits core="unlimited"
+    procd_set_param limits core="0"
 
     procd_close_instance
 }

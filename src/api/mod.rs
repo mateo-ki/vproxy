@@ -148,6 +148,10 @@ pub async fn serve_with_shutdown(
     shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let addr: std::net::SocketAddr = listen.parse()?;
+    let has_token = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !addr.ip().is_loopback() && !has_token {
+        anyhow::bail!("非本机地址监听 ({addr}) 必须配置非空 API 访问令牌");
+    }
     tracing::info!(%addr, "HTTP API listening");
     let app = router(state, api_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -232,10 +236,31 @@ impl ApiServerController {
     }
 }
 
-/// 允许 `?token=` 或 `?secret=` 的只读导出与探针路由前缀：
-/// 导出订阅与外部 Clash 控制器探针（如 FlClash、Clash Verge）允许通过 query 参数携带凭据。
-const QUERY_TOKEN_ALLOWED_PREFIXES: &[&str] =
-    &["/api/export/", "/proxies", "/api/proxies", "/api/nodes/"];
+/// 允许 `?token=` 或 `?secret=` 的只读导出与探针路由判断：
+/// 仅放行订阅导出、Clash 控制器 `/proxies` 探针，以及单节点延迟测试 `/api/nodes/{id}/delay`，
+/// 绝不对读取完整节点凭据的 `/api/nodes/{id}` 放行 query 凭据（防止凭据通过 URL/日志泄露）。
+fn is_query_token_allowed_path(path: &str) -> bool {
+    path.starts_with("/api/export/")
+        || path == "/proxies"
+        || path.starts_with("/proxies/")
+        || path == "/api/proxies"
+        || path.starts_with("/api/proxies/")
+        || path
+            .strip_prefix("/api/nodes/")
+            .and_then(|rest| rest.strip_suffix("/delay"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(*x ^ *y);
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
+}
 
 async fn authenticate_request(
     request: Request<Body>,
@@ -248,34 +273,43 @@ async fn authenticate_request(
     let Some(expected) = expected else {
         return next.run(request).await;
     };
+    if expected.trim().is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(ApiResponse::<()>::err("服务端 API 令牌配置为空，拒绝访问")),
+        )
+            .into_response();
+    }
     let from_header = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let path = request.uri().path();
-    let from_query = (request.method() == Method::GET
-        && QUERY_TOKEN_ALLOWED_PREFIXES
-            .iter()
-            .any(|prefix| path.starts_with(prefix)))
-    .then(|| {
-        request.uri().query().map(|query| {
-            query
-                .split('&')
-                .find_map(|pair| {
+    let from_query = (request.method() == Method::GET && is_query_token_allowed_path(path))
+        .then(|| {
+            request.uri().query().and_then(|query| {
+                query.split('&').find_map(|pair| {
                     let (key, value) = pair.split_once('=')?;
-                    (key == "token" || key == "secret").then(|| value.to_owned())
+                    if key != "token" && key != "secret" {
+                        return None;
+                    }
+                    let decoded = percent_encoding::percent_decode_str(value)
+                        .decode_utf8()
+                        .ok()?
+                        .into_owned();
+                    (!decoded.is_empty()).then_some(decoded)
                 })
-                .unwrap_or_default()
+            })
         })
-    })
-    .flatten()
-    .filter(|value| !value.is_empty());
+        .flatten();
     let authorized = [from_header, from_query]
         .into_iter()
         .flatten()
-        .any(|provided| provided == expected);
+        .any(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
     if authorized {
         next.run(request).await
     } else {
@@ -1092,6 +1126,8 @@ mod tests {
         let app = Router::new()
             .route("/api/export/uri", get(|| async { "export-ok" }))
             .route("/api/nodes", get(|| async { "nodes-ok" }))
+            .route("/api/nodes/{id}", get(|| async { "node-detail-ok" }))
+            .route("/api/nodes/{id}/delay", get(|| async { "node-delay-ok" }))
             .route("/proxies", get(|| async { "proxies-ok" }))
             .route(
                 "/proxies/node-1/delay",
@@ -1134,13 +1170,44 @@ mod tests {
         let resp = app.clone().oneshot(options_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 同样的 token 打到普通 GET：拒绝
+        // 同样的 token 打到普通 GET 与节点详情（含凭据）：拒绝
         let resp = app
             .clone()
             .oneshot(get("/api/nodes?token=secret"))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(get("/api/nodes/node-1?token=secret"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // /api/nodes/delay?token= 会路由到 /api/nodes/{id}(id="delay")，绝不能被 /delay 后缀误放行
+        let resp = app
+            .clone()
+            .oneshot(get("/api/nodes/delay?token=secret"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 多段路径也不允许走 query token
+        let resp = app
+            .clone()
+            .oneshot(get("/api/nodes/foo/bar/delay?token=secret"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 仅节点延迟探针放行 query token（含空前项 + secret）
+        let resp = app
+            .clone()
+            .oneshot(get("/api/nodes/node-1/delay?token=&secret=secret"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
 
         // Bearer 头在任意路由都放行
         let mut req = get("/api/nodes");
@@ -1152,6 +1219,49 @@ mod tests {
         // 无凭据：拒绝
         let resp = app.oneshot(get("/api/nodes")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 服务端 token 为空字符串时，即使带空 Bearer 也绝不放行
+        let empty_token_app = Router::new()
+            .route(
+                "/api/nodes",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(middleware::from_fn(move |req, next: Next| async move {
+                authenticate_request(req, next, Some("")).await
+            }));
+        let mut empty_bearer = get("/api/nodes");
+        empty_bearer
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        let resp = empty_token_app.oneshot(empty_bearer).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_listen_without_token_is_refused() {
+        let dir = std::env::temp_dir().join(format!("vproxy-api-bind-{}", uuid::Uuid::new_v4()));
+        let db = crate::db::Database::connect(&dir.join("test.db").to_string_lossy())
+            .await
+            .unwrap();
+        let tasks = crate::tasks::TaskTracker::default();
+        let collector = crate::collector::Collector::new(db.clone(), tasks.clone()).unwrap();
+        let speedtester = crate::speedtest::SpeedTester::new(db.clone(), tasks.clone());
+        let proxy_manager =
+            crate::proxy::ProxyManager::new(crate::proxy::MihomoConfigOptions::default());
+        let state = AppState {
+            db,
+            collector,
+            speedtester,
+            tasks,
+            kernel_manager: crate::kernel::KernelManager,
+            proxy_manager,
+        };
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let err = serve_with_shutdown(state, "0.0.0.0:18080", None, rx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("非空"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn http_request(method: Method, uri: &'static str) -> Request<Body> {

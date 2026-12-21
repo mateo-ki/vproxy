@@ -16,6 +16,11 @@ use std::time::Duration;
 use crate::constants::proxy::{MEOW_TAG, MIHOMO_TAG, VPCORE_TAG};
 
 const MAX_ARCHIVE_SIZE: u64 = 150 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 512;
+const MAX_ENTRY_UNCOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
+const RELEASE_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn is_sharing_violation(err: &std::io::Error) -> bool {
@@ -74,8 +79,20 @@ struct StagingCleanup(PathBuf);
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
+}
+
+struct AuxTransaction {
+    staged: PathBuf,
+    target: PathBuf,
+    backup: PathBuf,
+    had_previous: bool,
+    replaced: bool,
 }
 
 /// Roll back even when the async installation future is cancelled or dropped.
@@ -86,10 +103,20 @@ struct KernelInstallTransaction {
     had_previous: bool,
     replacing: bool,
     finished: bool,
+    aux: Vec<AuxTransaction>,
 }
 
 impl KernelInstallTransaction {
+    #[cfg(test)]
     fn begin(target: &Path, backup: &Path) -> Result<Self> {
+        Self::begin_with_aux(target, backup, &[])
+    }
+
+    fn begin_with_aux(
+        target: &Path,
+        backup: &Path,
+        aux_pairs: &[(PathBuf, PathBuf)],
+    ) -> Result<Self> {
         let had_previous = target.is_file();
         if had_previous {
             #[cfg(unix)]
@@ -115,18 +142,118 @@ impl KernelInstallTransaction {
                     .context("备份旧内核失败")?;
             }
         }
-        Ok(Self {
+        let mut aux = Vec::with_capacity(aux_pairs.len());
+        let mut setup_err: Option<anyhow::Error> = None;
+        for (staged_aux, target_aux) in aux_pairs {
+            let backup_aux = target_aux.with_file_name(format!(
+                "{}.backup",
+                target_aux
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("aux")
+            ));
+            let prev = target_aux.is_file();
+            if prev {
+                if let Err(e) = (|| -> Result<()> {
+                    if backup_aux.exists() {
+                        retry_io_on_sharing(|| std::fs::remove_file(&backup_aux))?;
+                    }
+                    #[cfg(unix)]
+                    {
+                        std::fs::copy(target_aux, &backup_aux)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        retry_io_on_sharing(|| std::fs::rename(target_aux, &backup_aux))?;
+                    }
+                    Ok(())
+                })() {
+                    setup_err =
+                        Some(e.context(format!("备份辅助文件 {} 失败", target_aux.display())));
+                    break;
+                }
+            }
+            aux.push(AuxTransaction {
+                staged: staged_aux.clone(),
+                target: target_aux.clone(),
+                backup: backup_aux,
+                had_previous: prev,
+                replaced: false,
+            });
+        }
+        let mut tx = Self {
             target: target.into(),
             backup: backup.into(),
             had_previous,
             replacing: false,
             finished: false,
-        })
+            aux,
+        };
+        if let Some(err) = setup_err {
+            let _ = tx.rollback();
+            return Err(err);
+        }
+        Ok(tx)
+    }
+
+    fn apply_aux(&mut self) -> Result<()> {
+        for item in &mut self.aux {
+            #[cfg(unix)]
+            {
+                std::fs::rename(&item.staged, &item.target)
+                    .or_else(|_| std::fs::copy(&item.staged, &item.target).map(|_| ()))
+                    .with_context(|| format!("安装辅助文件 {} 失败", item.target.display()))?;
+                item.replaced = true;
+            }
+            #[cfg(not(unix))]
+            {
+                if item.target.exists() {
+                    retry_io_on_sharing(|| std::fs::remove_file(&item.target))?;
+                    item.replaced = true;
+                }
+                retry_io_on_sharing(|| {
+                    std::fs::rename(&item.staged, &item.target)
+                        .or_else(|_| std::fs::copy(&item.staged, &item.target).map(|_| ()))
+                })
+                .with_context(|| format!("安装辅助文件 {} 失败", item.target.display()))?;
+                item.replaced = true;
+            }
+        }
+        Ok(())
     }
 
     fn rollback(&mut self) -> Result<()> {
         if self.finished {
             return Ok(());
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        for item in self.aux.iter().rev() {
+            if item.had_previous {
+                if item.replaced {
+                    #[cfg(not(unix))]
+                    if item.target.exists() {
+                        let _ = retry_io_on_sharing(|| std::fs::remove_file(&item.target));
+                    }
+                    if let Err(e) =
+                        retry_io_on_sharing(|| std::fs::rename(&item.backup, &item.target))
+                    {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::Error::new(e));
+                        }
+                    }
+                } else {
+                    #[cfg(unix)]
+                    if item.backup.is_file() {
+                        let _ = std::fs::remove_file(&item.backup);
+                    }
+                    #[cfg(not(unix))]
+                    if !item.target.exists() && item.backup.is_file() {
+                        let _ = retry_io_on_sharing(|| std::fs::rename(&item.backup, &item.target));
+                    }
+                }
+            } else if item.replaced && item.target.is_file() {
+                let _ = retry_io_on_sharing(|| std::fs::remove_file(&item.target));
+            }
         }
         if self.had_previous {
             #[cfg(not(unix))]
@@ -141,6 +268,9 @@ impl KernelInstallTransaction {
                 .context("移除未完成的新内核失败")?;
         }
         self.finished = true;
+        if let Some(err) = first_err {
+            return Err(err.context("恢复辅助文件失败"));
+        }
         Ok(())
     }
 
@@ -326,6 +456,24 @@ pub struct KernelUpdater {
 
 /// 内核下载/查版本的代理候选：**应用内代理 → Windows 系统代理 → 直连**，和 Gist 发现同一套。
 /// 之前只认应用内代理，所以你用 v2rayN 之类外部代理时，内核下载是纯直连（实测 0.116 MB/s）。
+/// 脱敏代理 URL（去掉 user:pass@ 与 query/fragment），避免代理凭据写进日志或 UI 通道标签。
+pub fn redact_proxy_url(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw.trim()) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    let without_query = raw.trim().split(['?', '#']).next().unwrap_or("");
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let host_part = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+        format!("{scheme}://{host_part}")
+    } else {
+        without_query.to_string()
+    }
+}
+
 pub fn proxy_candidates(app_proxy: Option<&str>) -> Vec<Option<String>> {
     proxy_candidates_with_system(app_proxy, crate::system_proxy::current_system_proxy_url())
 }
@@ -379,16 +527,10 @@ pub fn candidate_urls_for(source: KernelSource, direct_url: &str) -> Vec<(String
                 "gh-proxy 镜像 (备用)".to_string(),
             ),
         ],
-        KernelSource::Official => vec![
-            (
-                asset_url_for(KernelSource::Official, direct_url),
-                "官方直连".to_string(),
-            ),
-            (
-                asset_url_for(KernelSource::GhFast, direct_url),
-                "ghfast 镜像 (备用)".to_string(),
-            ),
-        ],
+        KernelSource::Official => vec![(
+            asset_url_for(KernelSource::Official, direct_url),
+            "官方直连".to_string(),
+        )],
         KernelSource::Proxy => vec![(
             asset_url_for(KernelSource::Proxy, direct_url),
             "走代理".to_string(),
@@ -554,10 +696,11 @@ impl KernelUpdater {
                     let proxy = reqwest::Proxy::all(url)?;
                     metadata = metadata.proxy(proxy.clone());
                     streaming = streaming.proxy(proxy);
+                    let safe_url = redact_proxy_url(url);
                     if app_proxy.is_some() && Some(url) == app_proxy {
-                        format!("应用内代理 {url}")
+                        format!("应用内代理 {safe_url}")
                     } else {
-                        format!("系统代理 {url}")
+                        format!("系统代理 {safe_url}")
                     }
                 }
                 None => {
@@ -742,37 +885,91 @@ impl KernelUpdater {
         if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_SIZE {
             bail!("本地压缩包大小异常: {} bytes", bytes.len());
         }
-        // 能对上官方资产名就顺手校验一次，对不上就明确告诉他没校验。
-        let expected = self.fetch_release(kind).await.ok().and_then(|release| {
-            let name = path.file_name()?.to_string_lossy().to_string();
-            release
-                .assets
-                .iter()
-                .find(|asset| asset.name == name)
-                .and_then(|asset| require_sha256(asset).ok())
-                .map(|hash| (hash.to_string(), release.tag_name.clone()))
-        });
-        if let Some((hash, _)) = expected.as_ref() {
-            progress(KernelUpdateProgress {
-                kind,
-                stage: KernelUpdateStage::Verifying,
-                downloaded: bytes.len() as u64,
-                total: bytes.len() as u64,
-                bytes_per_second: 0.0,
-                message: "本地文件对上了官方资产，正在校验 SHA-256".into(),
-            });
-            verify_sha256(&bytes, hash)?;
-        } else {
-            progress(KernelUpdateProgress {
-                kind,
-                stage: KernelUpdateStage::Verifying,
-                downloaded: bytes.len() as u64,
-                total: bytes.len() as u64,
-                bytes_per_second: 0.0,
-                message: "本地导入：对不上官方资产，跳过 SHA-256 校验".into(),
-            });
+        // 收集所有匹配的官方摘要（最新/历史/兜底，覆盖 Xray 等文件名无版本号的资产）及同目录 .sha256；
+        // 任一候选摘要验证通过即接受并关联对应 tag，全都不匹配则拒绝。
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(ref name) = file_name {
+            if let Ok(release) = self.fetch_release(kind).await {
+                if let Some(hash) = release
+                    .assets
+                    .iter()
+                    .find(|asset| &asset.name == name)
+                    .and_then(|asset| require_sha256(asset).ok())
+                {
+                    candidates.push((hash.to_string(), Some(release.tag_name)));
+                }
+            }
+            if let Ok(history) = self.fetch_history_releases(kind, 30).await {
+                for release in history {
+                    if let Some(hash) = release
+                        .assets
+                        .iter()
+                        .find(|asset| &asset.name == name)
+                        .and_then(|asset| require_sha256(asset).ok())
+                    {
+                        candidates.push((hash.to_string(), Some(release.tag_name)));
+                    }
+                }
+            }
+            if let Some(release) = fallback_release(kind) {
+                if let Some(hash) = release
+                    .assets
+                    .iter()
+                    .find(|asset| &asset.name == name)
+                    .and_then(|asset| require_sha256(asset).ok())
+                {
+                    candidates.push((hash.to_string(), Some(release.tag_name)));
+                }
+            }
         }
-        let expected_tag = expected.as_ref().map(|(_, tag)| tag.clone());
+        let sidecar_path = PathBuf::from(format!("{}.sha256", path.display()));
+        if let Ok(raw) = tokio::fs::read_to_string(&sidecar_path).await {
+            let candidate = raw.split_whitespace().next().unwrap_or_default().trim();
+            if candidate.len() == 64 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+                candidates.push((candidate.to_string(), None));
+            }
+        }
+        let expected_tag: Option<String>;
+        if !candidates.is_empty() {
+            progress(KernelUpdateProgress {
+                kind,
+                stage: KernelUpdateStage::Verifying,
+                downloaded: bytes.len() as u64,
+                total: bytes.len() as u64,
+                bytes_per_second: 0.0,
+                message: "本地文件匹配到官方/sidecar 摘要，正在校验 SHA-256".into(),
+            });
+            let matched = candidates
+                .into_iter()
+                .find(|(hash, _)| verify_sha256(&bytes, hash).is_ok());
+            match matched {
+                Some((_, tag)) => expected_tag = tag,
+                None => bail!("SHA-256 校验失败（与官方发布及同目录 .sha256 均不匹配）"),
+            }
+        } else if std::env::var("VPROXY_ALLOW_UNVERIFIED_LOCAL_KERNEL")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            expected_tag = None;
+            progress(KernelUpdateProgress {
+                kind,
+                stage: KernelUpdateStage::Verifying,
+                downloaded: bytes.len() as u64,
+                total: bytes.len() as u64,
+                bytes_per_second: 0.0,
+                message: "本地导入：已启用 VPROXY_ALLOW_UNVERIFIED_LOCAL_KERNEL，跳过 SHA-256 校验"
+                    .into(),
+            });
+        } else {
+            bail!(
+                "本地内核文件对不上官方 SHA-256 摘要（且同目录无有效 .sha256 文件），已拒绝未校验导入"
+            );
+        }
         // 本地导入的容器格式按**文件名的后缀**判，不能按当前平台默认：
         // 他在 Linux 上手拖一个 .zip 进来是完全可能的，反过来也一样。
         let format = KernelArchive::from_asset_name(
@@ -1013,14 +1210,15 @@ impl KernelUpdater {
         let total = bytes.len() as u64;
         let kind_dir = self.root.join(kind.directory_name());
         let target = kind_dir.join(kind.executable_name());
-        let staging = kind_dir.join(staging_name(kind));
-        let staging_cleanup = Arc::new(StagingCleanup(staging.clone()));
+        let staging_dir = kind_dir.join(format!("staging-{}", uuid::Uuid::new_v4()));
+        let staging = staging_dir.join(kind.executable_name());
+        let staging_cleanup = Arc::new(StagingCleanup(staging_dir.clone()));
         let legacy_staging = kind_dir.join(format!(".{}.staging", kind.executable_name()));
         let backup = kind_dir.join(format!("{}.backup", kind.executable_name()));
-        tokio::fs::create_dir_all(&kind_dir)
+        tokio::fs::create_dir_all(&staging_dir)
             .await
-            .with_context(|| format!("创建内核目录 {} 失败", kind_dir.display()))?;
-        // Each invocation has its own staging path. A cancelled blocking
+            .with_context(|| format!("创建内核暂存目录 {} 失败", staging_dir.display()))?;
+        // Each invocation has its own staging directory. A cancelled blocking
         // extractor may still be finishing; never reuse its pathname.
         let _ = tokio::fs::remove_file(&legacy_staging).await;
         let staging_for_extract = staging.clone();
@@ -1049,6 +1247,7 @@ impl KernelUpdater {
         })
         .await?;
         extracted?;
+        let staged_sha256 = sha256_file(&staging)?;
 
         // 这一步是整个"预备"最容易被外因（虚拟机 CPU / 杀软）打掉的地方，
         // 所以三种结果都写进 startup.log —— VM 上没有控制台，文件是唯一看得见的证据。
@@ -1107,6 +1306,17 @@ impl KernelUpdater {
         }
 
         ensure_not_cancelled(cancelled)?;
+        let current_staged_sha = sha256_file(&staging)?;
+        if !current_staged_sha.eq_ignore_ascii_case(&staged_sha256) {
+            bail!("暂存内核在探测后发生了变化，中止安装");
+        }
+        let mut aux_pairs = Vec::new();
+        for aux_name in ["geoip.dat", "geosite.dat", "wintun.dll"] {
+            let staged_aux = staging_dir.join(aux_name);
+            if staged_aux.is_file() {
+                aux_pairs.push((staged_aux, kind_dir.join(aux_name)));
+            }
+        }
         crate::startup_log(&format!(
             "[内核] {} 准备替换正式路径 {}（旧文件备份为 {}）",
             kind.display_name(),
@@ -1124,13 +1334,15 @@ impl KernelUpdater {
         ensure_not_cancelled(cancelled)?;
         // `write_file_synced` 已在解压落盘时完成 `sync_all()`；这里不再对刚跑完 `-v` 的
         // 暂存 exe 重新以 `.write(true)` 打开，否则会直接撞上 Windows Defender 实时扫描锁 (os error 32)。
-        let mut transaction = KernelInstallTransaction::begin(&target, &backup)?;
+        let mut transaction =
+            KernelInstallTransaction::begin_with_aux(&target, &backup, &aux_pairs)?;
         let backup_path = transaction.had_previous.then(|| backup.clone());
         let install_result = async {
             let used_copy = replace_staged_kernel(&mut transaction, &staging, cancelled).await?;
             if used_copy {
                 let _ = tokio::fs::remove_file(&staging).await;
             }
+            transaction.apply_aux()?;
             ensure_not_cancelled(cancelled)?;
             let verified = if compat_only {
                 read_kernel_version_with_env(kind, &target, &crate::kernel::GODEBUG_COMPAT).await?
@@ -1373,8 +1585,9 @@ impl KernelUpdater {
             }
         }
         let remote_error = anyhow::anyhow!("{}", failures.join("；"));
-        // 退到本地缓存：上一次成功查到的 Release 会写在那儿。
-        if let Ok(bytes) = tokio::fs::read(self.release_cache_path(kind)).await {
+        // 退到本地缓存：上一次成功查到的 Release 会写在那儿（带 TTL 校验，避免永久使用陈旧元数据）。
+        if let Ok(bytes) = read_fresh_cache(&self.release_cache_path(kind), RELEASE_CACHE_TTL).await
+        {
             if let Ok(mut release) = serde_json::from_slice::<GithubRelease>(&bytes) {
                 release.from_cache = true;
                 return Ok((release, 0));
@@ -1444,7 +1657,8 @@ impl KernelUpdater {
             }
         }
         let remote_error = anyhow::anyhow!("{}", failures.join("；"));
-        if let Ok(bytes) = tokio::fs::read(self.history_cache_path(kind)).await {
+        if let Ok(bytes) = read_fresh_cache(&self.history_cache_path(kind), RELEASE_CACHE_TTL).await
+        {
             if let Ok(mut list) = serde_json::from_slice::<Vec<GithubRelease>>(&bytes) {
                 for r in &mut list {
                     r.from_cache = true;
@@ -1463,13 +1677,6 @@ impl KernelUpdater {
         kind: KernelKind,
         tag: &str,
     ) -> Result<(GithubRelease, usize)> {
-        if let Ok(bytes) = tokio::fs::read(self.history_cache_path(kind)).await {
-            if let Ok(list) = serde_json::from_slice::<Vec<GithubRelease>>(&bytes) {
-                if let Some(found) = list.into_iter().find(|r| r.tag_name == tag) {
-                    return Ok((found, 0));
-                }
-            }
-        }
         let encoded_tag =
             percent_encoding::utf8_percent_encode(tag, percent_encoding::NON_ALPHANUMERIC);
         let url = format!(
@@ -1479,8 +1686,20 @@ impl KernelUpdater {
         let mut failures = Vec::new();
         for (index, transport) in self.transports.iter().enumerate() {
             match fetch_json::<GithubRelease>(&transport.client, &url).await {
-                Ok(release) => return Ok((release, index)),
+                Ok(mut release) => {
+                    release.from_cache = false;
+                    return Ok((release, index));
+                }
                 Err(error) => failures.push(format!("{}: {error}", transport.label)),
+            }
+        }
+        if let Ok(bytes) = read_fresh_cache(&self.history_cache_path(kind), RELEASE_CACHE_TTL).await
+        {
+            if let Ok(list) = serde_json::from_slice::<Vec<GithubRelease>>(&bytes) {
+                if let Some(mut found) = list.into_iter().find(|r| r.tag_name == tag) {
+                    found.from_cache = true;
+                    return Ok((found, 0));
+                }
             }
         }
         bail!(
@@ -1657,6 +1876,7 @@ fn mihomo_fallback_release(platform: KernelPlatform, arch: &str) -> GithubReleas
 /// 上一版叫 `.mihomo.exe.staging` —— 点开头 + 不以 .exe 结尾，杀软很愿意把它当
 /// 数据文件处理；2026-10-08 在 VirtualBox 上遇到的正是"下载校验全过、一运行就
 /// 0xC0000005 且零输出"，所以先把这个我们自己造成的变量消掉。
+#[cfg(test)]
 fn staging_name(kind: KernelKind) -> String {
     let stem = kind.executable_name().trim_end_matches(".exe");
     let attempt = uuid::Uuid::new_v4();
@@ -1741,6 +1961,33 @@ fn require_sha256(asset: &GithubAsset) -> Result<&str> {
         .context("GitHub 资产 SHA-256 摘要格式无效")
 }
 
+async fn read_fresh_cache(path: &Path, ttl: Duration) -> Result<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await?;
+    let modified = meta.modified()?;
+    let age = modified
+        .elapsed()
+        .map_err(|_| anyhow::anyhow!("本地元数据缓存时间戳异常（位于未来）"))?;
+    if age > ttl {
+        bail!("本地元数据缓存已超过有效期 ({}h)", ttl.as_secs() / 3600);
+    }
+    Ok(tokio::fs::read(path).await?)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开 {} 计算 SHA-256 失败", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
     let actual = format!("{:x}", Sha256::digest(bytes));
     if !actual.eq_ignore_ascii_case(expected) {
@@ -1774,12 +2021,23 @@ fn extract_executable(
     Ok(())
 }
 
+fn read_bounded_entry(reader: impl Read, entry_name: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(MAX_ENTRY_UNCOMPRESSED_SIZE + 1);
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ENTRY_UNCOMPRESSED_SIZE {
+        bail!(
+            "压缩包条目 {entry_name} 解压体积超过安全上限 ({} MiB)",
+            MAX_ENTRY_UNCOMPRESSED_SIZE / 1024 / 1024
+        );
+    }
+    Ok(bytes)
+}
+
 /// mihomo 的 Linux 资产是 **gzip 压的单个可执行文件**，没有目录：解出来就是它本身。
 fn extract_from_gz(archive: &[u8], kind: KernelKind, target: &Path) -> Result<()> {
-    let mut decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
-    let mut bytes = Vec::new();
-    decoder
-        .read_to_end(&mut bytes)
+    let decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
+    let bytes = read_bounded_entry(decoder, kind.executable_name())
         .with_context(|| format!("解开 {} 的 .gz 失败", kind.executable_name()))?;
     if bytes.is_empty() {
         bail!("{} 的 .gz 解出来是空的", kind.executable_name());
@@ -1790,20 +2048,27 @@ fn extract_from_gz(archive: &[u8], kind: KernelKind, target: &Path) -> Result<()
 
 /// sing-box 的 Linux 资产是 `.tar.gz`：先解 gzip，再在 tar 条目里找那个可执行文件。
 fn extract_from_tar_gz(archive: &[u8], kind: KernelKind, target: &Path) -> Result<()> {
-    let decoder = flate2::read::GzDecoder::new(Cursor::new(archive));
+    let decoder =
+        flate2::read::GzDecoder::new(Cursor::new(archive)).take(MAX_TOTAL_UNCOMPRESSED_SIZE + 1);
     let mut tar = tar::Archive::new(decoder);
     let mut found = false;
-    for entry in tar.entries().context("打开内核 TAR 失败")? {
-        let mut entry = entry?;
+    for (entry_idx, entry) in tar.entries().context("打开内核 TAR 失败")?.enumerate() {
+        if entry_idx >= MAX_ARCHIVE_ENTRIES {
+            bail!("TAR 条目数量超过安全上限 ({MAX_ARCHIVE_ENTRIES})");
+        }
+        let entry = entry?;
         let path = entry.path()?.to_path_buf();
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
-        if !kind.matches_archive_executable(file_name) || !entry.header().entry_type().is_file() {
+        if !kind.matches_archive_executable(&file_name) || !entry.header().entry_type().is_file() {
             continue;
         }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
+        let bytes = read_bounded_entry(entry, &file_name)?;
         write_file_synced(target, &bytes)?;
         found = true;
         break;
@@ -1829,33 +2094,75 @@ fn mark_executable(_path: &Path) -> Result<()> {
 
 fn extract_from_zip(archive: &[u8], kind: KernelKind, target: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive)).context("打开内核 ZIP 失败")?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        bail!(
+            "ZIP 条目数量 ({}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})",
+            zip.len()
+        );
+    }
     let mut executable_found = false;
+    let mut total_uncompressed = 0u64;
+    let mut seen_targets = std::collections::HashSet::new();
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index)?;
+        let entry = zip.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            bail!("ZIP 中包含不安全的符号链接条目: {}", entry.name());
+        }
         let Some(path) = entry.enclosed_name() else {
             continue;
         };
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
-        let is_executable = kind.matches_archive_executable(file_name);
+        let normalized_aux = file_name.to_ascii_lowercase();
+        let is_executable = kind.matches_archive_executable(&file_name);
         let is_xray_data = kind == KernelKind::Xray
-            && matches!(
-                file_name.to_ascii_lowercase().as_str(),
-                "geoip.dat" | "geosite.dat"
-            );
+            && matches!(normalized_aux.as_str(), "geoip.dat" | "geosite.dat");
         let is_wintun_dll = (kind == KernelKind::VpCore || kind == KernelKind::Meow)
-            && file_name.eq_ignore_ascii_case("wintun.dll");
+            && normalized_aux == "wintun.dll";
         if !is_executable && !is_xray_data && !is_wintun_dll {
             continue;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        if entry.size() > MAX_ENTRY_UNCOMPRESSED_SIZE {
+            bail!("ZIP 条目 {file_name} 声明体积过大: {} 字节", entry.size());
+        }
+        if entry.size() > 1024 * 1024
+            && entry.compressed_size() > 0
+            && (entry.size() / entry.compressed_size()) > MAX_ZIP_COMPRESSION_RATIO
+        {
+            bail!("ZIP 条目 {file_name} 压缩比异常（疑似解压炸弹）");
+        }
+        let dedup_key = if is_executable {
+            "__executable__".to_string()
+        } else {
+            normalized_aux.clone()
+        };
+        if !seen_targets.insert(dedup_key) {
+            bail!("ZIP 中存在重复的目标条目: {file_name}");
+        }
+        let bytes = read_bounded_entry(entry, &file_name)?;
+        total_uncompressed = total_uncompressed.saturating_add(bytes.len() as u64);
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_SIZE {
+            bail!(
+                "ZIP 解压总大小超过安全上限 ({} MiB)",
+                MAX_TOTAL_UNCOMPRESSED_SIZE / 1024 / 1024
+            );
+        }
         if is_executable {
             write_file_synced(target, &bytes)?;
             executable_found = true;
         } else if let Some(parent) = target.parent() {
-            write_file_synced(&parent.join(file_name), &bytes)?;
+            write_file_synced(&parent.join(&normalized_aux), &bytes)?;
         }
     }
     if executable_found {
@@ -1891,6 +2198,16 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"old kernel");
         drop(transaction);
         assert_eq!(std::fs::read(&target).unwrap(), b"old kernel");
+        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
+        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        with_dir.add_directory("mihomo/", options).unwrap();
+        with_dir.start_file("mihomo/mihomo", options).unwrap();
+        with_dir.write_all(b"real-bin").unwrap();
+        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
+        let bin_target = root.join("mihomo-extracted");
+        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
+        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1991,6 +2308,16 @@ mod tests {
             .unwrap()
             .unwrap()
             .contains("v1.0.0"));
+        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
+        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        with_dir.add_directory("mihomo/", options).unwrap();
+        with_dir.start_file("mihomo/mihomo", options).unwrap();
+        with_dir.write_all(b"real-bin").unwrap();
+        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
+        let bin_target = root.join("mihomo-extracted");
+        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
+        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2019,6 +2346,16 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), new);
         assert_eq!(std::fs::read(result.backup_path.unwrap()).unwrap(), old);
+        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
+        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        with_dir.add_directory("mihomo/", options).unwrap();
+        with_dir.start_file("mihomo/mihomo", options).unwrap();
+        with_dir.write_all(b"real-bin").unwrap();
+        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
+        let bin_target = root.join("mihomo-extracted");
+        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
+        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2449,6 +2786,72 @@ mod source_tests {
         assert_eq!(fast_candidates.len(), 2);
         assert!(fast_candidates[0].0.contains("ghfast.top"));
         assert!(fast_candidates[1].0.contains("gh-proxy.com"));
+
+        let official_candidates = candidate_urls_for(KernelSource::Official, direct);
+        assert_eq!(official_candidates.len(), 1);
+        assert_eq!(official_candidates[0].0, direct);
+    }
+
+    #[test]
+    fn zip_extraction_rejects_duplicate_entries_and_rolls_back_aux_files() {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("xray.exe", options).unwrap();
+        archive.write_all(b"exe1").unwrap();
+        archive.start_file("sub/xray.exe", options).unwrap();
+        archive.write_all(b"exe2").unwrap();
+        let dup_bytes = archive.finish().unwrap().into_inner();
+        let root = std::env::temp_dir().join(format!("vproxy-zip-aux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("xray.exe");
+        let err = extract_from_zip(&dup_bytes, KernelKind::Xray, &target).unwrap_err();
+        assert!(err.to_string().contains("重复"), "{err}");
+
+        // 辅助文件事务回滚测试
+        let aux_target = root.join("geoip.dat");
+        let aux_staged = root.join("geoip.staged");
+        std::fs::write(&target, b"old-exe").unwrap();
+        std::fs::write(&aux_target, b"old-geo").unwrap();
+        std::fs::write(&aux_staged, b"new-geo").unwrap();
+        let mut tx = KernelInstallTransaction::begin_with_aux(
+            &target,
+            &root.join("xray.exe.backup"),
+            &[(aux_staged, aux_target.clone())],
+        )
+        .unwrap();
+        tx.apply_aux().unwrap();
+        assert_eq!(std::fs::read(&aux_target).unwrap(), b"new-geo");
+        drop(tx);
+        assert_eq!(std::fs::read(&aux_target).unwrap(), b"old-geo");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-exe");
+        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
+        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        with_dir.add_directory("mihomo/", options).unwrap();
+        with_dir.start_file("mihomo/mihomo", options).unwrap();
+        with_dir.write_all(b"real-bin").unwrap();
+        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
+        let bin_target = root.join("mihomo-extracted");
+        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
+        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_local_rejects_unverified_archive_by_default() {
+        let dir = std::env::temp_dir().join(format!("vproxy-local-unver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive_path = dir.join("custom-unknown-kernel.zip");
+        std::fs::write(&archive_path, b"dummy").unwrap();
+        let updater = KernelUpdater::new(dir.clone(), None).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let err = updater
+            .install_local(KernelKind::Mihomo, Some(&archive_path), &cancelled, &|_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

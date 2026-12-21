@@ -93,15 +93,38 @@ pub struct SubscriptionUserinfo {
     pub expire: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// 把文本里所有 http(s) URL 的 query 部分抹掉——订阅 URL 常内嵌付费 token，
+/// 把文本里所有 http(s) URL 的 query/fragment 及 userinfo（`user:pass@`）抹掉——订阅 URL 常内嵌付费 token，
 /// 不得写进本地日志或源状态字段。既用于纯 URL，也用于可能夹带 URL 的错误信息。
 fn redact_url_query(text: &str) -> String {
+    static URL_USERINFO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static URL_QUERY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = URL_QUERY.get_or_init(|| {
-        // query 段同时排除 `)`：reqwest 错误文本里 URL 常被包在圆括号里
-        regex::Regex::new(r"(https?://[^\s?#]+)\?[^\s#)]*").expect("valid url query regex")
+    let userinfo_re = URL_USERINFO.get_or_init(|| {
+        regex::Regex::new(r"(?i)(https?://)[^\s/@?#)]+@").expect("valid url userinfo regex")
     });
-    re.replace_all(text, "$1").into_owned()
+    let query_re = URL_QUERY.get_or_init(|| {
+        // query/fragment 段同时排除 `)`：reqwest 错误文本里 URL 常被包在圆括号里
+        regex::Regex::new(r"(?i)(https?://[^\s?#)]+)[?#][^\s)]*").expect("valid url query regex")
+    });
+    let redacted_auth = userinfo_re.replace_all(text, "${1}***@");
+    query_re.replace_all(&redacted_auth, "$1").into_owned()
+}
+
+fn has_sensitive_url_parts(raw_url: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        if parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return true;
+        }
+    }
+    raw_url.contains('?')
+        || raw_url.contains('#')
+        || raw_url
+            .split('/')
+            .nth(2)
+            .is_some_and(|auth| auth.contains('@'))
 }
 
 pub fn parse_subscription_userinfo(header: &str) -> SubscriptionUserinfo {
@@ -1405,7 +1428,9 @@ fn fetch_candidates(resolved_url: &str, winner: Option<&str>) -> Vec<FetchCandid
         host: url_host(resolved_url).unwrap_or_default(),
         mirror: false,
     }];
-    if MIRRORABLE_RAW_HOSTS.contains(&candidates[0].host.as_str()) {
+    if MIRRORABLE_RAW_HOSTS.contains(&candidates[0].host.as_str())
+        && !has_sensitive_url_parts(resolved_url)
+    {
         candidates.extend(GITHUB_RAW_MIRRORS.iter().map(|mirror| FetchCandidate {
             url: format!("https://{mirror}/{resolved_url}"),
             host: (*mirror).to_string(),
@@ -1562,11 +1587,39 @@ mod tests {
             redact_url_query("error sending request for url (https://a.b/c?token=x): timeout"),
             "error sending request for url (https://a.b/c): timeout"
         );
+        // 大小写混合 URL userinfo 与 query 凭据同样脱敏
+        assert_eq!(
+            redact_url_query("HTTPS://alice:s3cr3t@sub.example.com/path?token=x"),
+            "HTTPS://***@sub.example.com/path"
+        );
         // 无 query 的 URL 原样保留
         assert_eq!(
             redact_url_query("https://plain.example.com/path"),
             "https://plain.example.com/path"
         );
+    }
+
+    #[test]
+    fn sensitive_subscription_urls_never_route_through_public_mirrors() {
+        let plain = fetch_candidates(
+            "https://raw.githubusercontent.com/user/repo/main/sub.txt",
+            None,
+        );
+        assert!(plain.iter().any(|c| c.mirror));
+
+        let with_token = fetch_candidates(
+            "https://raw.githubusercontent.com/user/repo/main/sub.txt?token=secret",
+            None,
+        );
+        assert_eq!(with_token.len(), 1);
+        assert!(!with_token[0].mirror);
+
+        let with_userinfo = fetch_candidates(
+            "https://user:pass@raw.githubusercontent.com/user/repo/main/sub.txt",
+            None,
+        );
+        assert_eq!(with_userinfo.len(), 1);
+        assert!(!with_userinfo[0].mirror);
     }
 
     #[test]

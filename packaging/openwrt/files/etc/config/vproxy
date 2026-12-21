@@ -1,5 +1,5 @@
 config vproxy 'main'
 	option enabled '1'
-	option listen '0.0.0.0:8080'
+	option listen '127.0.0.1:8080'
 	option db '/etc/vproxy/vproxy.db'
 	option api_token ''

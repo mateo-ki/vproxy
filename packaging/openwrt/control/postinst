@@ -11,6 +11,9 @@
 		mkdir -p /etc/vproxy
 		cp -a /etc/vpn-parser/. /etc/vproxy/
 	fi
+	if [ -f /etc/config/vproxy ]; then
+		chmod 600 /etc/config/vproxy
+	fi
 	/etc/init.d/vproxy enable
 	/etc/init.d/vproxy restart
 }

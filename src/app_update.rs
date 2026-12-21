@@ -531,7 +531,7 @@ fn transports(app_proxy: Option<&str>) -> Result<Vec<Transport>> {
         let label = match candidate.as_deref() {
             Some(url) => {
                 builder = builder.proxy(reqwest::Proxy::all(url)?);
-                format!("代理 {url}")
+                format!("代理 {}", crate::kernel::redact_proxy_url(url))
             }
             None => {
                 builder = builder.no_proxy();
@@ -566,7 +566,7 @@ fn download_ladder(asset_url: &str, proxies: &[Option<String>]) -> Vec<Channel> 
     }
     for proxy in proxies.iter().flatten() {
         ladder.push(Channel {
-            label: format!("代理 {proxy}"),
+            label: format!("代理 {}", crate::kernel::redact_proxy_url(proxy)),
             url: asset_url.to_string(),
             proxy: Some(proxy.clone()),
         });
@@ -684,11 +684,11 @@ pub async fn check(
     )
 }
 
-/// GitHub 的匿名 API 配额只有 60 次/小时，而且按**出口 IP** 算 —— 这台机器上还和别的工具共用。
-/// 环境里有 `GITHUB_TOKEN` / `GH_TOKEN` 就用（配额 5000 次/小时），没有就匿名查。
+/// 仅读取应用专属环境变量 `VPROXY_GITHUB_TOKEN`，不主动窃取开发者环境里通用的
+/// `GITHUB_TOKEN` / `GH_TOKEN`（它们常含高权限 scope）。
 fn github_token() -> Option<String> {
     pick_github_token(
-        ["GITHUB_TOKEN", "GH_TOKEN"]
+        ["VPROXY_GITHUB_TOKEN"]
             .iter()
             .filter_map(|key| std::env::var(key).ok()),
     )
@@ -711,7 +711,7 @@ fn describe_rejection(status: reqwest::StatusCode, rate_limited: bool) -> String
         if rate_limited {
             return format!(
                 "GitHub API 限流（HTTP {code}，匿名配额 60 次/小时）：不是网络故障，\
-                 设 GITHUB_TOKEN 可放宽到 5000 次/小时"
+                 设 VPROXY_GITHUB_TOKEN 可放宽到 5000 次/小时"
             );
         }
         return format!("GitHub 拒绝了请求（HTTP {code}）");
@@ -1135,10 +1135,13 @@ where
 
     let channels = download_ladder(&asset.url, &crate::kernel::proxy_candidates(app_proxy));
 
+    let safe_asset_name = sanitize_asset_filename(&asset.name)?;
     let directory = installer_cache_dir();
     std::fs::create_dir_all(&directory).context("创建安装包临时目录失败")?;
-    let target = directory.join(&asset.name);
+    let target = directory.join(safe_asset_name);
+    let receipt = sha256_receipt_path(&target);
     let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_file(&receipt);
 
     let mut failures = Vec::new();
     for channel in channels {
@@ -1160,6 +1163,8 @@ where
         .await
         {
             Ok(()) => {
+                std::fs::write(&receipt, format!("{expected}\n"))
+                    .with_context(|| format!("写入安装包校验回执失败: {}", receipt.display()))?;
                 let actual_size = std::fs::metadata(&target)
                     .map(|m| m.len())
                     .unwrap_or(asset.size);
@@ -1301,6 +1306,64 @@ async fn fetch_text(url: &str, app_proxy: Option<&str>) -> Result<String> {
     bail!("读取 {HASH_INDEX_NAME} 失败：{}", failures.join("；"))
 }
 
+fn sanitize_asset_filename(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    let mut components = Path::new(trimmed).components();
+    let valid_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !valid_single_normal || trimmed.contains(['/', '\\', ':', '\0']) {
+        bail!("非法安装包资产名: {name}");
+    }
+    Ok(trimmed)
+}
+
+fn sha256_receipt_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".sha256");
+    PathBuf::from(os)
+}
+
+fn verify_installer_receipt(path: &Path) -> Result<()> {
+    let receipt = sha256_receipt_path(path);
+    let in_cache_dir = path.parent() == Some(installer_cache_dir().as_path());
+    if !receipt.exists() {
+        if in_cache_dir {
+            bail!(
+                "安装包缺少 SHA-256 校验回执，拒绝执行: {}",
+                receipt.display()
+            );
+        }
+        return Ok(());
+    }
+    if !receipt.is_file() {
+        bail!("安装包校验回执路径异常: {}", receipt.display());
+    }
+    let raw = std::fs::read_to_string(&receipt)
+        .with_context(|| format!("读取安装包校验回执失败: {}", receipt.display()))?;
+    let expected = raw.split_whitespace().next().unwrap_or_default().trim();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("安装包校验回执格式损坏: {}", receipt.display());
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开安装包以复验 SHA-256 失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("安装包在下载后发生篡改，启动前 SHA-256 复验失败");
+    }
+    Ok(())
+}
+
 /// 把安装包交给 Inno 向导。目录不用传：同一 AppId 的旧安装记录会把它自己填回原目录，
 /// 而 `/DIR=` 带空格那份转义在 Inno 那边是个坑（历史上踩过），能不传就不传。
 /// 注意安装包 `InitializeSetup` 会 taskkill 掉本进程，所以点这个按钮等于"程序马上重启"。
@@ -1321,6 +1384,7 @@ pub fn launch_installer(path: &Path) -> Result<Handoff> {
     if !path.is_file() {
         bail!("安装包不在了: {}", path.display());
     }
+    verify_installer_receipt(path)?;
     #[cfg(target_os = "macos")]
     {
         let is_dmg = path
@@ -1330,10 +1394,6 @@ pub fn launch_installer(path: &Path) -> Result<Handoff> {
         if !is_dmg {
             bail!("macOS 请使用 .dmg 安装镜像更新；此安装包不适用于 macOS");
         }
-        let _ = std::process::Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(path)
-            .output();
         let status = std::process::Command::new("/usr/bin/open")
             .arg(path)
             .status()
@@ -2044,5 +2104,28 @@ ID-LIKE=\"debian\"
 
         assert_eq!(items[1].tag, "v1.13.0");
         assert!(!items[1].is_current);
+    }
+
+    #[test]
+    fn sanitize_asset_filename_rejects_traversal_and_launch_checks_receipt() {
+        assert!(sanitize_asset_filename("vproxy-setup.exe").is_ok());
+        assert!(sanitize_asset_filename("../evil.exe").is_err());
+        assert!(sanitize_asset_filename("dir/evil.exe").is_err());
+        assert!(sanitize_asset_filename("dir\\evil.exe").is_err());
+        assert!(sanitize_asset_filename("C:evil.exe").is_err());
+        assert!(sanitize_asset_filename("").is_err());
+
+        let dir = std::env::temp_dir().join(format!("vproxy-receipt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg = dir.join("vproxy-test.deb");
+        std::fs::write(&pkg, b"tampered payload").unwrap();
+        std::fs::write(
+            sha256_receipt_path(&pkg),
+            "0000000000000000000000000000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let err = launch_installer(&pkg).unwrap_err();
+        assert!(err.to_string().contains("篡改"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
