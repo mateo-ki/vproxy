@@ -1,3 +1,23 @@
+# 🚀 VProxy v1.17.14 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.14** 正式发布！本版本集中落地 **全链路安全加固、数据库与编译器一致性修复、多平台发布原子性治理**，并解决 **策略组抽屉地区节点过滤不可见** 与 **底栏卡片悬停说明** 等实测反馈问题（对应修复/覆盖 GitHub Issues `#22` / `#23` / `#24` / `#25` / `#26` / `#29`）：
+
+### 🔐 安全与更新信任链加固 (`#22` `#23`)
+- **收敛凭据暴露面**：HTTP API 查询串 `?token=` 限缩至精准导出/探针路径（拦截 `/api/nodes/{id}` 凭据读取）、实行常量时间校验并拒绝空令牌及无令牌非本机监听；含查询参数、`#` 片段或 `userinfo@` 的订阅 URL 禁用第三方公开镜像竞速，统一脱敏日志与更新通道标签里的订阅/代理凭据；桌面端仅读取应用专属 `VPROXY_GITHUB_TOKEN`。
+- **OpenWrt 安全基线升级**：默认改监听 `127.0.0.1:8080`，首次启动自动生成随机令牌并以 `0600` 保存至 UCI，改经 `procd_set_param env VPROXY_API_TOKEN` 注入而非命令行参数暴露，关闭核心转储（`core="0"`）。
+- **内核与自更新校验加固**：`Official` 官方直连源移除隐式镜像回退；本地内核导入自动核对最新/历史/兜底官方及 `.sha256` 摘要，默认拒绝未校验包；压缩包解压增加条目数、单条目/总体积与压缩比限额，跳过目录条目并拒符号链接/重复条目；`geoip.dat` / `geosite.dat` / `wintun.dll` 纳入暂存隔离与原子回滚事务；`.release-cache` 增加 24h TTL 且按 tag 安装优先联网查询；应用自更新下载写入 `.sha256` 回执并在启动安装器前复验，移除 macOS `xattr -d com.apple.quarantine`。
+
+### 🗄️ 数据一致性、编译器诊断与热重载统一 (`#24`)
+- **分片崩溃恢复与凭据唯一约束**：启动扫描按需从 `.bak` 恢复缺失分片再清 `.tmp`/`.bak`；新增按源串行写锁并在替换前 checkpoint/清理 `-wal`/`-shm`；`nodes` 表唯一键升级为含 `fingerprint`（兼容旧库无损迁移与真实指纹回填），同步通过 `RETURNING id` 写 `node_payloads` 且不再静默吞并清理错误。
+- **编译器能力校准与 VP-DSL 完善**：`BackendCompiler::validate` 按小写校验 `GeoSite` 并在 `SingBoxCompiler` 遇未预置分类时直接报错防悬空 `rule_set`；`VpCoreCompiler::compile_vp_dsl` 实现完整字符串转义、递归展开嵌套对象（如 `ws-opts.headers`）并正确解析尾部 `no-resolve` / `src` 选项；模式热切换兜底复用统一暂存→热重载→原子提交/回滚路径。
+
+### 🎯 界面体验、调度自愈与 CI/Release 原子性 (`#25` `#26` `#29`)
+- **策略组抽屉地区过滤修复 & 底栏五卡白话悬停说明**：修复 `手动指定 -> 美国` 等地区筛选受分片兜底截断影响导致节点不可见的问题，补齐 `GB`/`DE` 地区归一化；为系统代理、终端代理、端口代理、局域网代理、TUN 模式五张底栏卡片补全白话悬停提示并解耦窄窗悬停与抽屉点击区。
+- **调度器、托盘退出与剪贴板后台化**：`Scheduler` 增 RAII `RunningGuard`、`watch` 停机信号及拉取/测速失败指数退避；`TaskTracker` 支持锁中毒恢复并只淘汰已完成任务；Linux `gsettings` 逐条校验退出码与转义；`TrayHandle::shutdown_and_wait` 与正常窗口关闭流程替代裸 `process::exit(0)`；剪贴板 Clash/规则解析移入后台线程池并加并发防重入。
+- **多平台 CI 与 Release 门控**：GitHub Actions 权限收敛至 job 级、`checkout` 关闭凭据保留、`cargo --locked` 与测试前置门全开，并在 `finalize-release` 确认 Windows / Linux / macOS / OpenWrt 必需资产到齐后再转正 `Latest`。
+
+---
+
 # 🚀 VProxy v1.17.13 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.13** 正式发布！本版本集中修复 **故障自动切换长期失灵/卡死、智能分流内置规则界面不可见** 以及 **双击节点卡片后状态栏与实际出口/选中高亮不同步** 等高频核心问题：
