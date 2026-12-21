@@ -42,22 +42,24 @@ impl VpCoreCompiler {
 
         if let Some(tun) = val.get("tun").and_then(|v| v.as_object()) {
             if tun.get("enable").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let addr = tun
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("198.18.0.1");
-                let mask = tun
-                    .get("netmask")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("255.255.0.0");
+                let addr = dsl_quote(
+                    tun.get("address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("198.18.0.1"),
+                )?;
+                let mask = dsl_quote(
+                    tun.get("netmask")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("255.255.0.0"),
+                )?;
                 let auto_route = tun
                     .get("auto-route")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let strict = tun.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
                 dsl.push_str("inbound tun {\n");
-                dsl.push_str(&format!("    address: \"{addr}\"\n"));
-                dsl.push_str(&format!("    netmask: \"{mask}\"\n"));
+                dsl.push_str(&format!("    address: {addr}\n"));
+                dsl.push_str(&format!("    netmask: {mask}\n"));
                 dsl.push_str(&format!("    auto_route: {auto_route}\n"));
                 dsl.push_str(&format!("    strict: {strict}\n"));
                 dsl.push_str("}\n\n");
@@ -69,16 +71,18 @@ impl VpCoreCompiler {
             dsl.push_str("// DNS 引擎\n");
             dsl.push_str("dns {\n");
             if let Some(ns) = dns.get("nameserver").and_then(|v| v.as_array()) {
-                let ns_strs: Vec<String> = ns
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| format!("\"{s}\"")))
-                    .collect();
+                let mut ns_strs = Vec::new();
+                for item in ns {
+                    if let Some(s) = item.as_str() {
+                        ns_strs.push(dsl_quote(s)?);
+                    }
+                }
                 if !ns_strs.is_empty() {
                     dsl.push_str(&format!("    nameservers: [{}]\n", ns_strs.join(", ")));
                 }
             }
             if let Some(fake_ip) = dns.get("fake-ip-range").and_then(|v| v.as_str()) {
-                dsl.push_str(&format!("    fake_ip: \"{fake_ip}\"\n"));
+                dsl.push_str(&format!("    fake_ip: {}\n", dsl_quote(fake_ip)?));
             }
             dsl.push_str("}\n\n");
         }
@@ -88,33 +92,42 @@ impl VpCoreCompiler {
             dsl.push_str("// 出站代理节点\n");
             for p in proxies {
                 if let Some(po) = p.as_object() {
-                    let name = po.get("name").and_then(|v| v.as_str()).unwrap_or("node");
-                    let ty = po.get("type").and_then(|v| v.as_str()).unwrap_or("ss");
-                    let server = po.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                    let name =
+                        dsl_quote(po.get("name").and_then(|v| v.as_str()).unwrap_or("node"))?;
+                    let ty = dsl_ident(po.get("type").and_then(|v| v.as_str()).unwrap_or("ss"))?;
+                    let server =
+                        dsl_quote(po.get("server").and_then(|v| v.as_str()).unwrap_or(""))?;
                     let port = po.get("port").and_then(|v| v.as_u64()).unwrap_or(443);
 
-                    dsl.push_str(&format!("node \"{name}\" {ty} {{\n"));
-                    dsl.push_str(&format!("    server: \"{server}\"\n"));
+                    dsl.push_str(&format!("node {name} {ty} {{\n"));
+                    dsl.push_str(&format!("    server: {server}\n"));
                     dsl.push_str(&format!("    port: {port}\n"));
 
                     for (k, v) in po {
                         if matches!(k.as_str(), "name" | "type" | "server" | "port") {
                             continue;
                         }
+                        let key = dsl_ident(k)?;
                         if let Some(s) = v.as_str() {
-                            dsl.push_str(&format!("    {k}: \"{s}\"\n"));
+                            dsl.push_str(&format!("    {key}: {}\n", dsl_quote(s)?));
                         } else if let Some(b) = v.as_bool() {
-                            dsl.push_str(&format!("    {k}: {b}\n"));
+                            dsl.push_str(&format!("    {key}: {b}\n"));
+                        } else if let Some(n) = v.as_i64() {
+                            dsl.push_str(&format!("    {key}: {n}\n"));
                         } else if let Some(n) = v.as_u64() {
-                            dsl.push_str(&format!("    {k}: {n}\n"));
+                            dsl.push_str(&format!("    {key}: {n}\n"));
+                        } else if let Some(f) = v.as_f64() {
+                            dsl.push_str(&format!("    {key}: {f}\n"));
                         } else if let Some(arr) = v.as_array() {
-                            let items: Vec<String> = arr
-                                .iter()
-                                .filter_map(|item| item.as_str().map(|s| format!("\"{s}\"")))
-                                .collect();
-                            if !items.is_empty() {
-                                dsl.push_str(&format!("    {k}: [{}]\n", items.join(", ")));
+                            let mut items = Vec::new();
+                            for item in arr {
+                                items.push(dsl_scalar(item)?);
                             }
+                            if !items.is_empty() {
+                                dsl.push_str(&format!("    {key}: [{}]\n", items.join(", ")));
+                            }
+                        } else if let Some(obj) = v.as_object() {
+                            emit_dsl_object(&mut dsl, key, obj, 1)?;
                         }
                     }
                     dsl.push_str("}\n\n");
@@ -127,32 +140,37 @@ impl VpCoreCompiler {
             dsl.push_str("// 策略组与选路仲裁\n");
             for g in groups {
                 if let Some(go) = g.as_object() {
-                    let name = go.get("name").and_then(|v| v.as_str()).unwrap_or("PROXY");
-                    let ty = go
+                    let name =
+                        dsl_quote(go.get("name").and_then(|v| v.as_str()).unwrap_or("PROXY"))?;
+                    let ty_raw = go
                         .get("type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("select")
                         .replace('-', "_");
-                    let fallback = go
-                        .get("fallback")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("DIRECT");
+                    let ty = dsl_ident(&ty_raw)?;
+                    let fallback = dsl_quote(
+                        go.get("fallback")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("DIRECT"),
+                    )?;
 
-                    dsl.push_str(&format!("group \"{name}\" {ty} {{\n"));
+                    dsl.push_str(&format!("group {name} {ty} {{\n"));
                     if let Some(members) = go.get("proxies").and_then(|v| v.as_array()) {
-                        let m_strs: Vec<String> = members
-                            .iter()
-                            .filter_map(|m| m.as_str().map(|s| format!("\"{s}\"")))
-                            .collect();
+                        let mut m_strs = Vec::new();
+                        for m in members {
+                            if let Some(s) = m.as_str() {
+                                m_strs.push(dsl_quote(s)?);
+                            }
+                        }
                         dsl.push_str(&format!("    members: [{}]\n", m_strs.join(", ")));
                     }
                     if let Some(filter) = go.get("filter").and_then(|v| v.as_str()) {
-                        dsl.push_str(&format!("    filter: \"{filter}\"\n"));
+                        dsl.push_str(&format!("    filter: {}\n", dsl_quote(filter)?));
                     }
                     if let Some(exclude) = go.get("exclude-filter").and_then(|v| v.as_str()) {
-                        dsl.push_str(&format!("    exclude_filter: \"{exclude}\"\n"));
+                        dsl.push_str(&format!("    exclude_filter: {}\n", dsl_quote(exclude)?));
                     }
-                    dsl.push_str(&format!("    fallback: \"{fallback}\"\n"));
+                    dsl.push_str(&format!("    fallback: {fallback}\n"));
                     dsl.push_str("}\n\n");
                 }
             }
@@ -164,17 +182,13 @@ impl VpCoreCompiler {
             dsl.push_str("route {\n");
             for r in rules {
                 if let Some(s) = r.as_str() {
-                    let trimmed = s.trim();
-                    if let Some((cond, target)) = trimmed.rsplit_once(',') {
-                        let cond = cond.trim();
-                        let target = target.trim();
+                    if let Some((cond, target)) = parse_dsl_rule_line(s) {
+                        ensure_dsl_single_line(&cond, "规则条件")?;
                         if cond.eq_ignore_ascii_case("MATCH") {
-                            dsl.push_str(&format!("    _ => \"{target}\"\n"));
+                            dsl.push_str(&format!("    _ => {}\n", dsl_quote(&target)?));
                         } else {
-                            dsl.push_str(&format!("    {cond} => \"{target}\"\n"));
+                            dsl.push_str(&format!("    {cond} => {}\n", dsl_quote(&target)?));
                         }
-                    } else if trimmed.eq_ignore_ascii_case("MATCH") {
-                        dsl.push_str("    _ => \"PROXY\"\n");
                     }
                 } else if let Some(obj) = r.as_object() {
                     let expr = obj
@@ -188,7 +202,8 @@ impl VpCoreCompiler {
                         .and_then(|v| v.as_str())
                         .unwrap_or("DIRECT");
                     if !expr.is_empty() {
-                        dsl.push_str(&format!("    {expr} => \"{target}\"\n"));
+                        ensure_dsl_single_line(expr, "CEL 表达式")?;
+                        dsl.push_str(&format!("    {expr} => {}\n", dsl_quote(target)?));
                     }
                 }
             }
@@ -197,6 +212,116 @@ impl VpCoreCompiler {
 
         Ok(dsl)
     }
+}
+
+fn dsl_quote(raw: &str) -> Result<String> {
+    if raw.contains('\0') {
+        anyhow::bail!("VP-DSL 字符串包含非法 NUL 字节");
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn dsl_ident(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!("VP-DSL 包含非法键名/类型标识: {raw}");
+    }
+    Ok(trimmed)
+}
+
+fn emit_dsl_object(
+    dsl: &mut String,
+    key: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+) -> Result<()> {
+    let indent = "    ".repeat(depth);
+    let inner_indent = "    ".repeat(depth + 1);
+    dsl.push_str(&format!("{indent}{key} {{\n"));
+    for (ok, ov) in obj {
+        if ov.is_null() {
+            continue;
+        }
+        let okey = dsl_ident(ok)?;
+        if let Some(nested) = ov.as_object() {
+            emit_dsl_object(dsl, okey, nested, depth + 1)?;
+        } else if let Some(arr) = ov.as_array() {
+            let mut items = Vec::new();
+            for item in arr {
+                if !item.is_null() {
+                    items.push(dsl_scalar(item)?);
+                }
+            }
+            if !items.is_empty() {
+                dsl.push_str(&format!("{inner_indent}{okey}: [{}]\n", items.join(", ")));
+            }
+        } else {
+            dsl.push_str(&format!("{inner_indent}{okey}: {}\n", dsl_scalar(ov)?));
+        }
+    }
+    dsl.push_str(&format!("{indent}}}\n"));
+    Ok(())
+}
+
+fn ensure_dsl_single_line(raw: &str, label: &str) -> Result<()> {
+    if raw.contains(['\0', '\r', '\n']) {
+        anyhow::bail!("VP-DSL {label} 包含非法换行或空字节");
+    }
+    Ok(())
+}
+
+fn dsl_scalar(value: &serde_json::Value) -> Result<String> {
+    match value {
+        serde_json::Value::String(s) => dsl_quote(s),
+        serde_json::Value::Bool(b) => Ok(b.to_string()),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        _ => dsl_quote(&value.to_string()),
+    }
+}
+
+fn parse_dsl_rule_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("MATCH") {
+        return Some(("MATCH".to_string(), "PROXY".to_string()));
+    }
+    let mut parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    while parts.len() >= 3
+        && parts
+            .last()
+            .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve") || p.eq_ignore_ascii_case("src"))
+    {
+        parts.pop();
+    }
+    let target = parts.pop()?.trim().to_string();
+    let cond = parts.join(",");
+    if target.is_empty() || cond.is_empty() {
+        return None;
+    }
+    Some((cond, target))
 }
 
 impl BackendCompiler for VpCoreCompiler {
@@ -1497,5 +1622,38 @@ rules:
             "compiled YAML must not emit duplicate snake_case fake_ip_range:\n{yaml}"
         );
         assert!(yaml.contains("enhanced-mode:"));
+    }
+
+    #[test]
+    fn vp_dsl_escapes_strings_and_parses_no_resolve_rules() {
+        assert_eq!(
+            parse_dsl_rule_line("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"),
+            Some(("IP-CIDR,10.0.0.0/8".to_string(), "DIRECT".to_string()))
+        );
+        assert_eq!(
+            parse_dsl_rule_line("IP-CIDR,192.168.1.0/24,DIRECT,no-resolve,src"),
+            Some(("IP-CIDR,192.168.1.0/24".to_string(), "DIRECT".to_string()))
+        );
+        assert_eq!(parse_dsl_rule_line("DOMAIN,a.com,"), None);
+        let node = Node {
+            name: "Quote \"Node\" \\ Line1\nLine2".into(),
+            ..test_node(
+                "ss",
+                json!({
+                    "cipher": "aes-128-gcm",
+                    "password": "p\"a\\s\ns"
+                }),
+            )
+        };
+        let options = MihomoConfigOptions {
+            mixed_port: 7890,
+            controller_port: 9090,
+            ..Default::default()
+        };
+        let plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&node));
+        let dsl = VpCoreCompiler.compile_vp_dsl(&plan).expect("compile dsl");
+        assert!(dsl.contains("\\\"Node\\\" \\\\ Line1"), "{dsl}");
+        assert!(dsl.contains("password: \"p\\\"a\\\\s\\ns\""), "{dsl}");
+        assert!(!dsl.contains("=> \"no-resolve\""), "{dsl}");
     }
 }

@@ -53,19 +53,22 @@ impl Database {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         n: &Node,
     ) -> Result<()> {
-        sqlx::query(
+        let fingerprint = node_fingerprint(n);
+        let effective_id: String = sqlx::query_scalar(
             r#"INSERT INTO nodes
-               (id, source_id, protocol, name, server, port, raw, config, country,
+               (id, source_id, protocol, name, server, port, raw, config, fingerprint, country,
                 latency_ms, latency_ok, download_kbps, latency_kernel,
                 latency_test_kind, latency_tested_at, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, '', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, '', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT DO UPDATE SET
                  source_id=excluded.source_id, protocol=excluded.protocol, name=excluded.name,
                  server=excluded.server, port=excluded.port, raw='', config='{}',
-                 country=excluded.country, latency_ms=excluded.latency_ms, latency_ok=excluded.latency_ok,
+                 fingerprint=excluded.fingerprint, country=excluded.country,
+                 latency_ms=excluded.latency_ms, latency_ok=excluded.latency_ok,
                  download_kbps=excluded.download_kbps, latency_kernel=excluded.latency_kernel,
                  latency_test_kind=excluded.latency_test_kind, latency_tested_at=excluded.latency_tested_at,
-                 updated_at=excluded.updated_at"#,
+                 updated_at=excluded.updated_at
+               RETURNING id"#,
         )
         .bind(&n.id)
         .bind(&n.source_id)
@@ -73,6 +76,7 @@ impl Database {
         .bind(&n.name)
         .bind(&n.server)
         .bind(n.port as i64)
+        .bind(&fingerprint)
         .bind(&n.country)
         .bind(n.latency_ms)
         .bind(n.latency_ok.map(|v| v as i64))
@@ -82,7 +86,7 @@ impl Database {
         .bind(n.latency_tested_at.map(|v| v.to_rfc3339()))
         .bind(n.created_at.to_rfc3339())
         .bind(n.updated_at.to_rfc3339())
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         let config_str = n.config.to_string();
@@ -92,7 +96,7 @@ impl Database {
                ON CONFLICT(node_id) DO UPDATE SET
                  raw=excluded.raw, config=excluded.config"#,
         )
-        .bind(&n.id)
+        .bind(&effective_id)
         .bind(&n.raw)
         .bind(config_str)
         .execute(&mut **tx)
@@ -314,7 +318,7 @@ impl Database {
             if !value.eq_ignore_ascii_case("all") {
                 if value.eq_ignore_ascii_case("OTHER") {
                     where_sql.push_str(
-                        " AND (country IS NULL OR country NOT IN \
+                        " AND (country IS NULL OR upper(country) NOT IN \
                          ('HK','JP','US','SG','TW','KR','GB','DE'))",
                     );
                 } else {
@@ -1311,10 +1315,10 @@ impl Database {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            let _ = sqlx::query("DELETE FROM node_payloads WHERE node_id = ?")
+            sqlx::query("DELETE FROM node_payloads WHERE node_id = ?")
                 .bind(id)
                 .execute(&mut *tx)
-                .await;
+                .await?;
             tx.commit().await?;
             if affected > 0 {
                 self.invalidate_node_index().await;
@@ -1333,9 +1337,9 @@ impl Database {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            let _ = sqlx::query("DELETE FROM node_payloads")
+            sqlx::query("DELETE FROM node_payloads")
                 .execute(&mut *tx)
-                .await;
+                .await?;
             tx.commit().await?;
         }
         self.invalidate_node_index().await;
@@ -1350,9 +1354,9 @@ impl Database {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let _ = sqlx::query("DELETE FROM node_payloads")
+        sqlx::query("DELETE FROM node_payloads")
             .execute(&mut *tx)
-            .await;
+            .await?;
         tx.commit().await?;
         let now = chrono::Utc::now().to_rfc3339();
         let _ = sqlx::query("UPDATE sources SET last_node_count = 0, updated_at = ? WHERE id = ?")
@@ -1425,7 +1429,7 @@ impl Database {
                         query2 = query2.bind(id);
                     }
                     let res = query1.execute(&mut *tx).await?;
-                    let _ = query2.execute(&mut *tx).await;
+                    query2.execute(&mut *tx).await?;
                     deleted += res.rows_affected();
                 }
                 tx.commit().await?;
@@ -1489,7 +1493,7 @@ impl Database {
                         for id in chunk {
                             query = query.bind(id);
                         }
-                        let _ = query.execute(&mut *tx).await;
+                        query.execute(&mut *tx).await?;
                     }
                 }
                 tx.commit().await?;
@@ -1553,8 +1557,10 @@ impl Database {
                     query1 = query1.bind(id);
                     query2 = query2.bind(id);
                 }
-                let res = query1.execute(&pool).await?;
-                let _ = query2.execute(&pool).await;
+                let mut tx = pool.begin().await?;
+                let res = query1.execute(&mut *tx).await?;
+                query2.execute(&mut *tx).await?;
+                tx.commit().await?;
                 deleted += res.rows_affected();
             }
         }
@@ -1754,7 +1760,7 @@ impl Database {
                 for id in chunk {
                     payloads = payloads.bind(id);
                 }
-                let _ = payloads.execute(&mut *tx).await;
+                payloads.execute(&mut *tx).await?;
                 tx.commit().await?;
             }
         }
@@ -1798,10 +1804,13 @@ impl Database {
             }
         }
 
+        let stem = Self::node_db_stem(Some(source_id));
+        let source_lock = self.source_write_lock(&stem);
+        let _source_guard = source_lock.lock().await;
         let destination = self.node_db_path(Some(source_id));
         let temporary = self
             .node_root
-            .join(format!(".{source_id}-{}.tmp", Uuid::new_v4()));
+            .join(format!(".{stem}-{}.tmp", Uuid::new_v4()));
         let temp_url = format!(
             "sqlite://{}?mode=rwc",
             temporary.to_string_lossy().replace('\\', "/")
@@ -1816,25 +1825,33 @@ impl Database {
             .await?;
         Self::migrate_node_pool(&temp_pool).await?;
 
-        let old_pool = match self.take_node_pool(Some(source_id)).await? {
-            Some(pool) => pool,
-            None => Self::connect_node_pool(&destination).await?,
+        let old_pool = if destination.exists() {
+            Some(match self.take_node_pool(Some(source_id)).await? {
+                Some(pool) => pool,
+                None => Self::connect_node_pool(&destination).await?,
+            })
+        } else {
+            None
         };
 
-        let existing = sqlx::query(
-            r#"SELECT n.id, n.protocol, n.server, n.port, n.name,
-                      COALESCE(NULLIF(p.config, ''), n.config, '{}') AS config,
-                      COALESCE(NULLIF(p.raw, ''), n.raw, '') AS raw,
-                      n.country, n.created_at, n.updated_at,
-                      n.latency_ms, n.latency_ok, n.download_kbps,
-                      n.latency_kernel, n.latency_test_kind, n.latency_tested_at
-               FROM nodes n
-               LEFT JOIN node_payloads p ON n.id = p.node_id
-               WHERE n.source_id = ?"#,
-        )
-        .bind(source_id)
-        .fetch_all(&old_pool)
-        .await?;
+        let existing = if let Some(ref pool) = old_pool {
+            sqlx::query(
+                r#"SELECT n.id, n.protocol, n.server, n.port, n.name,
+                          COALESCE(NULLIF(p.config, ''), n.config, '{}') AS config,
+                          COALESCE(NULLIF(p.raw, ''), n.raw, '') AS raw,
+                          n.country, n.created_at, n.updated_at,
+                          n.latency_ms, n.latency_ok, n.download_kbps,
+                          n.latency_kernel, n.latency_test_kind, n.latency_tested_at
+                   FROM nodes n
+                   LEFT JOIN node_payloads p ON n.id = p.node_id
+                   WHERE n.source_id = ?"#,
+            )
+            .bind(source_id)
+            .fetch_all(pool)
+            .await?
+        } else {
+            Vec::new()
+        };
         let (pinned_id, pinned_snapshot) = self.pinned_selection().await;
         let mut preserved: std::collections::HashMap<String, PreservedLatency> =
             std::collections::HashMap::with_capacity(existing.len());
@@ -1957,11 +1974,32 @@ impl Database {
             .execute(&temp_pool)
             .await?;
         temp_pool.close().await;
-        old_pool.close().await;
+        if let Some(old_pool) = old_pool {
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&old_pool)
+                .await;
+            old_pool.close().await;
+        }
+        // 清理构建期间可能被读者重新打开并缓存的连接池句柄
+        if let Ok(Some(reopened)) = self.take_node_pool(Some(source_id)).await {
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&reopened)
+                .await;
+            reopened.close().await;
+        }
+        let remove_wal_sidecars = |db_path: &std::path::Path| {
+            for suffix in ["-wal", "-shm"] {
+                let mut os = db_path.as_os_str().to_os_string();
+                os.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(os));
+            }
+        };
+        remove_wal_sidecars(&temporary);
         if destination.exists() {
+            remove_wal_sidecars(&destination);
             let backup = self
                 .node_root
-                .join(format!(".{source_id}-{}.bak", Uuid::new_v4()));
+                .join(format!(".{stem}-{}.bak", Uuid::new_v4()));
             std::fs::rename(&destination, &backup)?;
             if let Err(error) = std::fs::rename(&temporary, &destination) {
                 let _ = std::fs::rename(&backup, &destination);
@@ -2436,6 +2474,118 @@ mod tests {
         assert!(db.find_node_by_name("").await.unwrap().is_none());
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn same_endpoint_and_name_with_different_credentials_both_persist() {
+        let dir = std::env::temp_dir().join(format!("vproxy-cred-uniq-{}", uuid::Uuid::new_v4()));
+        let db = Database::connect(&dir.join("vproxy.db").to_string_lossy())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let n1 = Node {
+            id: "n-cred-1".into(),
+            source_id: None,
+            protocol: "ss".into(),
+            name: "SameName".into(),
+            server: "1.2.3.4".into(),
+            port: 8388,
+            raw: "ss://1".into(),
+            config: serde_json::json!({"cipher": "aes-128-gcm", "password": "pw1"}),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let n2 = Node {
+            id: "n-cred-2".into(),
+            raw: "ss://2".into(),
+            config: serde_json::json!({"cipher": "aes-128-gcm", "password": "pw2"}),
+            ..n1.clone()
+        };
+        let stored = db.import_nodes(&[n1, n2]).await.unwrap();
+        assert_eq!(stored, 2);
+        let loaded = db.load_nodes(None).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_nodes_table_without_fingerprint_or_extra_cols_migrates_without_duplication() {
+        let dir = std::env::temp_dir().join(format!("vproxy-legacy-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            db_path.to_string_lossy().replace('\\', "/")
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str(&url).unwrap())
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"CREATE TABLE nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                source_id TEXT,
+                protocol TEXT NOT NULL,
+                name TEXT NOT NULL,
+                server TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                raw TEXT NOT NULL DEFAULT '',
+                config TEXT NOT NULL DEFAULT '{}',
+                country TEXT,
+                latency_ms INTEGER,
+                latency_ok INTEGER,
+                latency_tested_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(protocol, server, port, name)
+            )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cfg = serde_json::json!({"cipher": "aes-128-gcm", "password": "pw1"}).to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO nodes (id, source_id, protocol, name, server, port, raw, config, created_at, updated_at)
+             VALUES ('legacy-id-1', NULL, 'ss', 'LegacyNode', '1.2.3.4', 8388, 'ss://1', ?, ?, ?)",
+        )
+        .bind(&cfg)
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        Database::migrate_node_pool(&pool).await.unwrap();
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(ddl.contains("fingerprint"), "{ddl}");
+        let fp: String =
+            sqlx::query_scalar("SELECT fingerprint FROM nodes WHERE id = 'legacy-id-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            fp.starts_with("v2:"),
+            "expected backfilled v2 fingerprint, got {fp}"
+        );
+
+        pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

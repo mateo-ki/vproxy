@@ -198,13 +198,12 @@ impl BackendCompiler for SingBoxCompiler {
                             "category-ads-all" => ("geosite-category-ads-all", GEOSITE_ADS_URL),
                             "gfw" => ("geosite-gfw", GEOSITE_GFW_URL),
                             _ => {
-                                tracing::warn!("Sing-box 缺少预置远程 rule-set: {category}");
-                                (category.as_str(), "")
+                                return Err(anyhow!(
+                                    "Sing-box 缺少预置规则集，无法编译 geosite:{category}"
+                                ));
                             }
                         };
-                        if !url.is_empty() {
-                            push_rule_set(&mut rule_sets, &mut seen_rule_sets, tag, url);
-                        }
+                        push_rule_set(&mut rule_sets, &mut seen_rule_sets, tag, url);
                         rule_obj.insert("rule_set".into(), json!([tag]));
                     }
                     IRMatcher::GeoIp(country) => {
@@ -975,5 +974,27 @@ mod shadowtls_export_tests {
             .unwrap()
             .iter()
             .any(|r| r["rule_set"] == json!(["geosite-gfw"]) && r["server"] == "fakeip"));
+    }
+
+    #[test]
+    fn unknown_geosite_category_errors_instead_of_dangling_rule_set() {
+        let mut node = test_node(json!({
+            "type": "hysteria2",
+            "server": "1.2.3.4",
+            "port": 443,
+            "password": "pass",
+            "name": "hy2-node"
+        }));
+        node.protocol = "hysteria2".into();
+        let opts = MihomoConfigOptions {
+            rules: vec![crate::proxy::TrafficRule {
+                matcher: crate::proxy::RuleMatcher::GeoSite("nonexistent-cat".into()),
+                action: crate::proxy::RuleAction::Proxy,
+            }],
+            ..Default::default()
+        };
+        let plan = lower_options_to_ir(&opts, Some(&node));
+        let err = SingBoxCompiler::new().compile(&plan).unwrap_err();
+        assert!(err.to_string().contains("nonexistent-cat"), "{err}");
     }
 }

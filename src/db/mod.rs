@@ -36,6 +36,10 @@ pub struct Database {
     /// 解决跨分片无条件扫描导致筛选极慢的瓶颈，使节点池多维过滤、排序与分页达到 1ms 级极速响应。
     pub(crate) node_summaries_cache:
         std::sync::Arc<tokio::sync::RwLock<Option<std::sync::Arc<Vec<NodeSummary>>>>>,
+    /// 同一分片库写入互斥锁（按 stem 维度串行化 replace/accumulate，避免并发重命名 .bak/.tmp）。
+    pub(crate) source_write_locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
 }
 
 impl Database {
@@ -72,17 +76,9 @@ impl Database {
         };
         std::fs::create_dir_all(&node_root)
             .with_context(|| format!("create subscription db dir {}", node_root.display()))?;
-        // 自动清理订阅目录下由于异常关机或崩溃遗留的历史临时文件，释放磁盘
-        if let Ok(entries) = std::fs::read_dir(&node_root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with('.') && (name.ends_with(".tmp") || name.ends_with(".bak")) {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-            }
-        }
+        // 启动崩溃恢复 + 残留清理：若上次替换分片时在 rename(.bak) 与 rename(.tmp -> target) 之间崩溃，
+        // 先用 `.{source_id}-{uuid}.bak` 还原缺失的分片 `.db`，确认目标存在后再清掉残留的 `.tmp` / `.bak`。
+        recover_or_prune_subscription_temp_files(&node_root);
         let db = Self {
             pool,
             node_root,
@@ -90,6 +86,9 @@ impl Database {
                 std::sync::Mutex::new(std::collections::HashMap::new()),
             ),
             node_summaries_cache: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+            source_write_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         };
         db.migrate().await?;
         let _ = db.prune_telemetry().await;
@@ -117,6 +116,17 @@ impl Database {
     pub async fn invalidate_node_cache(&self) {
         let mut cache = self.node_summaries_cache.write().await;
         *cache = None;
+    }
+
+    /// 按分片 stem 获取或创建异步写入锁。
+    pub(crate) fn source_write_lock(&self, stem: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .source_write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(stem.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 节点库缓存键：`None`（未分组）用固定哨兵，避免与真实来源 id 撞车。
@@ -433,6 +443,126 @@ pub(crate) fn dedupe_keep_score(n: &Node) -> i64 {
     score += name_quality_score(&n.name) as i64;
     score += n.updated_at.timestamp() / 1_000_000;
     score
+}
+
+/// 恢复崩溃中断的订阅分片备份 `.{source_id}-{uuid}.bak`（仅当目标 `.db` 缺失时按最新修改时间还原），
+/// 并在确认目标存在后清理残留的 `.tmp` / `.tmp-wal` / `.tmp-shm` / `.bak` 临时文件。
+pub(crate) fn recover_or_prune_subscription_temp_files(node_root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(node_root) else {
+        return;
+    };
+    let mut backups: std::collections::HashMap<
+        std::path::PathBuf,
+        Vec<(std::time::SystemTime, std::path::PathBuf)>,
+    > = std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with('.') {
+            continue;
+        }
+        if let Some(inner) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".bak")) {
+            // 格式：.{source_id}-{36位uuid}.bak；严格要求 source_id 本身合法，避免畸形名字回落到 __ungrouped__.db
+            if inner.len() > 37 && inner.as_bytes()[inner.len() - 37] == b'-' {
+                let maybe_uuid = &inner[inner.len() - 36..];
+                if uuid::Uuid::parse_str(maybe_uuid).is_ok() {
+                    let source_id = &inner[..inner.len() - 37];
+                    if Database::node_db_stem(Some(source_id)) == source_id {
+                        let target = node_root.join(format!("{source_id}.db"));
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        backups.entry(target).or_default().push((mtime, p));
+                        continue;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(p);
+        } else if name.ends_with(".tmp") || name.ends_with(".tmp-wal") || name.ends_with(".tmp-shm")
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    for (target, mut candidates) in backups {
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut iter = candidates.into_iter();
+        if !target.exists() {
+            if let Some((_, newest)) = iter.next() {
+                match std::fs::rename(&newest, &target) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            target = %target.display(),
+                            "检测到订阅分片缺失，已从最新 .bak 备份自动恢复"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, target = %target.display(), "从 .bak 恢复订阅分片失败");
+                        let _ = std::fs::remove_file(newest);
+                    }
+                }
+            }
+        }
+        for (_, stale) in iter {
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+}
+
+#[cfg(test)]
+mod temp_recovery_tests {
+    use super::recover_or_prune_subscription_temp_files;
+
+    #[test]
+    fn restores_missing_shard_from_bak_and_prunes_stale_temp_files() {
+        let dir = std::env::temp_dir().join(format!("vproxy-bak-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let uuid_id = uuid::Uuid::new_v4().to_string();
+        let bak_old = dir.join(format!(".{uuid_id}-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::write(&bak_old, b"shard-old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let bak_new = dir.join(format!(".{uuid_id}-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::write(&bak_new, b"shard-new").unwrap();
+
+        let existing_db = dir.join("src-b.db");
+        std::fs::write(&existing_db, b"shard-b-new").unwrap();
+        let bak_stale = dir.join(format!(".src-b-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::write(&bak_stale, b"shard-b-old").unwrap();
+
+        let bak_bad = dir.join(format!("..bad-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::write(&bak_bad, b"malformed").unwrap();
+
+        let tmp_stale = dir.join(".src-c-tmp.tmp");
+        let tmp_wal = dir.join(".src-c-tmp.tmp-wal");
+        let tmp_shm = dir.join(".src-c-tmp.tmp-shm");
+        std::fs::write(&tmp_stale, b"partial").unwrap();
+        std::fs::write(&tmp_wal, b"wal").unwrap();
+        std::fs::write(&tmp_shm, b"shm").unwrap();
+
+        recover_or_prune_subscription_temp_files(&dir);
+
+        assert_eq!(
+            std::fs::read(dir.join(format!("{uuid_id}.db"))).unwrap(),
+            b"shard-new"
+        );
+        assert!(!bak_old.exists());
+        assert!(!bak_new.exists());
+        assert_eq!(std::fs::read(&existing_db).unwrap(), b"shard-b-new");
+        assert!(!bak_stale.exists());
+        assert!(!bak_bad.exists());
+        assert!(!dir
+            .join(format!("{}.db", crate::db::UNGROUPED_SOURCE_ID))
+            .exists());
+        assert!(!tmp_stale.exists());
+        assert!(!tmp_wal.exists());
+        assert!(!tmp_shm.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ pub trait BackendCompiler: Send + Sync {
         let caps = self.capabilities();
 
         // 校验 TUN 支持
-        if plan.inbounds.mode == crate::proxy::ProxyMode::Tun && !caps.supports_tun {
+        if plan.inbounds.mode.has_tun() && !caps.supports_tun {
             diagnostics.push(CompilationDiagnostic {
                 severity: DiagnosticSeverity::Error,
                 message: format!(
@@ -99,8 +99,34 @@ pub trait BackendCompiler: Send + Sync {
             });
         }
 
+        // 校验端口映射在不支持策略组内核上的语义差异
+        if !caps.supports_proxy_groups && plan.inbounds.port_mappings.iter().any(|m| m.enabled) {
+            diagnostics.push(CompilationDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "内核 {} 不支持独立端口映射节点路由，附加端口将统一走主节点",
+                    self.kernel().display_name()
+                ),
+                rule_index: None,
+            });
+        }
+
         // 遍历规则检查匹配器能力
         for (idx, rule) in plan.rules.iter().enumerate() {
+            if !caps.supports_proxy_groups {
+                if let crate::proxy::ir::IRAction::Proxy(Some(group)) = &rule.action {
+                    if !group.eq_ignore_ascii_case("PROXY") {
+                        diagnostics.push(CompilationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            message: format!(
+                                "内核 {} 不支持策略组「{group}」，该规则将统一路由至主节点",
+                                self.kernel().display_name()
+                            ),
+                            rule_index: Some(idx),
+                        });
+                    }
+                }
+            }
             for matcher in &rule.matchers {
                 match matcher {
                     IRMatcher::ProcessName(name) if !caps.supports_process_name => {
@@ -125,9 +151,10 @@ pub trait BackendCompiler: Send + Sync {
                     }
                     IRMatcher::GeoSite(category) => {
                         if let Some(ref allowed) = caps.supported_geosite_categories {
-                            if !allowed.contains(category) {
+                            let normalized = category.to_ascii_lowercase();
+                            if !allowed.contains(&normalized) && !allowed.contains(category) {
                                 diagnostics.push(CompilationDiagnostic {
-                                    severity: DiagnosticSeverity::Warning,
+                                    severity: DiagnosticSeverity::Error,
                                     message: format!(
                                         "内核 {} 缺少预置规则集: geosite:{category}",
                                         self.kernel().display_name()

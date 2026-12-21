@@ -2183,13 +2183,28 @@ impl ProxyManager {
                     with_controller_auth(client.patch(&url).json(&payload), &controller_secret);
                 match request.send().await {
                     Ok(response) if response.status().is_success() => {
-                        // 同步持久化修改工作目录内的 config.yaml
+                        // 同步持久化修改工作目录内的 config.yaml（暂存写入 + 原子替换）
                         if let Ok(content) = tokio::fs::read_to_string(&config_path).await {
                             if let Ok(re) = regex::Regex::new(r"(?m)^(\s*mode\s*:\s*).*$") {
                                 let new_content = re
                                     .replace(&content, format!("${{1}}{mode_str}"))
                                     .to_string();
-                                let _ = tokio::fs::write(&config_path, &new_content).await;
+                                let staged = config_path
+                                    .with_file_name(format!(".mode-{}.yaml", Uuid::new_v4()));
+                                let mut opts = tokio::fs::OpenOptions::new();
+                                opts.write(true).create_new(true);
+                                #[cfg(unix)]
+                                opts.mode(0o600);
+                                if let Ok(mut f) = opts.open(&staged).await {
+                                    use tokio::io::AsyncWriteExt;
+                                    if f.write_all(new_content.as_bytes()).await.is_ok()
+                                        && f.flush().await.is_ok()
+                                    {
+                                        drop(f);
+                                        let _ = tokio::fs::rename(&staged, &config_path).await;
+                                    }
+                                }
+                                let _ = tokio::fs::remove_file(&staged).await;
                             }
                         }
                         true
@@ -2200,28 +2215,21 @@ impl ProxyManager {
                             kernel = %kernel.display_name(),
                             "内核 PATCH /configs 模式热切失败，尝试回退热重载"
                         );
-                        // VP-Core 优雅兜底：若运行的旧二进制无 PATCH 路由，自动重写配置并走 PUT /configs
+                        // VP-Core 优雅兜底：若运行的旧二进制无 PATCH 路由，经统一暂存→热重载→原子提交/回滚通道
                         if kernel == KernelKind::VpCore {
                             if let Ok(content) = tokio::fs::read_to_string(&config_path).await {
                                 if let Ok(re) = regex::Regex::new(r"(?m)^(\s*mode\s*:\s*).*$") {
                                     let new_content = re
                                         .replace(&content, format!("${{1}}{mode_str}"))
                                         .to_string();
-                                    let _ = tokio::fs::write(&config_path, &new_content).await;
-                                    let put_url = format!(
-                                        "http://127.0.0.1:{controller_port}/configs?force=true"
-                                    );
-                                    let put_payload =
-                                        controller_reload_payload(&config_path, &new_content);
-                                    let put_req = with_controller_auth(
-                                        client.put(&put_url).json(&put_payload),
+                                    reload_controller_config(
+                                        controller_port,
                                         &controller_secret,
-                                    );
-                                    if let Ok(resp) = put_req.send().await {
-                                        resp.status().is_success()
-                                    } else {
-                                        false
-                                    }
+                                        &config_path,
+                                        &new_content,
+                                    )
+                                    .await
+                                    .is_ok()
                                 } else {
                                     false
                                 }

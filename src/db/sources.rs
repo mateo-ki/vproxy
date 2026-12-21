@@ -184,6 +184,10 @@ impl Database {
             return Ok(true);
         }
 
+        let stem = Self::node_db_stem(Some(id));
+        let source_lock = self.source_write_lock(&stem);
+        let _source_guard = source_lock.lock().await;
+
         let res = sqlx::query("DELETE FROM sources WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -198,6 +202,26 @@ impl Database {
             if candidate.exists() {
                 std::fs::remove_file(&candidate)
                     .with_context(|| format!("delete subscription db {}", candidate.display()))?;
+            }
+        }
+        // 严格按 `.{stem}-{36位uuid}.{bak,tmp,tmp-wal,tmp-shm}` 清理残留文件，避免误删前缀包含关系的源文件（如 src vs src-b）
+        if let Ok(entries) = std::fs::read_dir(&self.node_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let matched_ext = [".bak", ".tmp", ".tmp-wal", ".tmp-shm"]
+                        .iter()
+                        .find_map(|ext| name.strip_prefix('.').and_then(|s| s.strip_suffix(ext)));
+                    if let Some(inner) = matched_ext {
+                        if inner.len() > 37 && inner.as_bytes()[inner.len() - 37] == b'-' {
+                            let file_stem = &inner[..inner.len() - 37];
+                            let maybe_uuid = &inner[inner.len() - 36..];
+                            if file_stem == stem && uuid::Uuid::parse_str(maybe_uuid).is_ok() {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                    }
+                }
             }
         }
         // 这个源的分片库已经没了，索引里那一截也必须跟着作废。

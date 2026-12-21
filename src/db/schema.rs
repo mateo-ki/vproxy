@@ -14,6 +14,7 @@ impl Database {
                 port INTEGER NOT NULL,
                 raw TEXT NOT NULL DEFAULT '',
                 config TEXT NOT NULL DEFAULT '{}',
+                fingerprint TEXT NOT NULL DEFAULT '',
                 country TEXT,
                 latency_ms INTEGER,
                 latency_ok INTEGER,
@@ -23,11 +24,31 @@ impl Database {
                 latency_tested_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                UNIQUE(protocol, server, port, name)
+                UNIQUE(protocol, server, port, name, fingerprint)
             )"#,
         )
         .execute(pool)
         .await?;
+
+        // 旧分片表可能缺少后续演进列或缺少 fingerprint 唯一约束：
+        // 先补齐缺失列并建好 node_payloads，再重建表将唯一键升级为 (protocol, server, port, name, fingerprint)，
+        // 并按真实连接配置回填 fingerprint，避免旧库节点与再次导入冲突产生重复行。
+        let cols: Vec<String> = sqlx::query("PRAGMA table_info(nodes)")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .filter_map(|row| sqlx::Row::try_get::<String, _>(&row, "name").ok())
+            .collect();
+        for (col, ty) in [
+            ("latency_kernel", "TEXT"),
+            ("latency_test_kind", "TEXT"),
+            ("download_kbps", "REAL"),
+        ] {
+            if !cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                let ddl = format!("ALTER TABLE nodes ADD COLUMN {col} {ty}");
+                let _ = sqlx::query(&ddl).execute(pool).await;
+            }
+        }
 
         // 纵向分表：Payload 分离（存储大字段 raw 与 config）
         sqlx::query(
@@ -39,6 +60,119 @@ impl Database {
         )
         .execute(pool)
         .await?;
+
+        let existing_ddl: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if existing_ddl
+            .as_deref()
+            .is_some_and(|ddl| !ddl.to_ascii_lowercase().contains("fingerprint"))
+        {
+            let legacy_rows = sqlx::query(
+                r#"SELECT n.id, n.source_id, n.protocol, n.name, n.server, n.port, n.raw,
+                          COALESCE(NULLIF(p.config, ''), n.config, '{}') AS resolved_config,
+                          n.config, n.country, n.latency_ms, n.latency_ok, n.download_kbps,
+                          n.latency_kernel, n.latency_test_kind, n.latency_tested_at,
+                          n.created_at, n.updated_at
+                   FROM nodes n
+                   LEFT JOIN node_payloads p ON n.id = p.node_id"#,
+            )
+            .fetch_all(pool)
+            .await?;
+
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                r#"CREATE TABLE nodes_migrated (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    source_id TEXT,
+                    protocol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    server TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    raw TEXT NOT NULL DEFAULT '',
+                    config TEXT NOT NULL DEFAULT '{}',
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    country TEXT,
+                    latency_ms INTEGER,
+                    latency_ok INTEGER,
+                    download_kbps REAL,
+                    latency_kernel TEXT,
+                    latency_test_kind TEXT,
+                    latency_tested_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(protocol, server, port, name, fingerprint)
+                )"#,
+            )
+            .execute(&mut *tx)
+            .await?;
+            for row in legacy_rows {
+                let id: String = sqlx::Row::get(&row, "id");
+                let source_id: Option<String> = sqlx::Row::get(&row, "source_id");
+                let protocol: String = sqlx::Row::get(&row, "protocol");
+                let name: String = sqlx::Row::get(&row, "name");
+                let server: String = sqlx::Row::get(&row, "server");
+                let port: i64 = sqlx::Row::get(&row, "port");
+                let raw: String = sqlx::Row::get(&row, "raw");
+                let cfg_str: String = sqlx::Row::get(&row, "resolved_config");
+                let orig_cfg: String = sqlx::Row::get(&row, "config");
+                let cfg_val: serde_json::Value =
+                    serde_json::from_str(&cfg_str).unwrap_or_else(|_| serde_json::json!({}));
+                let fp = if cfg_val.as_object().is_some_and(|m| !m.is_empty()) {
+                    crate::parser::fingerprint_from_parts(
+                        &protocol,
+                        &server,
+                        port.clamp(0, u16::MAX as i64) as u16,
+                        &cfg_val,
+                    )
+                } else {
+                    id.clone()
+                };
+                let country: Option<String> = sqlx::Row::get(&row, "country");
+                let latency_ms: Option<i64> = sqlx::Row::get(&row, "latency_ms");
+                let latency_ok: Option<i64> = sqlx::Row::get(&row, "latency_ok");
+                let download_kbps: Option<f64> = sqlx::Row::get(&row, "download_kbps");
+                let latency_kernel: Option<String> = sqlx::Row::get(&row, "latency_kernel");
+                let latency_test_kind: Option<String> = sqlx::Row::get(&row, "latency_test_kind");
+                let latency_tested_at: Option<String> = sqlx::Row::get(&row, "latency_tested_at");
+                let created_at: String = sqlx::Row::get(&row, "created_at");
+                let updated_at: String = sqlx::Row::get(&row, "updated_at");
+                sqlx::query(
+                    r#"INSERT OR IGNORE INTO nodes_migrated
+                       (id, source_id, protocol, name, server, port, raw, config, fingerprint,
+                        country, latency_ms, latency_ok, download_kbps, latency_kernel,
+                        latency_test_kind, latency_tested_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                )
+                .bind(id)
+                .bind(source_id)
+                .bind(protocol)
+                .bind(name)
+                .bind(server)
+                .bind(port)
+                .bind(raw)
+                .bind(orig_cfg)
+                .bind(fp)
+                .bind(country)
+                .bind(latency_ms)
+                .bind(latency_ok)
+                .bind(download_kbps)
+                .bind(latency_kernel)
+                .bind(latency_test_kind)
+                .bind(latency_tested_at)
+                .bind(created_at)
+                .bind(updated_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query("DROP TABLE nodes").execute(&mut *tx).await?;
+            sqlx::query("ALTER TABLE nodes_migrated RENAME TO nodes")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
 
         // 迁移既有节点数据库中的载荷至 node_payloads
         let _ = sqlx::query(
