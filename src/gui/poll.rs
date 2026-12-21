@@ -190,6 +190,7 @@ impl VpnApp {
         {
             self.proxy_switch_request = None;
             self.switching_node_id = None;
+            self.failover_switching_node_id = None;
             need_repaint = true;
         }
         let window_hidden = self.parked || self.was_minimized;
@@ -650,12 +651,13 @@ impl VpnApp {
                             self.fetch_history = buckets;
                         }
                         BgMsg::FailoverProbe {
+                            seq,
                             node_id,
                             node_name,
                             ok,
                             latency_ms,
                         } => {
-                            self.handle_failover_probe(node_id, node_name, ok, latency_ms);
+                            self.handle_failover_probe(seq, node_id, node_name, ok, latency_ms);
                         }
                         BgMsg::GistDiscoveryDone(Ok(summary)) => {
                             self.busy = false;
@@ -784,7 +786,12 @@ impl VpnApp {
                         BgMsg::SpeedProgress(progress) => {
                             self.status = format_speedtest_progress(&progress);
                         }
-                        BgMsg::FailoverTarget(outcome) => self.on_failover_target(outcome),
+                        BgMsg::FailoverTarget {
+                            seq,
+                            failed_ids,
+                            exhausted_blacklist,
+                            outcome,
+                        } => self.on_failover_target(seq, failed_ids, exhausted_blacklist, outcome),
                         BgMsg::SelectedNodeSnapshot(node) => {
                             let same_selection = self.selected_proxy_node_id.is_none()
                                 || self.selected_proxy_node_id.as_deref() == Some(node.id.as_str());
@@ -1355,9 +1362,43 @@ impl VpnApp {
                                 continue;
                             }
                             self.kernel_member_switching = false;
+                            let rollback = self
+                                .pending_kernel_group_rollback
+                                .take()
+                                .filter(|(s, _, _)| *s == seq);
+                            let failover_target = self.failover_kernel_target_id.take();
                             match result {
-                                Ok(msg) => self.status = msg,
-                                Err(error) => self.status = error,
+                                Ok(msg) => {
+                                    self.status = msg;
+                                    // 切成员约 3 秒后复核新成员真实端到端连通性。
+                                    self.failover_probe_at = Some(
+                                        std::time::Instant::now()
+                                            - std::time::Duration::from_secs(12),
+                                    );
+                                }
+                                Err(error) => {
+                                    if let Some((_, grp, prev_now)) = rollback {
+                                        if let Some(g) =
+                                            self.kernel_groups.iter_mut().find(|g| g.name == grp)
+                                        {
+                                            g.now = prev_now;
+                                        }
+                                    }
+                                    self.status = error;
+                                    self.reload_proxy();
+                                    self.poll_kernel_groups();
+                                    if let Some(target_id) = failover_target {
+                                        self.router
+                                            .open_breaker(&target_id, std::time::Instant::now());
+                                        if self.auto_failover {
+                                            self.begin_failover_switch(
+                                                &target_id,
+                                                None,
+                                                "自动切换策略组成员失败",
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             self.service_check_client = None;
                             self.check_services_now();
@@ -1509,10 +1550,36 @@ impl VpnApp {
                             {
                                 self.proxy_switch_request = None;
                                 self.switching_node_id = None;
+                                let was_failover =
+                                    self.failover_switching_node_id.take().as_deref()
+                                        == Some(node_id.as_str());
                                 match result {
-                                    Ok(message) => self.status = message,
+                                    Ok(message) => {
+                                        self.status = message;
+                                        self.proxy_status.node_id = Some(node_id.clone());
+                                        if !self.proxy_config.url_test {
+                                            if let Some(target_name) =
+                                                self.selected_proxy_node_name.clone()
+                                            {
+                                                if let Some(g) = self
+                                                    .kernel_groups
+                                                    .iter_mut()
+                                                    .find(|g| g.name == "PROXY")
+                                                {
+                                                    g.now = Some(target_name);
+                                                }
+                                            }
+                                        }
+                                        // 切换后预留 3 秒让内核与连接稳态，随后快速验证新节点是否真正可用。
+                                        self.failover_probe_at = Some(
+                                            std::time::Instant::now()
+                                                - std::time::Duration::from_secs(12),
+                                        );
+                                    }
                                     Err(error) => {
                                         self.status = format!("切换节点失败: {error:#}");
+                                        self.router
+                                            .open_breaker(&node_id, std::time::Instant::now());
                                         let db = self.db.clone();
                                         let nid = node_id.clone();
                                         let kernel = self.proxy_status.kernel.map(|k| match k {
@@ -1534,11 +1601,21 @@ impl VpnApp {
                                                 )
                                                 .await;
                                         });
+                                        if was_failover && self.auto_failover {
+                                            self.proxy_status.state = ProxyState::Failed;
+                                            self.proxy_status.local_proxy_ready = false;
+                                            self.failover_retry_in_failed = true;
+                                            self.begin_failover_switch(
+                                                &node_id,
+                                                None,
+                                                "自动切换节点启动失败",
+                                            );
+                                        }
                                     }
                                 }
                                 self.reload_proxy();
+                                self.poll_kernel_groups();
                                 self.reload_proxy_nodes();
-                                self.check_failover();
                                 self.service_check_client = None;
                                 self.check_services_now();
                             }
@@ -1908,20 +1985,19 @@ impl VpnApp {
                             if self.auto_failover
                                 && self.settings.bandwidth_guard
                                 && self.traffic_down_rate > 0
+                                && !self.proxy_busy
+                                && self.switching_node_id.is_none()
+                                && !self.kernel_member_switching
+                                && matches!(
+                                    self.proxy_status.state,
+                                    ProxyState::Running | ProxyState::Degraded
+                                )
                             {
                                 self.sync_router_config();
-                                if let Some(active) = self.selected_proxy_node_id.clone() {
-                                    let name =
-                                        self.selected_proxy_node_name.clone().unwrap_or_default();
-                                    let decision = self.router.observe(
+                                if let Some((active, name)) = self.active_failover_node() {
+                                    let decision = self.router.observe_bandwidth(
                                         &active,
-                                        crate::router::Sample {
-                                            ok: true,
-                                            latency_ms: None,
-                                            download_kbps: Some(
-                                                self.traffic_down_rate as f64 / 1024.0,
-                                            ),
-                                        },
+                                        self.traffic_down_rate as f64 / 1024.0,
                                         std::time::Instant::now(),
                                     );
                                     self.apply_router_decision(&active, &name, decision);
@@ -1943,6 +2019,7 @@ impl VpnApp {
                                 }
                             } else if self.proxy_status.kernel_serving()
                                 && self.switching_node_id.is_none()
+                                && !self.kernel_member_switching
                                 && self.last_kernel_group_pick_at.is_none_or(|at| {
                                     at.elapsed() >= std::time::Duration::from_millis(1500)
                                 })

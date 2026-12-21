@@ -949,16 +949,18 @@ impl BackendCompiler for MihomoCompiler {
             if is_chain_active {
                 proxy_members.push("链式代理".to_string());
             }
-            if plan.outbounds.smart_routing {
-                proxy_members.extend(regional_group_names.iter().cloned());
-                proxy_members.push("DIRECT".to_string());
-            }
+            // 手动选路（url_test 关闭）时，把用户显式选中的节点放在地区自动组之前，
+            // 确保智能策略组开启时内核启动/重载后仍默认指向选定节点。
             proxy_members.extend(
                 candidate_names
                     .iter()
                     .filter(|n| n.as_str() != "链式代理")
                     .cloned(),
             );
+            if plan.outbounds.smart_routing {
+                proxy_members.extend(regional_group_names.iter().cloned());
+                proxy_members.push("DIRECT".to_string());
+            }
             vec![json!({ "name": "PROXY", "type": "select", "proxies": proxy_members })]
         };
 

@@ -1496,6 +1496,7 @@ impl ProxyManager {
                         .as_deref()
                         .is_some_and(crate::proxy::types::is_node_connectivity_failure)
             };
+            drop(_operation);
             if should_recheck {
                 self.probe_health(Duration::from_secs(3)).await;
             }
@@ -1505,10 +1506,19 @@ impl ProxyManager {
 
     /// 自动切换用的轻量健康探测：经**正在运行的** mixed 端口取一次 generate_204，
     /// 返回 (是否连通, 端到端耗时 ms)。不新起进程、不重启内核，所以可以高频调用。
+    /// 若内核配置了 fallback: DIRECT（如 VP-Core），还需二次核对真实选路出站存活，
+    /// 防止死节点回落直连造成假绿而不触发故障切换。
     pub async fn probe_health(&self, timeout: Duration) -> (bool, u64) {
-        let (port, generation) = {
+        let (port, generation, kernel, controller_port, controller_secret, routing_mode) = {
             let runtime = self.runtime.lock().await;
-            (runtime.options.mixed_port, runtime.generation)
+            (
+                runtime.options.mixed_port,
+                runtime.generation,
+                runtime.status.kernel,
+                runtime.options.controller_port,
+                runtime.options.controller_secret.clone(),
+                runtime.options.routing_mode,
+            )
         };
         let started = tokio::time::Instant::now();
         let connect_timeout = timeout
@@ -1523,34 +1533,56 @@ impl ProxyManager {
                     .build()
             })
             .map_err(|error| error.to_string());
-        let ok = match built {
+        let mut ok = match built {
             Ok(client) => {
-                let google_ok = client
+                let primary_ok = client
                     .get(crate::proxy_probe::PROXY_CONNECTIVITY_TEST_URL)
                     .send()
                     .await
-                    .map(|response| response.status().is_success())
+                    .map(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
                     .unwrap_or(false);
-                if google_ok {
+                if primary_ok {
                     true
                 } else {
                     client
                         .get(crate::proxy_probe::PROXY_CONNECTIVITY_FALLBACK_URL)
                         .send()
                         .await
-                        .map(|response| response.status().is_success())
+                        .map(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
                         .unwrap_or(false)
                 }
             }
             Err(_) => false,
         };
+        // 只记录第一阶段端到端 204 耗时，避免二阶段出站活性复核拉高延迟样本并误触发慢节点切换。
+        let phase1_ms = started.elapsed().as_millis() as u64;
+        let has_controller = matches!(
+            kernel,
+            Some(KernelKind::Mihomo | KernelKind::VpCore | KernelKind::Meow)
+        );
+        if ok && has_controller && routing_mode != RoutingMode::Direct && controller_port > 0 {
+            let phase2_timeout =
+                timeout.clamp(Duration::from_millis(2_000), Duration::from_secs(3));
+            if let Err(error) = verify_selected_outbound_alive_with_timeout(
+                controller_port,
+                &controller_secret,
+                &[crate::proxy_probe::PROXY_CONNECTIVITY_TEST_URL],
+                routing_mode,
+                phase2_timeout,
+            )
+            .await
+            {
+                tracing::debug!(%error, "健康探测出站复查未通过（可能经 DIRECT 回落假绿）");
+                ok = false;
+            }
+        }
         if ok {
             self.runtime
                 .lock()
                 .await
                 .apply_connectivity_result(generation, None);
         }
-        (ok, started.elapsed().as_millis() as u64)
+        (ok, phase1_ms)
     }
 
     /// 批量测速结束后对运行中代理执行健康自检与分层自愈：
@@ -1688,6 +1720,15 @@ impl ProxyManager {
         }
         runtime.options.url_test_nodes = proxies;
         count
+    }
+
+    /// 切换前同步 `url_test` 开关（更新内存运行态与待生效配置，供后续热重载/重启使用）。
+    pub async fn set_url_test_enabled(&self, enabled: bool) {
+        let mut runtime = self.runtime.lock().await;
+        if let Some(pending) = runtime.pending_options.as_mut() {
+            pending.url_test = enabled;
+        }
+        runtime.options.url_test = enabled;
     }
 
     /// 启动前或热重载前注入一节点一端口映射目标节点（不持久化，只影响本次生成的配置）。
@@ -3319,7 +3360,7 @@ impl ProxyManager {
     }
 
     pub(crate) async fn try_hot_reload_mihomo(&self, node: &Node) -> Result<bool> {
-        let (config_path, controller_port, controller_secret, options) = {
+        let (kernel, config_path, controller_port, controller_secret, options) = {
             let mut runtime = self.runtime.lock().await;
             if !matches!(
                 runtime.status.state,
@@ -3327,7 +3368,15 @@ impl ProxyManager {
             ) {
                 return Ok(false);
             }
-            if runtime.status.kernel != Some(KernelKind::Mihomo) {
+            let Some(kernel) = runtime.status.kernel else {
+                return Ok(false);
+            };
+            let hot_supported = match kernel {
+                KernelKind::Mihomo => true,
+                KernelKind::VpCore => !cfg!(target_os = "macos"),
+                _ => false,
+            };
+            if !hot_supported {
                 return Ok(false);
             }
             #[cfg(target_os = "macos")]
@@ -3348,6 +3397,7 @@ impl ProxyManager {
                 return Ok(false);
             };
             (
+                kernel,
                 work_dir.config_path(),
                 runtime.options.controller_port,
                 runtime.options.controller_secret.clone(),
@@ -3356,14 +3406,33 @@ impl ProxyManager {
         };
 
         let started = tokio::time::Instant::now();
-        let config = match build_kernel_config(KernelKind::Mihomo, node, options) {
+        let config = match build_kernel_config(kernel, node, options) {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!("构建热重载配置失败: {error}");
                 return Ok(false);
             }
         };
-        let config_text = match serialize_kernel_config(KernelKind::Mihomo, &config) {
+        // VpCoreCompiler 会自动剔除其不支持的节点并在组空时回填 DIRECT；
+        // 若目标节点自身被静默剔除，绝不能把热切换或重启报成成功，否则流量会悄悄直连或停在旧节点。
+        if kernel == KernelKind::VpCore {
+            let kept = config
+                .get("proxies")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|p| p.get("name").and_then(Value::as_str) == Some(node.name.as_str()))
+                });
+            if !kept {
+                return Err(anyhow!(
+                    "{} 暂不支持节点「{}」（{}）的协议或传输配置",
+                    kernel.display_name(),
+                    node.name,
+                    node.protocol
+                ));
+            }
+        }
+        let config_text = match serialize_kernel_config(kernel, &config) {
             Ok(text) => text,
             Err(error) => {
                 tracing::warn!("序列化热重载配置失败: {error}");
@@ -3371,57 +3440,111 @@ impl ProxyManager {
             }
         };
 
-        if let Err(error) = tokio::fs::write(&config_path, &config_text).await {
-            tracing::warn!("写入热重载配置文件失败: {error}");
-            return Ok(false);
+        let staged = config_path.with_file_name(format!(".switch-{}.yaml", Uuid::new_v4()));
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut file_options = tokio::fs::OpenOptions::new();
+            file_options.write(true).create_new(true);
+            #[cfg(unix)]
+            file_options.mode(0o600);
+            match file_options.open(&staged).await {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(config_text.as_bytes()).await {
+                        let _ = tokio::fs::remove_file(&staged).await;
+                        tracing::warn!("写入暂存热重载配置文件失败: {error}");
+                        return Ok(false);
+                    }
+                    let _ = file.flush().await;
+                }
+                Err(error) => {
+                    tracing::warn!("创建暂存热重载配置文件失败: {error}");
+                    return Ok(false);
+                }
+            }
         }
 
         let client = match reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2500))
             .build()
         {
             Ok(client) => client,
             Err(error) => {
+                let _ = tokio::fs::remove_file(&staged).await;
                 tracing::warn!("创建热重载 HTTP 客户端失败: {error}");
                 return Ok(false);
             }
         };
 
         let url = format!("http://127.0.0.1:{controller_port}/configs?force=true");
-        let payload = controller_reload_payload(&config_path, &config_text);
+        let payload = controller_reload_payload(&staged, &config_text);
         let request = with_controller_auth(client.put(&url).json(&payload), &controller_secret);
-        match request.send().await {
+        let outcome = request.send().await;
+        match outcome {
             Ok(response) if response.status().is_success() => {
+                let restart_required = response
+                    .headers()
+                    .get("x-vp-restart-required")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                if restart_required {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    tracing::info!(
+                        kernel = kernel.display_name(),
+                        "内核热重载响应要求重启，回退进程重启"
+                    );
+                    return Ok(false);
+                }
+                if let Err(error) = tokio::fs::rename(&staged, &config_path).await {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    tracing::warn!("提交热重载配置文件失败: {error}");
+                    return Ok(false);
+                }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let mut runtime = self.runtime.lock().await;
+                let still_alive = runtime
+                    .child
+                    .as_mut()
+                    .is_some_and(|child| child.try_wait().is_ok_and(|st| st.is_none()));
+                if !still_alive {
+                    return Ok(false);
+                }
                 runtime.status.node_id = Some(node.id.clone());
                 runtime.current_node = Some(node.clone());
                 runtime.status.state = ProxyState::Running;
                 runtime.status.routing_mode = runtime.options.routing_mode;
                 runtime.status.local_proxy_ready = true;
                 runtime.status.last_error = None;
+                runtime.outbound_recheck_at = None;
                 runtime.status.message = format!(
-                    "Mihomo 运行中（平滑切换至「{}」，耗时 {elapsed_ms} ms）",
+                    "{} 运行中（平滑切换至「{}」，耗时 {elapsed_ms} ms）",
+                    kernel.display_name(),
                     node.name
                 );
                 tracing::info!(
+                    kernel = kernel.display_name(),
                     node_id = %node.id,
                     node_name = %node.name,
                     elapsed_ms,
-                    "Mihomo 热重载平滑切换节点成功"
+                    "内核热重载平滑切换节点成功"
                 );
                 Ok(true)
             }
             Ok(response) => {
+                let _ = tokio::fs::remove_file(&staged).await;
                 tracing::warn!(
+                    kernel = kernel.display_name(),
                     status = %response.status(),
-                    "Mihomo 热重载 API 返回失败状态，回退进程重启"
+                    "内核热重载 API 返回失败状态，回退进程重启"
                 );
                 Ok(false)
             }
             Err(error) => {
-                tracing::warn!("请求 Mihomo 热重载 API 失败: {error}，回退进程重启");
+                let _ = tokio::fs::remove_file(&staged).await;
+                tracing::warn!(
+                    kernel = kernel.display_name(),
+                    "请求内核热重载 API 失败: {error}，回退进程重启"
+                );
                 Ok(false)
             }
         }
@@ -4265,16 +4388,30 @@ enum OutboundVerdict {
     Probe(String),
 }
 
-/// 纯判据：从 /proxies 快照解析主选路组 PROXY 的当前出站，最多解三层嵌套组
-/// （PROXY → url-test 组 → 节点）。任何结构不认识的地方都保守放行。
+/// 纯判据：从 /proxies 快照解析主选路组（Global 模式下取 GLOBAL，其余取 PROXY）的当前出站，
+/// 最多解三层嵌套组（PROXY → url-test 组 → 节点）。任何结构不认识的地方都保守放行。
+#[cfg(test)]
 fn outbound_alive_verdict(snapshot: &Value, allow_direct: bool) -> OutboundVerdict {
+    outbound_alive_verdict_for_mode(snapshot, allow_direct, false)
+}
+
+fn outbound_alive_verdict_for_mode(
+    snapshot: &Value,
+    allow_direct: bool,
+    global_mode: bool,
+) -> OutboundVerdict {
     if allow_direct {
         return OutboundVerdict::Skip;
     }
     let Some(proxies) = snapshot.get("proxies").and_then(Value::as_object) else {
         return OutboundVerdict::Skip;
     };
-    let Some(group) = proxies.get("PROXY") else {
+    let group = if global_mode {
+        proxies.get("GLOBAL").or_else(|| proxies.get("PROXY"))
+    } else {
+        proxies.get("PROXY")
+    };
+    let Some(group) = group else {
         return OutboundVerdict::Skip;
     };
     let mut current = group
@@ -4317,11 +4454,35 @@ async fn verify_selected_outbound_alive(
     test_urls: &[&str],
     allow_direct: bool,
 ) -> Result<()> {
+    verify_selected_outbound_alive_with_timeout(
+        controller_port,
+        secret,
+        test_urls,
+        if allow_direct {
+            RoutingMode::Direct
+        } else {
+            RoutingMode::Rule
+        },
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn verify_selected_outbound_alive_with_timeout(
+    controller_port: u16,
+    secret: &str,
+    test_urls: &[&str],
+    routing_mode: RoutingMode,
+    per_req_timeout: Duration,
+) -> Result<()> {
     use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 
+    let allow_direct = routing_mode == RoutingMode::Direct;
+    let global_mode = routing_mode == RoutingMode::Global;
+    let client_timeout = per_req_timeout + Duration::from_millis(800);
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(6))
+        .timeout(client_timeout)
         .build()
     else {
         return Ok(());
@@ -4344,18 +4505,20 @@ async fn verify_selected_outbound_alive(
         }
         Err(_) => return Ok(()),
     };
-    match outbound_alive_verdict(&snapshot, allow_direct) {
+    match outbound_alive_verdict_for_mode(&snapshot, allow_direct, global_mode) {
         OutboundVerdict::Skip => Ok(()),
         OutboundVerdict::ExplicitDirect => {
-            tracing::info!("主选路组 PROXY 当前出站是 DIRECT（用户显式选择），跳过出站探活");
+            tracing::info!("主选路组当前出站是 DIRECT（用户显式选择），跳过出站探活");
             Ok(())
         }
         OutboundVerdict::Probe(leaf) => {
             let encoded = utf8_percent_encode(&leaf, NON_ALPHANUMERIC).to_string();
+            let timeout_ms = (per_req_timeout.as_millis() as u64).clamp(1_000, 6_000);
             let mut last_error = None;
             for test_url in test_urls {
                 let target = utf8_percent_encode(test_url, NON_ALPHANUMERIC).to_string();
-                let url = format!("{base}/proxies/{encoded}/delay?timeout=5000&url={target}");
+                let url =
+                    format!("{base}/proxies/{encoded}/delay?timeout={timeout_ms}&url={target}");
                 match with_controller_auth(client.get(&url), secret).send().await {
                     Ok(response) if response.status().is_success() => return Ok(()),
                     // 404 = 内核没实现 delay 探活端点，不能据此判死。

@@ -377,6 +377,7 @@ pub struct VpnApp {
     pub(crate) service_check_seq: u64,
     pub(crate) kernel_member_switching: bool,
     pub(crate) kernel_member_switch_seq: u64,
+    pub(crate) pending_kernel_group_rollback: Option<(u64, String, Option<String>)>,
     /// 用户最近点击打开外部浏览器的服务项及时间戳（用于界面即时高亮反馈，消除迟钝感）
     pub(crate) last_opened_service: Option<(&'static str, std::time::Instant)>,
     /// 本轮检测的发起时刻：超过 35 秒没回结果就允许重新发起（自愈，避免永久"检测中"）。
@@ -580,6 +581,18 @@ pub struct VpnApp {
     pub(crate) failover_searching: bool,
     /// 复检期间记着"从哪个节点切走"，好把没切成的那一次也写进切换历史。
     pub(crate) failover_from: Option<(String, String)>,
+    /// 递增代号：用户手动切节点/停代理后令在途自动切换复检作废。
+    pub(crate) failover_search_seq: u64,
+    /// 递增代号：切节点/停代理后令在途健康探测结果作废，避免旧节点回包误记新周期。
+    pub(crate) failover_probe_seq: u64,
+    /// 当前由故障自动切换发起的切节点目标 ID（若该目标启动失败可继续链式切换下一个）。
+    pub(crate) failover_switching_node_id: Option<String>,
+    /// 策略组热切发起前若由故障切换触发，记录对应节点 ID，失败时继续链式切往下一个。
+    pub(crate) failover_kernel_target_id: Option<String>,
+    /// 全部候选都测过仍失败后的冷却截止时刻，防止无网状态下无限循环重试。
+    pub(crate) failover_cooldown_until: Option<std::time::Instant>,
+    /// 标识当前处于自动切换会话中（备用启动失败进入 Failed 状态时仍允许继续恢复）。
+    pub(crate) failover_retry_in_failed: bool,
     /// 系统设置页的"显示高级设置"：只影响这一屏看不看得到那些数值调参，不入库。
     #[allow(dead_code)]
     pub(crate) settings_advanced_open: bool,
@@ -750,6 +763,7 @@ impl VpnApp {
             service_check_seq: 0,
             kernel_member_switching: false,
             kernel_member_switch_seq: 0,
+            pending_kernel_group_rollback: None,
             last_opened_service: None,
             service_check_started: None,
             // 置成"已过期"，首帧就立即开始第一轮服务连通性检测
@@ -1071,6 +1085,12 @@ impl VpnApp {
             failover_seeded: false,
             failover_searching: false,
             failover_from: None,
+            failover_search_seq: 0,
+            failover_probe_seq: 0,
+            failover_switching_node_id: None,
+            failover_kernel_target_id: None,
+            failover_cooldown_until: None,
+            failover_retry_in_failed: false,
             settings_advanced_open: false,
             proxy_diagnostics_open: true,
             palette_open: false,
@@ -2563,7 +2583,35 @@ impl VpnApp {
         self.status = "已选择代理节点".into();
     }
 
+    pub(crate) fn cancel_pending_failover(&mut self) {
+        self.failover_search_seq = self.failover_search_seq.wrapping_add(1);
+        self.failover_probe_seq = self.failover_probe_seq.wrapping_add(1);
+        self.failover_searching = false;
+        self.failover_from = None;
+        self.failover_switching_node_id = None;
+        self.failover_kernel_target_id = None;
+        self.failover_cooldown_until = None;
+        self.failover_retry_in_failed = false;
+    }
+
+    pub(crate) fn is_node_name_unique(&self, name: &str) -> bool {
+        let mut matched_ids = std::collections::HashSet::new();
+        self.proxy_nodes
+            .iter()
+            .chain(self.nodes.iter())
+            .filter(|n| n.name == name)
+            .all(|n| {
+                matched_ids.insert(n.id.as_str());
+                matched_ids.len() <= 1
+            })
+    }
+
     pub(crate) fn switch_proxy_node(&mut self, id: String, name: String, reason: &str) {
+        if reason != "自动切换" {
+            self.cancel_pending_failover();
+        } else {
+            self.failover_probe_seq = self.failover_probe_seq.wrapping_add(1);
+        }
         // 出口即将变化：先清掉旧结果和旧连接池并作废在途探测；
         // 等内核切换完成后再发新一轮检测，避免切换期间抢跑全超时。
         self.reset_service_checks_for_switch();
@@ -2603,45 +2651,71 @@ impl VpnApp {
         let running = matches!(
             self.proxy_status.state,
             ProxyState::Running | ProxyState::Degraded
-        );
+        ) || (reason == "自动切换" && self.proxy_status.state == ProxyState::Failed);
         self.set_and_persist_selected_node(id.clone(), name.clone());
         self.router.set_active(&id);
 
         // 如果代理未运行：仅设为活动节点，不要启动代理！
         if !running {
             self.switching_node_id = None;
+            self.failover_switching_node_id = None;
             self.status = format!("已设为活动节点: {name}（代理未启动）");
             return;
         }
+
+        if requires_tun_elevation(self.proxy_config.mode, platform::is_elevated()) {
+            let request = self.proxy_manager.reserve_request();
+            self.start_proxy_for_request(request);
+            return;
+        }
+
+        // url-test 打开且 PROXY 为手动选择器组、目标唯一名已在成员内时，直接走热切（不撤销 proxy_busy_request）。
+        // proxy_nodes 与 nodes 是同一批节点的两个视图，必须按 node.id 去重后再判断同名冲突。
+        let name_is_unique = self.is_node_name_unique(&name);
+        if self.proxy_config.url_test
+            && name_is_unique
+            && self.proxy_status.state != ProxyState::Failed
+            && self.kernel_groups.iter().any(|group| {
+                group.name == "PROXY"
+                    && matches!(
+                        group.kind.to_ascii_lowercase().as_str(),
+                        "select" | "selector"
+                    )
+                    && group.members.contains(&name)
+            })
+        {
+            if reason == "自动切换" {
+                self.failover_switching_node_id = None;
+                self.failover_kernel_target_id = Some(id.clone());
+            }
+            if self.select_kernel_member("PROXY".to_owned(), name.clone()) {
+                self.switching_node_id = None;
+                return;
+            }
+        }
+
+        // 用户手动切换到不在当前 PROXY 成员表中的节点时，若仍开着自动选路（url_test），
+        // 重载配置会把 PROXY 默认成员置回「自动选择」，导致看似切换实则仍走旧自动节点。
+        // 此时切为手动指定并持久化，让目标节点真正生效。
+        let disabled_url_test = if reason != "自动切换" && self.proxy_config.url_test {
+            self.proxy_config.url_test = false;
+            self.group_scheduling
+                .insert("PROXY".to_string(), "手动指定".to_string());
+            true
+        } else {
+            false
+        };
 
         self.switching_node_id = Some(id.clone());
         self.proxy_switch_seq = self.proxy_switch_seq.wrapping_add(1);
         let seq = self.proxy_switch_seq;
         let request = self.proxy_manager.reserve_request();
 
-        if requires_tun_elevation(self.proxy_config.mode, platform::is_elevated()) {
-            self.start_proxy_for_request(request);
-            return;
-        }
-
-        // url-test 打开时，目标节点通常已经是 PROXY 组的成员：这时只要让内核换个
-        // 成员（PUT /proxies/PROXY），不需要重写配置 + 热重载掐断所有连接。
-        if self.proxy_config.url_test
-            && self
-                .kernel_groups
-                .iter()
-                .find(|group| group.name == "PROXY")
-                .is_some_and(|group| group.members.contains(&name))
-        {
-            self.select_kernel_member("PROXY".to_owned(), name.clone());
-            self.switching_node_id = None;
-            return;
-        }
-
         let db = self.db.clone();
         let manager = self.proxy_manager.clone();
         let tx = self.tx.clone();
         let url_test = self.proxy_config.url_test;
+        let persist_manual_options = disabled_url_test.then(|| self.prepare_proxy_config_options());
         let has_override_groups = self
             .proxy_config
             .override_yaml
@@ -2672,9 +2746,18 @@ impl VpnApp {
                     if !manager.request_is_current(request) {
                         return;
                     }
-                    let _ = db
-                        .persist_selected_node(&node.id, &node.name, Some(node.clone()))
-                        .await;
+                    if let Some(mut opts) = persist_manual_options {
+                        opts.selected_node_id = Some(node.id.clone());
+                        opts.selected_node_name = Some(node.name.clone());
+                        opts.selected_node_snapshot = Some(node.clone());
+                        manager.set_url_test_enabled(false).await;
+                        let _ = db.update_proxy_config(&opts).await;
+                        crate::config_file::spawn_sync_from_db(db.clone());
+                    } else {
+                        let _ = db
+                            .persist_selected_node(&node.id, &node.name, Some(node.clone()))
+                            .await;
+                    }
                     let _ = tx.send(BgMsg::SelectedNodeSnapshot(node.clone()));
                     Self::prime_url_test_candidates(
                         &db,
@@ -3181,6 +3264,9 @@ impl VpnApp {
     /// 重启回 false —— 用户以为开着，实际一次都不会切。
     pub(crate) fn set_auto_failover(&mut self, on: bool) {
         self.auto_failover = on;
+        if !on {
+            self.cancel_pending_failover();
+        }
         let db = self.db.clone();
         self.rt.spawn(async move {
             let _ = db
@@ -3386,6 +3472,7 @@ impl VpnApp {
     }
 
     pub(crate) fn start_proxy(&mut self) {
+        self.cancel_pending_failover();
         let request = self.proxy_manager.reserve_request();
         self.start_proxy_for_request(request);
     }
@@ -3797,9 +3884,13 @@ impl VpnApp {
         let operation = self.begin_proxy_operation(ProxyOperationKind::Stop);
         self.proxy_busy_request = Some(operation.request);
         self.proxy_switch_seq = self.proxy_switch_seq.wrapping_add(1);
+        self.kernel_member_switch_seq = self.kernel_member_switch_seq.wrapping_add(1);
+        self.kernel_member_switching = false;
+        self.pending_kernel_group_rollback = None;
         self.proxy_switch_request = None;
         self.switching_node_id = None;
         self.pending_mode_apply = None;
+        self.cancel_pending_failover();
         let manager = self.proxy_manager.clone();
         let tx = self.tx.clone();
         self.proxy_busy = true;
@@ -4023,9 +4114,9 @@ impl VpnApp {
         });
     }
 
-    pub(crate) fn select_kernel_member(&mut self, group: String, target: String) {
+    pub(crate) fn select_kernel_member(&mut self, group: String, target: String) -> bool {
         if group == "全部" || group == "all" || group.trim().is_empty() {
-            return;
+            return false;
         }
         // 若内核已上报策略组列表，且该 group 并不存在于内核真实策略组中，则直接忽略，避免触发 404 错误
         if !self.kernel_groups.is_empty() {
@@ -4036,23 +4127,34 @@ impl VpnApp {
                     || kind_lower.contains("fallback")
                     || kind_lower.contains("balance")
                 {
-                    return;
+                    return false;
                 }
                 // 2. 校验待选节点 target 是否真实存在于该组 members 中，若不存在则跳过，杜绝 400 proxy not exist
                 if !g.members.is_empty() && !g.members.iter().any(|m| m == &target) {
                     tracing::warn!(group = %group, target = %target, "策略组中不存在待切换节点，跳过切换");
-                    return;
+                    return false;
                 }
             } else {
-                return;
+                return false;
             }
         }
         // 先乐观更新本地策略组选中态与活动出口元数据，确保主页状态卡 / 出口 IP 检测立刻跟进，
-        // 避免 PUT /proxies/PROXY 后 proxy_status.node_id 仍卡在旧节点上。
+        // 避免 PUT /proxies/PROXY 后 proxy_status.node_id 仍卡在旧节点上；同时保留旧值以便失败回滚。
+        let previous_now = self
+            .kernel_groups
+            .iter()
+            .find(|g| g.name == group)
+            .and_then(|g| g.now.clone());
         if let Some(g) = self.kernel_groups.iter_mut().find(|g| g.name == group) {
             g.now = Some(target.clone());
         }
         if group == "PROXY" {
+            self.failover_probe_seq = self.failover_probe_seq.wrapping_add(1);
+            if self.failover_kernel_target_id.is_none() {
+                self.failover_search_seq = self.failover_search_seq.wrapping_add(1);
+                self.failover_searching = false;
+                self.failover_from = None;
+            }
             self.last_kernel_group_pick_at = Some(std::time::Instant::now());
             if let Some(actual_name) = self.kernel_egress_name() {
                 if let Some(node) = self.resolve_node_by_name(&actual_name) {
@@ -4065,6 +4167,7 @@ impl VpnApp {
         self.kernel_member_switching = true;
         self.kernel_member_switch_seq = self.kernel_member_switch_seq.wrapping_add(1);
         let switch_seq = self.kernel_member_switch_seq;
+        self.pending_kernel_group_rollback = Some((switch_seq, group.clone(), previous_now));
         let port = self.proxy_status.controller_port;
         let secret = self.proxy_status.controller_secret.clone();
         let tx = self.tx.clone();
@@ -4090,8 +4193,10 @@ impl VpnApp {
                         let status = response.status();
                         let body = response.text().await.unwrap_or_default();
                         if body.contains("proxy not exist") || body.contains("Selector update error") {
-                            tracing::warn!(group = %group, target = %target, "内核策略组当前未包含指定节点，已跳过切换");
-                            Ok(())
+                            tracing::warn!(group = %group, target = %target, "内核策略组未包含指定节点或拒绝切换");
+                            Err(format!(
+                                "策略组 {group} 未包含节点「{target}」或不允许切换 ({status})"
+                            ))
                         } else {
                             Err(format!("内核拒绝切换策略组 {group} ({status}): {body}"))
                         }
@@ -4104,6 +4209,7 @@ impl VpnApp {
                 result: result.map(|_| format!("已切换 {group} → {target}")),
             });
         });
+        true
     }
 
     /// 同步正在运行的活动节点元数据（热切 PROXY 或内核自动选优切换后使用），
@@ -5485,11 +5591,15 @@ impl VpnApp {
         self.maybe_auto_download_geo();
         // 侧栏的"有新版"标记要自己会亮，不能等用户去关于页点。
         self.maybe_check_app_update();
-        // Degraded 更要测：那正是"出口已经不通了"的状态，探测和 auto_failover 无关。
+        // Degraded 更要测：那正是"出口已经不通了"的状态，探测和 auto_failover 无关；
+        // 若此前由自动切换发起但目标节点启动失败进入了 Failed，也需允许在冷却后继续自动恢复。
         if matches!(
             self.proxy_status.state,
             ProxyState::Running | ProxyState::Degraded
-        ) {
+        ) || (self.auto_failover
+            && self.proxy_status.state == ProxyState::Failed
+            && self.failover_retry_in_failed)
+        {
             self.check_failover();
         }
         // 出口通不等于浏览器会走它：核对注册表（内部限频 30 秒一次，且只在系统代理模式下）。
@@ -7542,5 +7652,63 @@ mod port_mapping_prime_tests {
         VpnApp::normalize_legacy_chain_mode(&mut unsupported_cfg, false);
         assert_eq!(unsupported_cfg.routing_mode, RoutingMode::Rule);
         assert!(!unsupported_cfg.chain_proxy_enabled);
+    }
+
+    #[test]
+    fn is_node_name_unique_deduplicates_identical_id_across_proxy_nodes_and_nodes() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let jp = test_node_summary("jp-1", "JP-01", "1.1.1.1", "JP");
+        let hk_a = test_node_summary("hk-1", "HK-Dup", "2.2.2.2", "HK");
+        let hk_b = test_node_summary("hk-2", "HK-Dup", "3.3.3.3", "HK");
+        app.proxy_nodes = vec![jp.clone(), hk_a.clone()];
+        app.nodes = vec![jp, hk_a, hk_b];
+
+        assert!(app.is_node_name_unique("JP-01"));
+        assert!(!app.is_node_name_unique("HK-Dup"));
+    }
+
+    #[test]
+    fn select_kernel_member_rejects_auto_and_non_member_and_rolls_back_on_error() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tx = tx;
+        app.rx = rx;
+        app.last_service_check = std::time::Instant::now();
+        app.last_lan_ip_check = std::time::Instant::now();
+
+        app.kernel_groups = vec![
+            crate::gui::types::KernelGroup {
+                name: "PROXY".into(),
+                kind: "Selector".into(),
+                now: Some("US-01".into()),
+                members: vec!["US-01".into(), "SG-01".into()],
+            },
+            crate::gui::types::KernelGroup {
+                name: crate::proxy::URL_TEST_GROUP.into(),
+                kind: "URLTest".into(),
+                now: Some("US-01".into()),
+                members: vec!["US-01".into(), "SG-01".into()],
+            },
+        ];
+
+        assert!(!app.select_kernel_member(crate::proxy::URL_TEST_GROUP.into(), "SG-01".into()));
+        assert!(!app.select_kernel_member("PROXY".into(), "JP-NOT-IN-MEMBERS".into()));
+        assert!(!app.kernel_member_switching);
+
+        assert!(app.select_kernel_member("PROXY".into(), "SG-01".into()));
+        assert_eq!(app.kernel_groups[0].now.as_deref(), Some("SG-01"));
+        let seq = app.kernel_member_switch_seq;
+
+        let ctx = eframe::egui::Context::default();
+        app.tx
+            .send(BgMsg::KernelGroupSwitched {
+                seq,
+                result: Err("策略组 PROXY 未包含节点「SG-01」或不允许切换 (400)".into()),
+            })
+            .unwrap();
+        app.poll_bg(&ctx);
+
+        assert_eq!(app.kernel_groups[0].now.as_deref(), Some("US-01"));
+        assert!(app.status.contains("未包含节点") || app.status.contains("不允许切换"));
     }
 }

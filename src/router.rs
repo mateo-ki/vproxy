@@ -172,6 +172,97 @@ impl Router {
             .or_insert_with(|| NodeHealth::new(now))
     }
 
+    /// 强制拉黑指定节点一个冷却周期（例如备用复检或切换启动失败时立刻避坑）。
+    pub fn open_breaker(&mut self, node_id: &str, now: Instant) {
+        let min_failures = self.cfg.breaker_failures.max(1);
+        let cooldown = self.cfg.breaker_cooldown;
+        let state = self.entry(node_id, now);
+        state.consecutive_failures = state.consecutive_failures.max(min_failures);
+        state.breaker_open_until = Some(now + cooldown);
+        state.last_update = now;
+    }
+
+    /// 清空全部节点的断路器与连续失败计数（全部候选都在断网波动期被拉黑时用于自愈重试）。
+    pub fn clear_breakers(&mut self) {
+        for state in self.states.values_mut() {
+            state.consecutive_failures = 0;
+            state.breaker_open_until = None;
+        }
+        self.degraded_streaks.clear();
+        self.bandwidth_streak.clear();
+    }
+
+    fn update_download_ewma(&mut self, node_id: &str, kbps: f64, now: Instant) {
+        let alpha = self.cfg.alpha;
+        let state = self.entry(node_id, now);
+        state.last_update = now;
+        state.ewma_download_kbps = if state.ewma_download_kbps == 0.0 {
+            kbps
+        } else {
+            alpha * kbps + (1.0 - alpha) * state.ewma_download_kbps
+        };
+    }
+
+    fn evaluate_switch(
+        &mut self,
+        node_id: &str,
+        degraded_by_latency: bool,
+        bandwidth_degraded: bool,
+        now: Instant,
+    ) -> Decision {
+        if !degraded_by_latency && !bandwidth_degraded {
+            return Decision::Stay;
+        }
+
+        if self
+            .last_switch
+            .is_some_and(|at| now.duration_since(at) < self.cfg.min_switch_interval)
+        {
+            return Decision::Stay;
+        }
+
+        let Some((target, target_score)) = self.best_candidate(node_id, now) else {
+            return Decision::Stay;
+        };
+        let cfg = self.cfg.clone();
+        let current_score = self
+            .states
+            .get(node_id)
+            .and_then(|state| state.score(&cfg, now))
+            .unwrap_or(f64::MAX);
+        let ratio = self.cfg.hysteresis_ratio;
+        if target_score >= current_score * ratio {
+            return Decision::Stay;
+        }
+
+        self.last_switch = Some(now);
+        self.bandwidth_streak.insert(node_id.to_owned(), 0);
+        let detail = if degraded_by_latency {
+            format!(
+                "延迟 EWMA {:.0}ms 超过阈值 {}ms",
+                current_score, self.cfg.latency_threshold_ms
+            )
+        } else {
+            format!("下行持续低于 {:.0} KB/s", self.cfg.bandwidth_threshold_kbps)
+        };
+        Decision::SwitchTo {
+            node_id: target,
+            reason: format!("{detail}，评分 {current_score:.0} → {target_score:.0}"),
+        }
+    }
+
+    /// 喂一次纯带宽样本（不影响连通性失败计数与断路器，避免微弱背景流量把连续失败清零）。
+    pub fn observe_bandwidth(
+        &mut self,
+        node_id: &str,
+        download_kbps: f64,
+        now: Instant,
+    ) -> Decision {
+        self.update_download_ewma(node_id, download_kbps, now);
+        let bw_bad = self.bandwidth_degraded(node_id, now);
+        self.evaluate_switch(node_id, false, bw_bad, now)
+    }
+
     /// 喂一次当前节点的实测样本，返回该不该切换。
     pub fn observe(&mut self, node_id: &str, sample: Sample, now: Instant) -> Decision {
         let alpha = self.cfg.alpha;
@@ -221,12 +312,7 @@ impl Router {
         let degraded_by_latency = streak >= self.cfg.degraded_streak;
 
         if let Some(kbps) = sample.download_kbps {
-            let state = self.entry(node_id, now);
-            state.ewma_download_kbps = if state.ewma_download_kbps == 0.0 {
-                kbps
-            } else {
-                alpha * kbps + (1.0 - alpha) * state.ewma_download_kbps
-            };
+            self.update_download_ewma(node_id, kbps, now);
         }
 
         let opened = {
@@ -254,46 +340,8 @@ impl Router {
             };
         }
 
-        let slow = degraded_by_latency || self.bandwidth_degraded(node_id, now);
-        if !slow {
-            return Decision::Stay;
-        }
-
-        if self
-            .last_switch
-            .is_some_and(|at| now.duration_since(at) < self.cfg.min_switch_interval)
-        {
-            return Decision::Stay;
-        }
-
-        let Some((target, target_score)) = self.best_candidate(node_id, now) else {
-            return Decision::Stay;
-        };
-        let cfg = self.cfg.clone();
-        let current_score = self
-            .states
-            .get(node_id)
-            .and_then(|state| state.score(&cfg, now))
-            .unwrap_or(f64::MAX);
-        let ratio = self.cfg.hysteresis_ratio;
-        if target_score >= current_score * ratio {
-            return Decision::Stay;
-        }
-
-        self.last_switch = Some(now);
-        self.bandwidth_streak.insert(node_id.to_owned(), 0);
-        let detail = if degraded_by_latency {
-            format!(
-                "延迟 EWMA {:.0}ms 超过阈值 {}ms",
-                current_score, self.cfg.latency_threshold_ms
-            )
-        } else {
-            format!("下行持续低于 {:.0} KB/s", self.cfg.bandwidth_threshold_kbps)
-        };
-        Decision::SwitchTo {
-            node_id: target,
-            reason: format!("{detail}，评分 {current_score:.0} → {target_score:.0}"),
-        }
+        let bw_bad = self.bandwidth_degraded(node_id, now);
+        self.evaluate_switch(node_id, degraded_by_latency, bw_bad, now)
     }
 
     fn bandwidth_degraded(&mut self, node_id: &str, now: Instant) -> bool {
@@ -650,6 +698,42 @@ mod tests {
         assert!(r
             .blacklisted(t0 + r.cfg.breaker_cooldown + Duration::from_secs(1))
             .is_empty());
+    }
+
+    #[test]
+    fn observe_bandwidth_never_resets_connectivity_failures() {
+        let mut r = Router::new(RouterConfig {
+            breaker_failures: 2,
+            bandwidth_threshold_kbps: 100.0,
+            bandwidth_bad_streak: 3,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        assert!(matches!(
+            r.observe("dead", sample(false, 5000), t0),
+            Decision::Stay
+        ));
+        // 后台微弱流量到达不能把刚记上的 1 次失败抹掉
+        assert!(matches!(
+            r.observe_bandwidth("dead", 10.0, t0 + Duration::from_secs(1)),
+            Decision::Stay
+        ));
+        assert_eq!(r.health("dead").unwrap().consecutive_failures, 1);
+        assert!(matches!(
+            r.observe("dead", sample(false, 5000), t0 + Duration::from_secs(2)),
+            Decision::BreakerOpened { .. }
+        ));
+    }
+
+    #[test]
+    fn open_breaker_and_clear_breakers_control_blacklist() {
+        let mut r = router();
+        let t0 = Instant::now();
+        r.open_breaker("bad-backup", t0);
+        assert_eq!(r.blacklisted(t0), vec!["bad-backup".to_string()]);
+        r.clear_breakers();
+        assert!(r.blacklisted(t0).is_empty());
+        assert_eq!(r.health("bad-backup").unwrap().consecutive_failures, 0);
     }
 }
 

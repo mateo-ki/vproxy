@@ -6,7 +6,7 @@ use crate::gui::view_models::nodes_vm::NodeCardAction;
 use crate::gui::widgets::{format_bytes, format_speed};
 use crate::gui::VpnApp;
 use crate::kernel::KernelPreference;
-use crate::proxy::{ProxyMode, ProxyState};
+use crate::proxy::{ProxyMode, ProxyState, URL_TEST_GROUP};
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
@@ -1011,7 +1011,7 @@ impl VpnApp {
             .unwrap_or(true);
 
         let mut close = false;
-        let mut picked: Option<String> = None;
+        let mut pending_pick: Option<(crate::models::NodeSummary, bool)> = None;
         let title_bar_h = crate::gui::window::TITLE_BAR_H;
         let status_top_y = if self.status_bar_top_y > 100.0 {
             self.status_bar_top_y
@@ -1383,9 +1383,13 @@ impl VpnApp {
                                 }
                             }
                             "故障转移" => {
-                                self.auto_failover = true;
+                                self.set_auto_failover(true);
                                 self.status =
                                     "故障转移已启用：出口异常时自动切换备用节点".into();
+                                if proxy_up {
+                                    self.failover_probe_at = None;
+                                    self.check_failover();
+                                }
                             }
                             _ => {
                                 self.status =
@@ -1648,11 +1652,21 @@ impl VpnApp {
                             let switching_id = self.switching_node_id.clone();
                             let selected_id = self.selected_proxy_node_id.clone();
                             let is_busy = self.busy || self.proxy_busy;
+                            let effective_group_now = if group.name == "PROXY"
+                                && group.now.as_deref() == Some(URL_TEST_GROUP)
+                            {
+                                self.kernel_egress_name()
+                            } else {
+                                group.now.clone()
+                            };
+                            let fallback_display = (current_display != "—"
+                                && current_display != URL_TEST_GROUP)
+                                .then_some(current_display.as_str());
                             let active_node_id = resolve_unique_active_node_id(
                                 nodes.iter(),
                                 proxy_up,
-                                group.now.as_deref(),
-                                (current_display != "—").then_some(current_display.as_str()),
+                                effective_group_now.as_deref(),
+                                fallback_display,
                                 selected_id.as_deref(),
                             );
 
@@ -1793,33 +1807,7 @@ impl VpnApp {
 
                             if let Some(node) = clicked_node {
                                 self.focused_node_id = Some(node.id.clone());
-                                if force_manual {
-                                    self.group_scheduling
-                                        .insert(group.name.clone(), "手动指定".to_string());
-                                }
-                                self.set_start_node(&node);
-                                if proxy_up {
-                                    if group.members.contains(&node.name)
-                                        || (group.name != "全部" && group.name != "all")
-                                    {
-                                        picked = Some(node.name.clone());
-                                    } else {
-                                        self.switch_proxy_node(
-                                            node.id.clone(),
-                                            node.name.clone(),
-                                            "调度抽屉切换",
-                                        );
-                                    }
-                                    self.status = format!("已切换出口至 {}", node.name);
-                                } else {
-                                    if group.name != "全部" && group.name != "all" {
-                                        self.pending_group_pick = Some((
-                                            group.name.clone(),
-                                            node.name.clone(),
-                                        ));
-                                    }
-                                    self.status = "已选择节点，启动内核将使用该节点".into();
-                                }
+                                pending_pick = Some((node, force_manual));
                             } else if clicked_auto {
                                 self.status = "当前为自动调度，点选「手动指定」或右键卡片直接选定出口".into();
                             }
@@ -1855,13 +1843,106 @@ impl VpnApp {
         if close {
             self.group_drawer = None;
         }
-        if let Some(member) = picked {
-            if group.name != "全部"
-                && group.name != "all"
-                && self.kernel_groups.iter().any(|g| g.name == group.name)
-            {
-                self.select_kernel_member(group.name.clone(), member);
+        if let Some((node, force_manual)) = pending_pick {
+            self.handle_group_drawer_node_pick(&group, &node, proxy_up, force_manual);
+        }
+    }
+
+    /// 处理策略组抽屉内双击/右键选定节点的真实切换路径，避免无内核支撑时伪造“已切换”提示。
+    pub(crate) fn handle_group_drawer_node_pick(
+        &mut self,
+        group: &crate::gui::types::KernelGroup,
+        node: &crate::models::NodeSummary,
+        proxy_up: bool,
+        force_manual: bool,
+    ) {
+        self.focused_node_id = Some(node.id.clone());
+        let is_universal = group.name == "全部"
+            || group.name == "all"
+            || super::groups::is_universal_proxy_group(&group.name);
+        let can_hot_select_member = self.kernel_groups.iter().any(|g| {
+            g.name == group.name
+                && matches!(g.kind.to_ascii_lowercase().as_str(), "select" | "selector")
+                && !g.members.is_empty()
+                && g.members.iter().any(|m| m == &node.name)
+        });
+        let is_selector_group = matches!(
+            group.kind.to_ascii_lowercase().as_str(),
+            "select" | "selector"
+        );
+
+        if !proxy_up {
+            if is_universal {
+                if force_manual {
+                    self.group_scheduling
+                        .insert(group.name.clone(), "手动指定".to_string());
+                    if self.proxy_config.url_test {
+                        self.proxy_config.url_test = false;
+                        self.save_proxy_config_quiet();
+                    }
+                }
+                self.set_start_node(node);
+                if group.name != "全部"
+                    && group.name != "all"
+                    && is_selector_group
+                    && group.members.contains(&node.name)
+                {
+                    self.pending_group_pick = Some((group.name.clone(), node.name.clone()));
+                }
+                self.status = "已选择节点，启动内核将使用该节点".into();
+            } else if is_selector_group && group.members.contains(&node.name) {
+                if force_manual {
+                    self.group_scheduling
+                        .insert(group.name.clone(), "手动指定".to_string());
+                }
+                self.pending_group_pick = Some((group.name.clone(), node.name.clone()));
+                self.status = format!(
+                    "已预设「{}」出口为 {}，启动内核后生效",
+                    group.name, node.name
+                );
+            } else {
+                self.status = format!(
+                    "「{}」当前不支持预设该节点（仅手动选择组内的已知成员可预设）",
+                    group.name
+                );
             }
+            return;
+        }
+
+        let name_is_unique = self.is_node_name_unique(&node.name);
+        if can_hot_select_member
+            && (group.name != "PROXY"
+                || (name_is_unique && !(force_manual && self.proxy_config.url_test)))
+        {
+            if force_manual {
+                self.group_scheduling
+                    .insert(group.name.clone(), "手动指定".to_string());
+            }
+            if is_universal {
+                self.set_start_node(node);
+            }
+            if !self.select_kernel_member(group.name.clone(), node.name.clone()) {
+                self.status = format!("「{}」无法切换至「{}」", group.name, node.name);
+            }
+        } else if is_universal {
+            if force_manual {
+                self.group_scheduling
+                    .insert(group.name.clone(), "手动指定".to_string());
+            }
+            self.switch_proxy_node(node.id.clone(), node.name.clone(), "调度抽屉切换");
+        } else if self.kernel_groups.iter().any(|g| {
+            g.name == group.name
+                && !matches!(g.kind.to_ascii_lowercase().as_str(), "select" | "selector")
+        }) {
+            self.status = format!(
+                "「{}」为内核自动调度组，不支持直接指定成员；请前往「PROXY / 全部」切换主出口",
+                group.name
+            );
+        } else {
+            self.status = format!(
+                "「{}」当前未包含节点「{}」，无法切换",
+                group.name, node.name
+            );
         }
     }
 
@@ -4929,5 +5010,96 @@ mod top_traffic_card_tests {
             Some("id_3"),
         );
         assert_eq!(picked_first.as_deref(), Some("id_1"));
+    }
+
+    #[test]
+    fn drawer_pick_on_proxy_non_member_switches_node_instead_of_faking_status() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let now = chrono::Utc::now();
+        let make = |id: &str, name: &str| crate::models::NodeSummary {
+            id: id.into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: name.into(),
+            server: "1.1.1.1".into(),
+            port: 443,
+            country: Some("US".into()),
+            latency_ms: Some(80),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: now,
+        };
+        let us = make("us-1", "US-01");
+        let jp = make("jp-2", "JP-02");
+        app.nodes = vec![us.clone(), jp.clone()];
+        app.proxy_nodes = vec![us, jp.clone()];
+        app.selected_proxy_node_id = Some("us-1".into());
+        app.selected_proxy_node_name = Some("US-01".into());
+        app.proxy_status.state = crate::proxy::ProxyState::Running;
+        app.proxy_status.node_id = Some("us-1".into());
+        let proxy_group = crate::gui::types::KernelGroup {
+            name: "PROXY".into(),
+            kind: "Selector".into(),
+            now: Some("US-01".into()),
+            members: vec!["US-01".into()],
+        };
+        app.kernel_groups = vec![proxy_group.clone()];
+
+        app.handle_group_drawer_node_pick(&proxy_group, &jp, true, true);
+
+        assert_eq!(app.selected_proxy_node_id.as_deref(), Some("jp-2"));
+        assert_eq!(app.switching_node_id.as_deref(), Some("jp-2"));
+        assert!(
+            !app.status.starts_with("已切换"),
+            "异步切换未完成前不应提前显示已切换: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn drawer_pick_on_auto_group_does_not_fake_switch_or_overwrite_selected_node() {
+        let mut app = crate::gui::views::nodes::empty_pool_modal_tests::app_with_an_empty_library();
+        let now = chrono::Utc::now();
+        let make = |id: &str, name: &str| crate::models::NodeSummary {
+            id: id.into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: name.into(),
+            server: "1.1.1.1".into(),
+            port: 443,
+            country: Some("HK".into()),
+            latency_ms: Some(80),
+            latency_ok: Some(true),
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            updated_at: now,
+        };
+        let hk2 = make("hk-2", "HK-02");
+        app.selected_proxy_node_id = Some("hk-1".into());
+        app.selected_proxy_node_name = Some("HK-01".into());
+        app.proxy_status.state = crate::proxy::ProxyState::Running;
+        let auto_hk = crate::gui::types::KernelGroup {
+            name: "香港节点".into(),
+            kind: "URLTest".into(),
+            now: Some("HK-01".into()),
+            members: vec!["HK-01".into(), "HK-02".into()],
+        };
+        app.kernel_groups = vec![auto_hk.clone()];
+
+        app.handle_group_drawer_node_pick(&auto_hk, &hk2, true, true);
+
+        assert_eq!(app.selected_proxy_node_id.as_deref(), Some("hk-1"));
+        assert!(app.switching_node_id.is_none());
+        assert!(!app.kernel_member_switching);
+        assert!(
+            app.status.contains("自动调度组") && !app.status.starts_with("已切换"),
+            "非通用自动调度组应诚实提示不可手动指定: {}",
+            app.status
+        );
     }
 }

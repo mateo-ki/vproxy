@@ -1237,6 +1237,405 @@ async fn wait_for_controller(
 /// 为什么要这一步：库里那条"测通"可能已经是几小时前的。2026-10-07 实测过 ——
 /// 自动切换照 08:24 的 90ms 记录切进一个端口早就不监听的 socks5，结果整个境外
 /// 不通，而记录上那个节点仍是"测通"状态。
+#[derive(Debug, Clone, Default)]
+pub struct BackupProbeOutcome {
+    pub picked: Option<(String, String, Option<u64>)>,
+    pub passed_ids: Vec<(String, u64)>,
+    pub failed_ids: Vec<String>,
+    pub tun_unverified_fallback: bool,
+}
+
+fn select_best_passed_backup(
+    nodes: &[Node],
+    passed: &[(String, u64)],
+    preferred_id: Option<&str>,
+) -> Option<(String, String, Option<u64>)> {
+    if passed.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(&str, u64)> = passed.iter().map(|(id, ms)| (id.as_str(), *ms)).collect();
+    ranked.sort_by_key(|(_, ms)| *ms);
+    let best_ms = ranked[0].1;
+    let chosen_id = if let Some(pref) = preferred_id {
+        ranked
+            .iter()
+            .find(|(id, ms)| *id == pref && *ms <= best_ms.saturating_add(150))
+            .map(|(id, _)| *id)
+            .unwrap_or(ranked[0].0)
+    } else {
+        ranked[0].0
+    };
+    let ms = ranked
+        .iter()
+        .find(|(id, _)| *id == chosen_id)
+        .map(|(_, ms)| *ms);
+    let name = nodes
+        .iter()
+        .find(|n| n.id == chosen_id)
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| chosen_id.to_string());
+    Some((chosen_id.to_string(), name, ms))
+}
+
+fn is_controller_leaf_proxy(entry: &Value, name: &str) -> bool {
+    if matches!(
+        name,
+        "PROXY" | "GLOBAL" | "DIRECT" | "REJECT" | "PASS" | "自动选择" | "漏网之鱼"
+    ) {
+        return false;
+    }
+    let kind = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !matches!(
+        kind.as_str(),
+        "selector"
+            | "select"
+            | "urltest"
+            | "url-test"
+            | "fallback"
+            | "loadbalance"
+            | "load-balance"
+            | "relay"
+            | "direct"
+            | "reject"
+            | "pass"
+            | "compatible"
+    )
+}
+
+fn is_udp_transport_protocol(protocol: &str) -> bool {
+    is_cold_start_udp_protocol(protocol)
+        || matches!(
+            protocol.to_ascii_lowercase().as_str(),
+            "juicity" | "hy" | "mieru" | "tailscale"
+        )
+}
+
+async fn probe_in_kernel_candidates(
+    nodes: &[Node],
+    controller_port: u16,
+    controller_secret: &str,
+    timeout: Duration,
+) -> (
+    Vec<(String, u64)>,
+    Vec<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    let mut probed_ids = std::collections::HashSet::new();
+
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(2000))
+        .build()
+    else {
+        return (passed, failed, probed_ids);
+    };
+    let base = format!("http://127.0.0.1:{controller_port}");
+    let snapshot: Value = match crate::proxy::with_controller_auth(
+        client.get(format!("{base}/proxies")),
+        controller_secret,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return (passed, failed, probed_ids),
+        },
+        _ => return (passed, failed, probed_ids),
+    };
+    let Some(proxies_map) = snapshot.get("proxies").and_then(Value::as_object) else {
+        return (passed, failed, probed_ids);
+    };
+
+    // 重名节点在内核里会带 `#2` / `-2` 去重后缀，只用裸名查找会误测成另一个同名节点。
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for n in nodes {
+        *name_counts.entry(n.name.as_str()).or_insert(0) += 1;
+    }
+
+    let targets: Vec<Node> = nodes
+        .iter()
+        .filter(|n| name_counts.get(n.name.as_str()).copied().unwrap_or(0) == 1)
+        .filter(|n| {
+            proxies_map
+                .get(&n.name)
+                .is_some_and(|entry| is_controller_leaf_proxy(entry, &n.name))
+        })
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return (passed, failed, probed_ids);
+    }
+
+    let timeout_ms = (timeout.as_millis() as u64).clamp(1500, 6000);
+    let encoded_primary =
+        utf8_percent_encode(PROXY_CONNECTIVITY_TEST_URL, NON_ALPHANUMERIC).to_string();
+    let encoded_fallback =
+        utf8_percent_encode(PROXY_CONNECTIVITY_FALLBACK_URL, NON_ALPHANUMERIC).to_string();
+    let probe_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(timeout_ms + 800))
+        .build()
+        .unwrap_or(client);
+    let sem = Arc::new(Semaphore::new(6));
+    let mut tasks = JoinSet::new();
+    for node in targets {
+        let sem = sem.clone();
+        let client = probe_client.clone();
+        let base = base.clone();
+        let secret = controller_secret.to_string();
+        let encoded_primary = encoded_primary.clone();
+        let encoded_fallback = encoded_fallback.clone();
+        tasks.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (node.id, None);
+            };
+            let encoded_name = utf8_percent_encode(&node.name, NON_ALPHANUMERIC).to_string();
+            for encoded_url in [&encoded_primary, &encoded_fallback] {
+                let url = format!(
+                    "{base}/proxies/{encoded_name}/delay?timeout={timeout_ms}&url={encoded_url}"
+                );
+                match crate::proxy::with_controller_auth(client.get(&url), &secret)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let delay = resp
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("delay").and_then(Value::as_u64))
+                            .unwrap_or(1)
+                            .max(1);
+                        return (node.id, Some(Ok(delay)));
+                    }
+                    // 404 = 节点不在组内或内核未实现 delay 探活，不算节点死
+                    Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                        return (node.id, None);
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            (node.id, Some(Err(())))
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((id, Some(res))) = joined {
+            probed_ids.insert(id.clone());
+            match res {
+                Ok(ms) => passed.push((id, ms)),
+                Err(()) => failed.push(id),
+            }
+        }
+    }
+    (passed, failed, probed_ids)
+}
+
+async fn run_external_real_proxy_probe(
+    candidates: Vec<Node>,
+    active_kernel: Option<crate::kernel::KernelKind>,
+    timeout: Duration,
+) -> Option<Vec<ProxyProbeResult>> {
+    use crate::kernel::{find_kernel_executable, KernelKind};
+    let prefer_vpcore =
+        active_kernel == Some(KernelKind::VpCore) || find_mihomo_executable().is_none();
+    let mut order = if prefer_vpcore {
+        [KernelKind::VpCore, KernelKind::Mihomo]
+    } else {
+        [KernelKind::Mihomo, KernelKind::VpCore]
+    };
+    if find_kernel_executable(order[0]).is_none() {
+        order.swap(0, 1);
+    }
+    let test_url = Some(PROXY_CONNECTIVITY_TEST_URL.to_string());
+    let mut last_rows: Option<Vec<ProxyProbeResult>> = None;
+    for kind in order {
+        if find_kernel_executable(kind).is_none() {
+            continue;
+        }
+        let batch: Vec<Node> = if kind == KernelKind::VpCore {
+            // 仅喂给 VP-Core 它实际支持的节点，防止单个不支持节点让整批 vpcore test 失败。
+            let supported: Vec<Node> = candidates
+                .iter()
+                .filter(|node| {
+                    crate::export::nodes_to_clash_proxies(std::slice::from_ref(node))
+                        .first()
+                        .is_some_and(crate::proxy::compiler::vp_core::vpcore_supports_proxy)
+                })
+                .cloned()
+                .collect();
+            if supported.is_empty() {
+                continue;
+            }
+            supported
+        } else {
+            candidates.clone()
+        };
+        let sem = Arc::new(Semaphore::new(16));
+        let res = match kind {
+            KernelKind::VpCore => {
+                verify_nodes_with_vpcore_progress_limited_with_chain(
+                    batch,
+                    timeout,
+                    None::<fn(ProxyProbeProgress)>,
+                    sem,
+                    16,
+                    false,
+                    test_url.clone(),
+                    None,
+                )
+                .await
+            }
+            KernelKind::Mihomo => {
+                verify_nodes_with_mihomo_progress_limited_with_chain(
+                    batch,
+                    timeout,
+                    None::<fn(ProxyProbeProgress)>,
+                    sem,
+                    16,
+                    false,
+                    test_url.clone(),
+                    None,
+                )
+                .await
+            }
+            _ => continue,
+        };
+        if let Ok(rows) = res {
+            // 若命中任何可用节点直接返回；若整批全失败，则允许继续尝试顺序里的第二个内核再复核一次。
+            if rows.iter().any(|r| r.ok) {
+                return Some(rows);
+            }
+            last_rows = Some(rows);
+        }
+    }
+    last_rows
+}
+
+/// 故障自动切换前的真实连通性探活：
+/// 1. 若运行中内核控制器可用（Mihomo / VP-Core），优先直接通过内核 `/proxies/{name}/delay`
+///    探活已在组内的候选（天然绕过 TUN 路由回环、兼容 TCP 与 Hysteria2/TUIC/WG 等 UDP 协议）；
+/// 2. 非 TUN 模式下，对未覆盖候选拉起临时 VP-Core/Mihomo 做真实端到端 204 握手复检
+///    （淘汰“TCP 端口假通但代理根本不通”的节点，并解决 UDP 协议被裸 TCP 误判死的问题）；
+/// 3. TUN 模式下若候选尚未注入内核且外部探活无法绕过 TUN 网卡，直接挑选最优未拉黑候选切换，
+///    避免外发裸 TCP 被死 TUN 网卡劫持导致全军覆没、永久卡在死节点上。
+pub async fn probe_backup_candidates(
+    nodes: Vec<Node>,
+    preferred_id: Option<&str>,
+    active_kernel: Option<crate::kernel::KernelKind>,
+    controller: Option<(u16, String)>,
+    tun_active: bool,
+    timeout: Duration,
+) -> BackupProbeOutcome {
+    if nodes.is_empty() {
+        return BackupProbeOutcome::default();
+    }
+
+    let mut passed_ids: Vec<(String, u64)> = Vec::new();
+    let mut failed_ids: Vec<String> = Vec::new();
+    let mut probed_ids = std::collections::HashSet::new();
+
+    if let Some((port, ref secret)) = controller {
+        if port > 0 {
+            let (p, f, seen) = probe_in_kernel_candidates(&nodes, port, secret, timeout).await;
+            passed_ids.extend(p);
+            failed_ids.extend(f);
+            probed_ids = seen;
+            if let Some(picked) = select_best_passed_backup(&nodes, &passed_ids, preferred_id) {
+                return BackupProbeOutcome {
+                    picked: Some(picked),
+                    passed_ids,
+                    failed_ids,
+                    tun_unverified_fallback: false,
+                };
+            }
+        }
+    }
+
+    let remaining: Vec<Node> = nodes
+        .iter()
+        .filter(|n| !probed_ids.contains(&n.id))
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        return BackupProbeOutcome {
+            picked: None,
+            passed_ids,
+            failed_ids,
+            tun_unverified_fallback: false,
+        };
+    }
+
+    if !tun_active {
+        if let Some(rows) =
+            run_external_real_proxy_probe(remaining.clone(), active_kernel, timeout).await
+        {
+            for row in rows {
+                if row.ok {
+                    passed_ids.push((row.id, row.latency_ms.unwrap_or(1).max(1) as u64));
+                } else if !row.message.contains("跳过") && !row.message.contains("不支持") {
+                    failed_ids.push(row.id);
+                }
+            }
+            let picked = select_best_passed_backup(&nodes, &passed_ids, preferred_id);
+            return BackupProbeOutcome {
+                picked,
+                passed_ids,
+                failed_ids,
+                tun_unverified_fallback: false,
+            };
+        }
+
+        // 仅当机器上既无 VP-Core 又无 Mihomo 时才退回 TCP 端口复检，
+        // 对纯 UDP 协议（Hysteria2/TUIC/AWG/WG/MASQUE/Juicity）保留候选避免被 TCP 误杀。
+        let tcp_pool: Vec<crate::router::BackupCandidate> = remaining
+            .iter()
+            .filter(|n| !is_udp_transport_protocol(&n.protocol))
+            .map(|n| crate::router::BackupCandidate {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                host: n.server.clone(),
+                port: n.port,
+                last_latency_ms: n.latency_ms.map(|ms| ms.max(0) as u64),
+            })
+            .collect();
+        let tcp_picked = if !tcp_pool.is_empty() {
+            first_reachable(tcp_pool, Duration::from_millis(2_500)).await
+        } else {
+            None
+        };
+        let picked = tcp_picked.or_else(|| {
+            remaining
+                .iter()
+                .find(|n| is_udp_transport_protocol(&n.protocol))
+                .map(|n| (n.id.clone(), n.name.clone()))
+        });
+        return BackupProbeOutcome {
+            picked: picked.map(|(id, name)| (id, name, None)),
+            passed_ids,
+            failed_ids,
+            tun_unverified_fallback: false,
+        };
+    }
+
+    // TUN 模式且候选不在当前内核内：直接按优先级挑最优候选热切/重启，切完后再做端到端复查。
+    let fallback_node = preferred_id
+        .and_then(|pref| remaining.iter().find(|n| n.id == pref))
+        .or_else(|| remaining.first());
+    BackupProbeOutcome {
+        picked: fallback_node.map(|n| (n.id.clone(), n.name.clone(), None)),
+        passed_ids,
+        failed_ids,
+        tun_unverified_fallback: true,
+    }
+}
+
 pub async fn first_reachable(
     candidates: Vec<crate::router::BackupCandidate>,
     timeout: std::time::Duration,

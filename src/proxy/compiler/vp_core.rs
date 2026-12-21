@@ -649,7 +649,7 @@ fn dedup_alias_keys(
 }
 
 /// VP-Core 可运行的节点类型与传输层白名单（内核遇到未知类型/传输会整进程拒绝启动）
-fn vpcore_supports_proxy(p: &serde_json::Value) -> bool {
+pub(crate) fn vpcore_supports_proxy(p: &serde_json::Value) -> bool {
     let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let type_ok = matches!(
         ty,
