@@ -249,7 +249,12 @@ impl VpnApp {
 
         match modal.inner {
             Some(true) => {
-                self.proxy_config.rules = recommended_traffic_rules();
+                self.proxy_config.rules =
+                    if self.proxy_config.routing_mode == crate::proxy::RoutingMode::GfwList {
+                        crate::proxy::gfwlist_traffic_rules()
+                    } else {
+                        recommended_traffic_rules()
+                    };
                 if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
                     self.custom_rules_text = lines
                         .into_iter()

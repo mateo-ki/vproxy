@@ -439,6 +439,31 @@ impl RuleDraftKind {
             Self::Quic => RuleMatcher::Quic,
         }
     }
+
+    pub fn from_matcher(matcher: &RuleMatcher) -> Option<(Self, String)> {
+        match matcher {
+            RuleMatcher::Domain(v) => Some((Self::Domain, v.clone())),
+            RuleMatcher::DomainSuffix(v) => Some((Self::DomainSuffix, v.clone())),
+            RuleMatcher::DomainKeyword(v) => Some((Self::DomainKeyword, v.clone())),
+            RuleMatcher::GeoSite(v) => Some((Self::GeoSite, v.clone())),
+            RuleMatcher::GeoIp(v) => Some((Self::GeoIp, v.clone())),
+            RuleMatcher::IpCidr(v) => Some((Self::IpCidr, v.clone())),
+            RuleMatcher::DestinationPort(v) => Some((Self::DestinationPort, v.clone())),
+            RuleMatcher::ProcessName(v) => Some((Self::ProcessName, v.clone())),
+            RuleMatcher::RuleSet(v) => Some((Self::RuleSet, v.clone())),
+            RuleMatcher::Network(NetworkProtocol::Tcp) => Some((Self::Tcp, String::new())),
+            RuleMatcher::Network(NetworkProtocol::Udp) => Some((Self::Udp, String::new())),
+            RuleMatcher::Quic => Some((Self::Quic, String::new())),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FailoverTargetPick {
+    pub id: String,
+    pub name: String,
+    pub passed_ids: Vec<(String, u64)>,
+    pub tun_unverified_fallback: bool,
 }
 
 // BgMsg 只经 mpsc 通道按值瞬时传递、从不批量驻留，为压尺寸把 result 装进 Box 会在每次配置刷新时引入一次堆分配，
@@ -488,6 +513,7 @@ pub enum BgMsg {
     FetchAllDone(Result<Vec<FetchResult>, String>),
     /// 自动切换的健康探测结果（经当前运行中的代理实测）。
     FailoverProbe {
+        seq: u64,
         node_id: String,
         node_name: String,
         ok: bool,
@@ -564,8 +590,13 @@ pub enum BgMsg {
         mbps: f32,
         phase: usize,
     },
-    /// 自动切换的替补 TCP 复检结果。
-    FailoverTarget(Result<(String, String), String>),
+    /// 自动切换的替补复检选拔结果。
+    FailoverTarget {
+        seq: u64,
+        failed_ids: Vec<String>,
+        exhausted_blacklist: bool,
+        outcome: Result<FailoverTargetPick, String>,
+    },
     /// 已持久化的当前选中节点实体快照回传给界面缓存。
     SelectedNodeSnapshot(crate::models::Node),
     Kernels(Vec<KernelInfo>),
