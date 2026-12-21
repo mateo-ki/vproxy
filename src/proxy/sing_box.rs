@@ -458,7 +458,8 @@ mod tests {
             }
             assert_eq!(config["inbounds"][0]["type"], "mixed");
             assert_eq!(config["route"]["final"], "proxy");
-            assert_eq!(config["route"]["default_domain_resolver"], "local");
+            assert_eq!(config["route"]["default_domain_resolver"], "dns-0");
+            assert_eq!(config["dns"]["final"], "remote");
         }
     }
 

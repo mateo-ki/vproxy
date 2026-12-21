@@ -54,10 +54,12 @@ impl VpCoreCompiler {
                     .get("auto-route")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let strict = tun.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
                 dsl.push_str("inbound tun {\n");
                 dsl.push_str(&format!("    address: \"{addr}\"\n"));
                 dsl.push_str(&format!("    netmask: \"{mask}\"\n"));
                 dsl.push_str(&format!("    auto_route: {auto_route}\n"));
+                dsl.push_str(&format!("    strict: {strict}\n"));
                 dsl.push_str("}\n\n");
             }
         }
@@ -415,6 +417,8 @@ impl BackendCompiler for VpCoreCompiler {
                     "mtu": tun_mtu,
                     "fake-ip-range": "198.18.0.0/16",
                     "auto-route": plan.inbounds.tun.auto_route,
+                    "auto-detect-interface": plan.inbounds.tun.auto_detect_interface,
+                    "strict": true,
                     "ring-capacity": 4194304,
                 });
                 if !exclude_cidrs.is_empty() {
@@ -460,6 +464,9 @@ impl BackendCompiler for VpCoreCompiler {
                         ("fake-ip-range6", &["fake_ip_range6"]),
                         ("auto-route", &["auto_route"]),
                         ("auto-route-mode", &["auto_route_mode"]),
+                        ("auto-detect-interface", &["auto_detect_interface"]),
+                        ("strict", &["strict-route", "strict_route"]),
+                        ("dns-hijack", &["dns_hijack"]),
                         ("route-address", &["route_address"]),
                         ("route-exclude-address", &["route_exclude_address"]),
                         ("ring-capacity", &["ring_capacity"]),
@@ -498,39 +505,24 @@ impl BackendCompiler for VpCoreCompiler {
                 if plan.dns.ipv6 {
                     dns.insert("ipv6".into(), serde_json::json!(true));
                 }
-                // 清洗 nameserver-policy：剥离大陆直连无法访问的海外 DoH 规则（1.1.1.1/8.8.8.8），
-                // 避免每个海外域名的首次本地 DNS 解析直接挂起 3 秒超时后降级
+                // 清洗 nameserver-policy：VP-Core 不支持 DNS respect-rules，海外 DoH 会直连挂起 3 秒；
+                // 但不得向 nameserver 插入明文 UDP DNS（223.5.5.5/119.29.29.29），否则触发明文泄露，
+                // 仅保留加密 DoH 并由 default-nameserver 负责 DoH 域名引导。
                 if let Some(nsp) = dns
                     .get_mut("nameserver-policy")
                     .and_then(|p| p.as_object_mut())
                 {
                     nsp.remove("geosite:geolocation-!cn");
                 }
-                // 扩充 nameserver 上游并补 UDP 双雄：单一上游可能给出整轮被污染/失效的答案
-                // （节点域名常见），多上游并集配合内核的竞速拨号，任一上游给出活地址即可用
-                if let Some(ns) = dns.get_mut("nameserver").and_then(|v| v.as_array_mut()) {
-                    for extra in ["223.5.5.5", "119.29.29.29"] {
-                        if !ns.iter().any(|v| v.as_str() == Some(extra)) {
-                            ns.insert(0, serde_json::json!(extra));
-                        }
-                    }
-                    if plan.dns.ipv6 {
-                        for extra_v6 in ["2400:3200::1", "2402:4e00::"] {
-                            if !ns.iter().any(|v| v.as_str() == Some(extra_v6)) {
-                                ns.push(serde_json::json!(extra_v6));
-                            }
-                        }
-                    }
-                } else {
-                    let mut default_ns = vec![
-                        serde_json::json!("223.5.5.5"),
-                        serde_json::json!("119.29.29.29"),
-                    ];
-                    if plan.dns.ipv6 {
-                        default_ns.push(serde_json::json!("2400:3200::1"));
-                        default_ns.push(serde_json::json!("2402:4e00::"));
-                    }
-                    dns.insert("nameserver".into(), serde_json::Value::Array(default_ns));
+                // MihomoCompiler 在默认 CN DoH 下会把 dns.nameserver 替换为 overseas_nameservers（via PROXY），
+                // 若未被 YAML/Rhai 覆写改走别的上游，VP-Core 必须还原为 plan.dns.nameservers（加密 DoH），
+                // 避免 VP-Core 直连 1.1.1.1/8.8.8.8 超时挂起；不用子串匹配以免误判 nameserver-policy。
+                if !plan.dns.nameservers.is_empty()
+                    && dns
+                        .get("nameserver")
+                        .is_some_and(|cur| *cur == serde_json::json!(plan.dns.overseas_nameservers))
+                {
+                    dns.insert("nameserver".into(), serde_json::json!(plan.dns.nameservers));
                 }
             }
 
@@ -796,6 +788,39 @@ mod tests {
         assert!(yaml.contains("enable: true"));
         assert!(yaml.contains("198.18.0.1"));
         assert!(yaml.contains("auto-route: true"));
+        assert!(yaml.contains("auto-detect-interface: true"));
+        assert!(yaml.contains("strict: true"));
+        assert!(
+            yaml.contains("GEOIP,CN,DIRECT,no-resolve"),
+            "VP-Core 必须为 GEOIP,CN 附带 no-resolve，避免 Fake-IP 触发本地 DNS 泄露:\n{yaml}"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("valid yaml");
+        let nameservers = parsed["dns"]["nameserver"]
+            .as_sequence()
+            .expect("dns.nameserver");
+        assert!(
+            !nameservers
+                .iter()
+                .any(|v| matches!(v.as_str(), Some("223.5.5.5" | "119.29.29.29"))),
+            "dns.nameserver 不得强塞明文 UDP DNS: {nameservers:?}"
+        );
+
+        // 即使 YAML 覆写里带有 nameserver-policy，VP-Core 仍不得把 Mihomo 的海外 DoH 留在 dns.nameserver 里
+        let mut with_policy_override = options;
+        with_policy_override.override_yaml = Some(
+            "dns:\n  nameserver-policy:\n    \"+.example.cn\":\n      - https://223.5.5.5/dns-query\n"
+                .into(),
+        );
+        let p2 = crate::proxy::ir::lower_options_to_ir(&with_policy_override, Some(&node));
+        let y2 = match VpCoreCompiler.compile(&p2).expect("compile success") {
+            CompiledArtifact::Yaml(y) => y,
+            _ => panic!("expected Yaml artifact"),
+        };
+        let parsed2: serde_yaml::Value = serde_yaml::from_str(&y2).expect("valid yaml");
+        assert_eq!(
+            parsed2["dns"]["nameserver"][0].as_str(),
+            Some(crate::constants::network::DEFAULT_DNS_PRIMARY)
+        );
     }
 
     #[test]

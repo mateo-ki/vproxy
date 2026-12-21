@@ -1382,6 +1382,34 @@ impl BackendCompiler for MihomoCompiler {
                 ]),
             );
         }
+        for host in crate::geo::MIRROR_DIRECT_HOSTS {
+            nameserver_policy.insert(
+                format!("+.{host}"),
+                json!([
+                    "https://223.5.5.5/dns-query",
+                    "https://120.53.53.53/dns-query",
+                    "https://doh.pub/dns-query",
+                    "https://dns.alidns.com/dns-query"
+                ]),
+            );
+        }
+
+        // 在非直连兜底模式下，默认的 catch-all `nameserver` 若仍为国内 DoH，
+        // 浏览器发出的 HTTPS(Type 65) / RedirHost / 未收录在 geolocation-!cn 的检测域名
+        // （如 dnsleaktest.com、ipleak.net、bash.ws）仍会直接落到国内 DNS 导致泄露。
+        // 借助 Mihomo `respect-rules: true` 把默认未命中分流策略的 DNS 查询经 PROXY 送到境外 DoH。
+        let is_default_cn_dns = plan.dns.nameservers.len() == 2
+            && plan.dns.nameservers[0] == crate::constants::network::DEFAULT_DNS_PRIMARY
+            && plan.dns.nameservers[1] == crate::constants::network::DEFAULT_DNS_SECONDARY;
+        let effective_nameservers = if plan.routing_mode != RoutingMode::Direct
+            && !matches!(plan.default_action, IRAction::Direct)
+            && is_default_cn_dns
+            && !plan.dns.overseas_nameservers.is_empty()
+        {
+            plan.dns.overseas_nameservers.clone()
+        } else {
+            plan.dns.nameservers.clone()
+        };
 
         let proxy_server_dns = if !plan.dns.proxy_server_nameservers.is_empty() {
             plan.dns.proxy_server_nameservers.clone()
@@ -1438,7 +1466,7 @@ impl BackendCompiler for MihomoCompiler {
                 "fake-ip-range6": "fc00::/18",
                 "respect-rules": plan.dns.respect_rules,
                 "default-nameserver": plan.dns.default_nameservers,
-                "nameserver": plan.dns.nameservers,
+                "nameserver": effective_nameservers,
                 "nameserver-policy": nameserver_policy,
                 "proxy-server-nameserver": proxy_server_dns,
                 "fake-ip-filter": plan.dns.fake_ip_filter,

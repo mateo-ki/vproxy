@@ -239,7 +239,7 @@ foreach ($ad in $up) {
 }
 
 #[cfg(windows)]
-fn apply_guard_to_adapters(adapters: &[DnsGuardAdapterSnapshot], guard_ipv6: bool) -> Result<()> {
+fn apply_guard_to_adapters(adapters: &[DnsGuardAdapterSnapshot]) -> Result<()> {
     if adapters.is_empty() {
         return Ok(());
     }
@@ -248,13 +248,15 @@ fn apply_guard_to_adapters(adapters: &[DnsGuardAdapterSnapshot], guard_ipv6: boo
         let alias = escape_ps_single_quoted(&adapter.alias);
         if !adapter.servers_v4.is_empty() {
             script.push_str(&format!(
-                "Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses ('{}','{}') -ErrorAction Stop\n",
+                "Get-DnsClientServerAddress -InterfaceAlias '{alias}' -AddressFamily IPv4 | Set-DnsClientServerAddress -ServerAddresses ('{}','{}') -ErrorAction Stop\n",
                 TUN_DNS_GUARD_V4[0], TUN_DNS_GUARD_V4[1]
             ));
         }
-        if guard_ipv6 && adapter.v6_guarded {
+        // 即使 dns.ipv6=false，物理网卡原本挂着的 IPv6 RA/RDNSS/ISP DNS 仍会在双栈网络下被 Windows 优先并发查询并绕过仅 IPv4 的 Wintun；
+        // 因此只要检测到物理网卡存在 IPv6 DNS，一律重指到 TUN 防泄露保留地址并在停止时恢复快照（按 AddressFamily IPv6 精准下发，互不覆写 IPv4）。
+        if adapter.v6_guarded {
             script.push_str(&format!(
-                "Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses ('{TUN_DNS_GUARD_V6}') -ErrorAction SilentlyContinue\n"
+                "Get-DnsClientServerAddress -InterfaceAlias '{alias}' -AddressFamily IPv6 | Set-DnsClientServerAddress -ServerAddresses ('{TUN_DNS_GUARD_V6}') -ErrorAction SilentlyContinue\n"
             ));
         }
     }
@@ -317,7 +319,7 @@ fn restore_adapters_from_snapshot(snapshot: &DnsGuardSnapshot) -> Result<usize> 
 /// Windows TUN 启动后激活严格 DNS Guard：
 /// 先清理可能残留的旧快照并把当前物理网卡 DNS 持久化到 `dns-guard.json`，再重指到 TUN 网关对端
 /// （`198.18.0.2` / `fdfe:dcba:9876::2`）；随后立即以 UDP/53 探活验证，若不通则立刻回滚快照。
-pub fn activate_tun_dns_guard(guard_ipv6: bool) -> DnsGuardOutcome {
+pub fn activate_tun_dns_guard(_guard_ipv6: bool) -> DnsGuardOutcome {
     #[cfg(windows)]
     {
         if !crate::platform::is_elevated() {
@@ -379,7 +381,7 @@ pub fn activate_tun_dns_guard(guard_ipv6: bool) -> DnsGuardOutcome {
             };
         }
 
-        if let Err(error) = apply_guard_to_adapters(&snapshot.adapters, guard_ipv6) {
+        if let Err(error) = apply_guard_to_adapters(&snapshot.adapters) {
             let _ = restore_tun_dns_guard_from_path(&snap_path);
             let msg = format!("{error}（已回滚网卡 DNS）");
             crate::startup_log(&format!("[DNS Guard] {msg}"));
@@ -391,7 +393,10 @@ pub fn activate_tun_dns_guard(guard_ipv6: bool) -> DnsGuardOutcome {
             };
         }
 
-        if !probe_tun_dns_udp(&["198.18.0.2", "127.0.0.1"], Duration::from_millis(1200)) {
+        if !probe_tun_dns_udp(
+            &["198.18.0.2", "172.19.0.2", "127.0.0.1"],
+            Duration::from_millis(1200),
+        ) {
             let _ = restore_tun_dns_guard_from_path(&snap_path);
             let msg = "TUN DNS 网关 (198.18.0.2:53) 探活未应答，已自动回滚物理网卡 DNS 以防断网"
                 .to_string();

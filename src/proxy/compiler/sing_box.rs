@@ -124,6 +124,7 @@ impl BackendCompiler for SingBoxCompiler {
         let mut route_rules = Vec::new();
         let mut rule_sets = Vec::new();
         let mut seen_rule_sets = HashSet::new();
+        let mut inserted_tun_sniff = false;
 
         for ir_rule in &plan.rules {
             if ir_rule.action == IRAction::HijackDns {
@@ -131,6 +132,12 @@ impl BackendCompiler for SingBoxCompiler {
                     "protocol": "dns",
                     "action": "hijack-dns"
                 }));
+                if plan.inbounds.mode.has_tun() && !inserted_tun_sniff {
+                    route_rules.push(json!({
+                        "action": "sniff"
+                    }));
+                    inserted_tun_sniff = true;
+                }
                 continue;
             }
 
@@ -229,9 +236,14 @@ impl BackendCompiler for SingBoxCompiler {
             }
         }
 
+        let cn_resolver_tag = if plan.dns.nameservers.is_empty() {
+            "local"
+        } else {
+            "dns-0"
+        };
         let mut route = Map::new();
         route.insert("auto_detect_interface".into(), json!(true));
-        route.insert("default_domain_resolver".into(), json!("local"));
+        route.insert("default_domain_resolver".into(), json!(cn_resolver_tag));
         route.insert("rules".into(), Value::Array(route_rules));
         route.insert(
             "final".into(),
@@ -249,7 +261,7 @@ impl BackendCompiler for SingBoxCompiler {
                 "level": "info",
                 "timestamp": true
             },
-            "dns": build_dns(&plan.dns.nameservers, plan.dns.ipv6)?,
+            "dns": build_dns_for_plan(plan, &seen_rule_sets)?,
             "inbounds": inbounds,
             "outbounds": [
                 proxy,
@@ -269,7 +281,7 @@ impl BackendCompiler for SingBoxCompiler {
     }
 }
 
-pub fn build_dns(nameservers: &[String], ipv6: bool) -> Result<Value> {
+fn build_dns_servers(nameservers: &[String]) -> Result<Vec<Value>> {
     let mut servers = vec![json!({ "type": "local", "tag": "local" })];
     for (index, server) in nameservers.iter().enumerate() {
         if server.parse::<std::net::IpAddr>().is_ok() {
@@ -300,12 +312,118 @@ pub fn build_dns(nameservers: &[String], ipv6: bool) -> Result<Value> {
         }
         servers.push(Value::Object(dns));
     }
+    Ok(servers)
+}
+
+pub fn build_dns(nameservers: &[String], ipv6: bool) -> Result<Value> {
+    let servers = build_dns_servers(nameservers)?;
     let strategy = if ipv6 { "prefer_ipv4" } else { "ipv4_only" };
     Ok(json!({
         "servers": servers,
         "final": "dns-0",
         "strategy": strategy
     }))
+}
+
+fn build_dns_for_plan(plan: &RoutingPlan, seen_rule_sets: &HashSet<String>) -> Result<Value> {
+    let mut servers = build_dns_servers(&plan.dns.nameservers)?;
+    let cn_tag = if plan.dns.nameservers.is_empty() {
+        "local"
+    } else {
+        "dns-0"
+    };
+    let use_remote_dns = !matches!(plan.routing_mode, crate::proxy::config::RoutingMode::Direct);
+    let direct_fallback = matches!(plan.default_action, IRAction::Direct);
+    let use_fakeip = use_remote_dns
+        && plan.inbounds.mode.has_tun()
+        && plan.dns.enabled
+        && plan.dns.enhanced_mode == crate::proxy::config::DnsEnhancedMode::FakeIp;
+
+    let mut rules = Vec::new();
+    if use_remote_dns {
+        // 境外 DoH 通过代理出站解析，避免非直连域名（包含 dnsleaktest 等未知域、HTTPS RR）落入国内 DNS
+        servers.push(json!({
+            "type": "https",
+            "tag": "remote",
+            "server": "1.1.1.1",
+            "server_port": 443,
+            "path": "/dns-query",
+            "tls": { "enabled": true, "server_name": "1.1.1.1" },
+            "detour": "proxy"
+        }));
+        rules.push(json!({
+            "domain_suffix": [
+                "cn",
+                "lan",
+                "local",
+                "home.arpa",
+                "msftconnecttest.com",
+                "msftncsi.com"
+            ],
+            "action": "route",
+            "server": cn_tag
+        }));
+        if seen_rule_sets.contains("geosite-cn") {
+            rules.push(json!({
+                "rule_set": ["geosite-cn"],
+                "action": "route",
+                "server": cn_tag
+            }));
+        }
+        // GfwList 等直连兜底模式：仅把匹配代理列表（如 geosite-gfw）的查询发往 remote，其余国内域仍保留国内 DoH
+        if direct_fallback && seen_rule_sets.contains("geosite-gfw") {
+            rules.push(json!({
+                "rule_set": ["geosite-gfw"],
+                "action": "route",
+                "server": if use_fakeip { "fakeip" } else { "remote" }
+            }));
+        }
+    }
+
+    if use_fakeip && !direct_fallback {
+        let mut fakeip_obj = Map::new();
+        fakeip_obj.insert("type".into(), json!("fakeip"));
+        fakeip_obj.insert("tag".into(), json!("fakeip"));
+        fakeip_obj.insert("inet4_range".into(), json!("198.18.0.0/15"));
+        if plan.dns.ipv6 {
+            fakeip_obj.insert("inet6_range".into(), json!("fc00::/18"));
+        }
+        servers.push(Value::Object(fakeip_obj));
+        rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "action": "route",
+            "server": "fakeip"
+        }));
+    } else if use_fakeip && direct_fallback {
+        let mut fakeip_obj = Map::new();
+        fakeip_obj.insert("type".into(), json!("fakeip"));
+        fakeip_obj.insert("tag".into(), json!("fakeip"));
+        fakeip_obj.insert("inet4_range".into(), json!("198.18.0.0/15"));
+        if plan.dns.ipv6 {
+            fakeip_obj.insert("inet6_range".into(), json!("fc00::/18"));
+        }
+        servers.push(Value::Object(fakeip_obj));
+    }
+
+    let strategy = if plan.dns.ipv6 {
+        "prefer_ipv4"
+    } else {
+        "ipv4_only"
+    };
+    let final_tag = if use_remote_dns && !direct_fallback {
+        "remote"
+    } else {
+        cn_tag
+    };
+    let mut out = json!({
+        "servers": servers,
+        "final": final_tag,
+        "strategy": strategy
+    });
+    if !rules.is_empty() {
+        out["rules"] = Value::Array(rules);
+    }
+    Ok(out)
 }
 
 /// shadow-tls 链式节点（内层 ss + `plugin: shadow-tls`）→
@@ -795,5 +913,67 @@ mod shadowtls_export_tests {
             val["endpoints"][0]["address"],
             json!(["10.0.0.1/32", "fd00::2/128"])
         );
+    }
+
+    #[test]
+    fn tun_mode_emits_remote_doh_fakeip_and_sniff_against_dns_leaks() {
+        let mut node = test_node(json!({
+            "type": "hysteria2",
+            "server": "1.2.3.4",
+            "port": 443,
+            "password": "pass",
+            "name": "hy2-node"
+        }));
+        node.protocol = "hysteria2".into();
+        let options = MihomoConfigOptions {
+            mode: crate::proxy::ProxyMode::Tun,
+            ..Default::default()
+        };
+        let plan = lower_options_to_ir(&options, Some(&node));
+        let artifact = SingBoxCompiler::new().compile(&plan).expect("compile");
+        let val = artifact.as_json_value().expect("json");
+
+        assert_eq!(val["dns"]["final"], "remote");
+        assert_eq!(val["route"]["default_domain_resolver"], "dns-0");
+        let servers = val["dns"]["servers"].as_array().expect("dns servers");
+        assert!(
+            servers
+                .iter()
+                .any(|s| s["tag"] == "remote" && s["detour"] == "proxy"),
+            "TUN 规则模式下必须包含经 proxy 隧道出站的 remote DoH"
+        );
+        assert!(
+            servers
+                .iter()
+                .any(|s| s["tag"] == "fakeip" && s["type"] == "fakeip"),
+            "TUN Fake-IP 模式下必须注入 fakeip DNS 服务器"
+        );
+        let route_rules = val["route"]["rules"].as_array().expect("route rules");
+        assert!(
+            route_rules.iter().any(|r| r["action"] == "hijack-dns"),
+            "TUN 模式必须保留 hijack-dns 规则"
+        );
+        assert!(
+            route_rules.iter().any(|r| r["action"] == "sniff"),
+            "TUN 模式必须启用协议嗅探避免规则跳过域名判定"
+        );
+
+        let gfw_opts = MihomoConfigOptions {
+            mode: crate::proxy::ProxyMode::Tun,
+            routing_mode: crate::proxy::config::RoutingMode::GfwList,
+            ..Default::default()
+        };
+        let gfw_plan = lower_options_to_ir(&gfw_opts, Some(&node));
+        let gfw_val = SingBoxCompiler::new()
+            .compile(&gfw_plan)
+            .expect("gfw compile")
+            .as_json_value()
+            .expect("json");
+        assert_eq!(gfw_val["dns"]["final"], "dns-0");
+        assert!(gfw_val["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rule_set"] == json!(["geosite-gfw"]) && r["server"] == "fakeip"));
     }
 }

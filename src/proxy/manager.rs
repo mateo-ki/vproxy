@@ -2852,15 +2852,36 @@ impl ProxyManager {
                 }
             }
 
-            // 3. Windows 平台：可选严格 DNS Guard（快照物理网卡并重指到 TUN 网关对端，探活失败自动回滚）
+            // 3. Windows 平台：在提权 TUN 启动后自动禁用多宿主并发解析（SMHNR），并按配置激活严格 DNS Guard
+            // （快照物理网卡 IPv4/IPv6 DNS 并重指到 TUN 网关对端，探活失败自动回滚）。
             #[cfg(windows)]
-            if runtime.options.tun.strict_dns_guard {
+            {
+                let strict_dns_guard = runtime.options.tun.strict_dns_guard;
                 let guard_ipv6 = runtime.options.dns.ipv6;
                 let guard_outcome = tokio::task::spawn_blocking(move || {
-                    crate::platform::dns_guard::activate_tun_dns_guard(guard_ipv6)
+                    if crate::platform::is_elevated()
+                        && matches!(
+                            crate::platform::check_smart_multi_homed_dns(),
+                            crate::platform::SmartMultiHomedStatus::Enabled(_)
+                        )
+                    {
+                        if let Err(err) = crate::platform::disable_smart_multi_homed_dns() {
+                            tracing::warn!(error = %err, "TUN 启动时自动禁用 Windows 多宿主并发 DNS 失败");
+                        } else {
+                            tracing::info!("已自动禁用 Windows 多宿主并发 DNS 解析（SMHNR）以防止物理网卡明文泄露");
+                        }
+                    }
+                    if strict_dns_guard {
+                        Some(crate::platform::dns_guard::activate_tun_dns_guard(
+                            guard_ipv6,
+                        ))
+                    } else {
+                        None
+                    }
                 })
                 .await
-                .ok();
+                .ok()
+                .flatten();
                 if let Some(outcome) = guard_outcome {
                     if !outcome.applied && !outcome.message.is_empty() {
                         tracing::info!(message = %outcome.message, "TUN 严格 DNS Guard 未接管");

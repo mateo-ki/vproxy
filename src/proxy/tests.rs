@@ -298,7 +298,7 @@ fn builds_minimal_mihomo_config_for_selected_node() {
     // 智能规则（全自动版本）：即使没有配置任何用户自定义规则，也自动集成完整的推荐分流（国内直连、广告拦截、局域网放行）
     let rules = config["rules"].as_array().unwrap();
     assert!(rules.iter().any(|r| r == "GEOSITE,cn,DIRECT"));
-    assert!(rules.iter().any(|r| r == "GEOIP,CN,DIRECT"));
+    assert!(rules.iter().any(|r| r == "GEOIP,CN,DIRECT,no-resolve"));
     for host in crate::geo::MIRROR_DIRECT_HOSTS {
         assert!(rules
             .iter()
@@ -336,7 +336,7 @@ fn recommended_routing_preserves_order_enables_geo_and_keeps_proxy_fallback_last
     assert_eq!(rules[14], "GEOSITE,cn,DIRECT");
     assert_eq!(rules[15], "GEOSITE,google,PROXY");
     assert_eq!(rules[16], "GEOSITE,youtube,PROXY");
-    assert_eq!(rules[17], "GEOIP,CN,DIRECT");
+    assert_eq!(rules[17], "GEOIP,CN,DIRECT,no-resolve");
     assert_eq!(rules.last().unwrap(), "MATCH,PROXY");
 }
 
@@ -657,8 +657,8 @@ fn china_direct_mode_places_dns_poison_overrides_before_geoip() {
     let rules = config["rules"].as_array().unwrap();
     let geoip = rules
         .iter()
-        .position(|rule| rule == "GEOIP,CN,DIRECT")
-        .expect("GEOIP,CN,DIRECT");
+        .position(|rule| rule == "GEOIP,CN,DIRECT,no-resolve")
+        .expect("GEOIP,CN,DIRECT,no-resolve");
     assert_eq!(&rules[geoip - 2], "GEOSITE,google,PROXY");
     assert_eq!(&rules[geoip - 1], "GEOSITE,youtube,PROXY");
     assert_eq!(rules.last().unwrap(), "MATCH,PROXY");
@@ -816,14 +816,25 @@ fn builds_tun_dns_and_ordered_routing_config() {
         "https://1.1.1.1/dns-query"
     );
     assert_eq!(config["dns"]["default-nameserver"][0], "223.5.5.5");
-    assert_eq!(config["dns"]["nameserver"][0], DEFAULT_DNS_PRIMARY);
-    assert_eq!(config["dns"]["nameserver"][1], DEFAULT_DNS_SECONDARY);
+    assert_eq!(config["dns"]["nameserver"][0], "https://1.1.1.1/dns-query");
+    assert_eq!(config["dns"]["nameserver"][1], "https://8.8.8.8/dns-query");
     assert_eq!(config["geodata-mode"], true);
     assert_eq!(config["rules"][0], "GEOSITE,cn,DIRECT");
     // 生成配置时污染免疫规则被插在 GEOIP,CN 之前，用户规则表本身不变。
     assert_eq!(config["rules"][1], "GEOSITE,google,PROXY");
     assert_eq!(config["rules"][2], "GEOSITE,youtube,PROXY");
-    assert_eq!(config["rules"][3], "GEOIP,CN,DIRECT");
+    assert_eq!(config["rules"][3], "GEOIP,CN,DIRECT,no-resolve");
+
+    let direct_cfg = build_mihomo_config(
+        &selected,
+        MihomoConfigOptions {
+            routing_mode: RoutingMode::Direct,
+            ..MihomoConfigOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(direct_cfg["dns"]["nameserver"][0], DEFAULT_DNS_PRIMARY);
+    assert_eq!(direct_cfg["dns"]["nameserver"][1], DEFAULT_DNS_SECONDARY);
     assert_eq!(
         config["rules"][4],
         "AND,((NETWORK,udp),(DST-PORT,443)),REJECT"

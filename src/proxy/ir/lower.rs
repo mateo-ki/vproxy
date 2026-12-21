@@ -378,7 +378,7 @@ fn convert_matcher(matcher: &RuleMatcher) -> (IRMatcher, bool) {
         RuleMatcher::DomainSuffix(d) => (IRMatcher::DomainSuffix(d.clone()), false),
         RuleMatcher::DomainKeyword(k) => (IRMatcher::DomainKeyword(k.clone()), false),
         RuleMatcher::GeoSite(s) => (IRMatcher::GeoSite(s.clone()), false),
-        RuleMatcher::GeoIp(country) => (IRMatcher::GeoIp(country.clone()), false),
+        RuleMatcher::GeoIp(country) => (IRMatcher::GeoIp(country.clone()), true),
         RuleMatcher::IpCidr(cidr) => {
             let no_res = crate::hostutil::is_private_cidr(cidr);
             (IRMatcher::IpCidr(cidr.clone()), no_res)

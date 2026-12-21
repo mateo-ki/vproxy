@@ -15,8 +15,9 @@ impl Database {
         }
         let mut config: MihomoConfigOptions =
             serde_json::from_str(&json).context("解析已保存的代理配置失败")?;
-        let migrated = config.dns.migrate_legacy_defaults();
-        if migrated {
+        let dns_migrated = config.dns.migrate_legacy_defaults();
+        let guard_migrated = config.tun.migrate_dns_guard_default();
+        if dns_migrated || guard_migrated {
             self.update_proxy_config(&config).await?;
         }
         config.validate()?;

@@ -61,6 +61,10 @@ impl TunStack {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunConfig {
     pub stack: TunStack,
@@ -69,8 +73,12 @@ pub struct TunConfig {
     pub auto_detect_interface: bool,
     /// Windows TUN 模式下把物理网卡 DNS 临时快照并重指到 TUN 网关对端（198.18.0.2 / fdfe:dcba:9876::2），
     /// 彻底杜绝多宿主并发查询与 Win11 自动 DoH 泄露；停止或崩溃恢复时按快照自动还原。
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub strict_dns_guard: bool,
+    /// 一次性迁移标记：把历史配置里默认关闭的 `strict_dns_guard: false` 自动升级为开启，
+    /// 同时保留用户后续在 UI 中手动关闭的选择。
+    #[serde(default)]
+    pub strict_dns_guard_migrated: bool,
 }
 
 impl Default for TunConfig {
@@ -80,8 +88,21 @@ impl Default for TunConfig {
             dns_hijack: vec!["any:53".into()],
             auto_route: true,
             auto_detect_interface: true,
-            strict_dns_guard: false,
+            strict_dns_guard: true,
+            strict_dns_guard_migrated: true,
         }
+    }
+}
+
+impl TunConfig {
+    /// 一次性将旧版持久化的 `strict_dns_guard: false` 升级为 `true`，防止物理网卡明文/IPv6 DNS 泄露。
+    pub fn migrate_dns_guard_default(&mut self) -> bool {
+        if !self.strict_dns_guard_migrated {
+            self.strict_dns_guard = true;
+            self.strict_dns_guard_migrated = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -674,7 +695,25 @@ mod tests {
         assert_eq!(tun.stack, TunStack::Mixed);
         assert!(tun.auto_route);
         assert!(tun.auto_detect_interface);
+        assert!(tun.strict_dns_guard);
         assert_eq!(tun.dns_hijack, vec!["any:53"]);
+    }
+
+    #[test]
+    fn tun_migrates_legacy_disabled_dns_guard_once() {
+        let mut legacy: TunConfig = serde_json::from_str(
+            r#"{"stack":"mixed","dns_hijack":["any:53"],"auto_route":true,"auto_detect_interface":true,"strict_dns_guard":false}"#,
+        )
+        .expect("deserialize legacy TunConfig");
+        assert!(!legacy.strict_dns_guard);
+        assert!(legacy.migrate_dns_guard_default());
+        assert!(legacy.strict_dns_guard);
+        assert!(legacy.strict_dns_guard_migrated);
+
+        // 迁移完成后若用户手动关闭，不可再次被覆写
+        legacy.strict_dns_guard = false;
+        assert!(!legacy.migrate_dns_guard_default());
+        assert!(!legacy.strict_dns_guard);
     }
 
     #[test]
