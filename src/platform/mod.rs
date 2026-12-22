@@ -2231,7 +2231,7 @@ pub struct ElevatedKernelArgs {
 
 /// 「开机自启动」对账结论：按（期望开关，注册表现状，期望路径）该做什么。
 /// 拆成纯函数是为了单测不用碰真注册表。
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupSyncAction {
     /// 值不在或指向旧路径 → 写入（引号包裹的 exe 全路径）
     Write,
@@ -2261,46 +2261,87 @@ pub fn launch_at_startup_desired_value(exe_path: &std::path::Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
+#[cfg(windows)]
+static STARTUP_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 把「开机自启动」设置同步到系统（每次启动 + 用户改设置时各调一次）：
 /// 开 → 确保 HKCU Run 键的值指向**当前** exe（软件挪过位置也能自己跟上）；
 /// 关 → 清掉残留值。只写 HKCU，不需要提权；返回是否达成期望状态。
 #[cfg(windows)]
 pub fn sync_launch_at_startup(enabled: bool) -> bool {
+    if crate::diag::enabled() {
+        return true;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let _lock = STARTUP_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = None;
+    let ok = sync_launch_at_startup_in(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        LAUNCH_AT_STARTUP_VALUE_NAME,
+        Some(LEGACY_STARTUP_VALUE_NAME),
+        enabled,
+        &exe,
+        Some(&mut changed),
+    );
+    match changed {
+        Some(StartupSyncAction::Write) if ok => {
+            crate::startup_log(&format!(
+                "[登录自动启动] 已写入 HKCU Run 项: \"{}\"",
+                exe.display()
+            ));
+        }
+        Some(StartupSyncAction::Remove) if ok => {
+            crate::startup_log("[登录自动启动] 已移除 HKCU Run 项");
+        }
+        _ => {}
+    }
+    if enabled && ok && is_startup_approved_disabled() {
+        crate::startup_log(
+            "警告：Windows 任务管理器「启动应用」中 VProxy 当前处于禁用状态，系统登录时不会自动拉起",
+        );
+    }
+    ok
+}
+
+#[cfg(windows)]
+fn sync_launch_at_startup_in(
+    subkey: &str,
+    value_name_str: &str,
+    legacy_value_name_str: Option<&str>,
+    enabled: bool,
+    exe: &std::path::Path,
+    action_taken: Option<&mut Option<StartupSyncAction>>,
+) -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
         REG_SZ,
     };
 
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(_) => return false,
-    };
-    let desired = launch_at_startup_desired_value(&exe);
-    let run_key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-        .encode_utf16()
-        .collect();
-    let value_name: Vec<u16> = format!("{}\0", LAUNCH_AT_STARTUP_VALUE_NAME)
-        .encode_utf16()
-        .collect();
-    let legacy_value_name: Vec<u16> = format!("{}\0", LEGACY_STARTUP_VALUE_NAME)
-        .encode_utf16()
-        .collect();
+    let desired = launch_at_startup_desired_value(exe);
+    let run_key: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
+    let value_name: Vec<u16> = format!("{value_name_str}\0").encode_utf16().collect();
     let desired_w: Vec<u16> = format!("{desired}\0").encode_utf16().collect();
 
     unsafe {
         // 先清理可能存在的旧版本开机启动键名残留（VPN Parser -> VProxy 平滑迁移）
-        let mut clean_hkey = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            run_key.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut clean_hkey,
-        ) == 0
-        {
-            let _ = RegDeleteValueW(clean_hkey, legacy_value_name.as_ptr());
-            RegCloseKey(clean_hkey);
+        if let Some(legacy) = legacy_value_name_str {
+            let legacy_value_name: Vec<u16> = format!("{legacy}\0").encode_utf16().collect();
+            let mut clean_hkey = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                run_key.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut clean_hkey,
+            ) == 0
+            {
+                let _ = RegDeleteValueW(clean_hkey, legacy_value_name.as_ptr());
+                RegCloseKey(clean_hkey);
+            }
         }
 
         // 先读现状，一致就一个字节都不写
@@ -2331,7 +2372,11 @@ pub fn sync_launch_at_startup(enabled: bool) -> bool {
             RegCloseKey(hkey);
         }
 
-        match startup_sync_action(enabled, current.as_deref(), &desired) {
+        let action = startup_sync_action(enabled, current.as_deref(), &desired);
+        if let Some(slot) = action_taken {
+            *slot = Some(action);
+        }
+        match action {
             StartupSyncAction::Leave => true,
             StartupSyncAction::Write => {
                 let mut hkey = std::ptr::null_mut();
@@ -2382,8 +2427,110 @@ pub fn sync_launch_at_startup(enabled: bool) -> bool {
     }
 }
 
+/// 检查 Windows `StartupApproved\Run` 注册表值原始字节是否代表「已禁用」
+/// （微软格式首字节为奇数如 `0x03` 表示禁用，偶数如 `0x02`/`0x06` 表示启用）。
+pub fn startup_approved_bytes_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| (b & 1) == 1)
+}
+
+/// 检查 Windows 任务管理器「启动应用」记录是否禁用了 VProxy。
+/// `StartupApproved\Run` 首字节为奇数（如 `0x03`）时系统登录会跳过拉起。
+#[cfg(windows)]
+pub fn is_startup_approved_disabled() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    let key_w: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
+            .encode_utf16()
+            .collect();
+    let val_w: Vec<u16> = format!("{}\0", LAUNCH_AT_STARTUP_VALUE_NAME)
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        ) != 0
+        {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let mut len = buf.len() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        RegCloseKey(hkey);
+        status == 0 && startup_approved_bytes_disabled(&buf[..len as usize])
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_startup_approved_disabled() -> bool {
+    false
+}
+
+/// 当用户在 VProxy 设置中显式从关闭切换为开启时，清理任务管理器留下的禁用标记，
+/// 避免出现软件内显示已开启、但下次开机仍被系统静默跳过的状态。
+#[cfg(windows)]
+pub fn clear_startup_disabled_override() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    if crate::diag::enabled() {
+        return false;
+    }
+    let _lock = STARTUP_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_startup_approved_disabled() {
+        return false;
+    }
+    let key_w: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
+            .encode_utf16()
+            .collect();
+    let val_w: Vec<u16> = format!("{}\0", LAUNCH_AT_STARTUP_VALUE_NAME)
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) != 0
+        {
+            return false;
+        }
+        let status = RegDeleteValueW(hkey, val_w.as_ptr());
+        RegCloseKey(hkey);
+        status == 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_startup_disabled_override() -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 pub fn sync_launch_at_startup(enabled: bool) -> bool {
+    if crate::diag::enabled() {
+        return true;
+    }
     match macos_startup::sync(enabled) {
         Ok(()) => true,
         Err(error) => {
@@ -2808,21 +2955,47 @@ mod startup_sync_tests {
         let v = launch_at_startup_desired_value(std::path::Path::new(r"C:\Apps\VProxy\vproxy.exe"));
         assert_eq!(v, r#""C:\Apps\VProxy\vproxy.exe""#);
     }
+
+    #[test]
+    fn startup_approved_disabled_detection_matches_odd_flag_bytes() {
+        use super::startup_approved_bytes_disabled;
+        assert!(!startup_approved_bytes_disabled(&[]));
+        assert!(!startup_approved_bytes_disabled(&[0x02, 0, 0, 0]));
+        assert!(!startup_approved_bytes_disabled(&[0x06, 0, 0, 0]));
+        assert!(startup_approved_bytes_disabled(&[0x03, 0, 0, 0]));
+        assert!(startup_approved_bytes_disabled(&[0x07, 0, 0, 0]));
+    }
 }
 
 #[cfg(all(test, windows))]
 mod startup_sync_e2e {
-    use super::{launch_at_startup_desired_value, sync_launch_at_startup};
+    use super::{launch_at_startup_desired_value, sync_launch_at_startup_in};
 
-    /// 真注册表端到端：开 → Run 键里出现指向当前 exe 的引号路径；关 → 值消失。
-    /// 净效果为零，但中途任何一步失败都可能留下值 —— 所以关掉的动作放在断言前。
+    struct TestSubkeyGuard(String);
+
+    impl Drop for TestSubkeyGuard {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+            let key_w: Vec<u16> = format!("{}\0", self.0).encode_utf16().collect();
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key_w.as_ptr());
+            }
+        }
+    }
+
+    /// 隔离测试注册表键端到端验证：绝不触碰用户真实的 `HKCU\...\Run\VProxy` 自启项，
+    /// 避免在已安装本机的环境中跑 `cargo test` 时误删用户的真实开机自启动设置。
     #[test]
-    fn sync_writes_then_removes_the_real_run_value() {
-        fn read_value() -> Option<String> {
+    fn sync_writes_then_removes_in_isolated_registry_key() {
+        let subkey = format!(r"Software\VProxyTestRun_{}", std::process::id());
+        let _guard = TestSubkeyGuard(subkey.clone());
+        let query_path = format!(r"HKCU\{subkey}");
+
+        let read_value = || -> Option<String> {
             let out = std::process::Command::new("reg")
                 .args([
                     "query",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    &query_path,
                     "/v",
                     crate::constants::platform::LAUNCH_AT_STARTUP_VALUE_NAME,
                 ])
@@ -2834,24 +3007,42 @@ mod startup_sync_e2e {
             let text = String::from_utf8_lossy(&out.stdout);
             text.lines()
                 .find(|line| {
-                    line.contains(crate::constants::platform::LAUNCH_AT_STARTUP_VALUE_NAME)
+                    line.contains("REG_SZ")
+                        && line.contains(crate::constants::platform::LAUNCH_AT_STARTUP_VALUE_NAME)
                 })
                 .and_then(|line| line.split("REG_SZ").nth(1))
                 .map(|rest| rest.trim().to_string())
-        }
+        };
 
-        let desired = launch_at_startup_desired_value(&std::env::current_exe().unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let desired = launch_at_startup_desired_value(&exe);
 
-        assert!(sync_launch_at_startup(true), "写入 HKCU Run 键被拒绝");
-        // 先执行关闭（清理）再断言开启结果，失败也不留痕
+        assert!(
+            sync_launch_at_startup_in(
+                &subkey,
+                crate::constants::platform::LAUNCH_AT_STARTUP_VALUE_NAME,
+                Some(crate::constants::platform::LEGACY_STARTUP_VALUE_NAME),
+                true,
+                &exe,
+                None,
+            ),
+            "写入隔离 HKCU 测试键被拒绝"
+        );
         let written = read_value();
-        let removed = sync_launch_at_startup(false);
+        let removed = sync_launch_at_startup_in(
+            &subkey,
+            crate::constants::platform::LAUNCH_AT_STARTUP_VALUE_NAME,
+            Some(crate::constants::platform::LEGACY_STARTUP_VALUE_NAME),
+            false,
+            &exe,
+            None,
+        );
         assert!(
             written.as_deref() == Some(desired.as_str()),
-            "开启后 Run 键应指向当前 exe（引号包裹），实际 {written:?}"
+            "开启后测试键应指向当前 exe（引号包裹），实际 {written:?}"
         );
-        assert!(removed, "删除 HKCU Run 键值被拒绝");
-        assert!(read_value().is_none(), "关闭后 Run 键里不应再有 VProxy 值");
+        assert!(removed, "删除隔离 HKCU 测试键值被拒绝");
+        assert!(read_value().is_none(), "关闭后测试键里不应再有 VProxy 值");
     }
 }
 

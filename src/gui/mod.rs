@@ -6083,16 +6083,11 @@ impl eframe::App for VpnApp {
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         let _rt_guard = self.rt.enter();
-        if self.settings_dirty() {
+        if self.settings_dirty() && !self.settings_saving {
             // eframe 会周期性调用 save()（约每 30 秒一次，UI 线程上）；
             // 绝不能在这里 block_on 等数据库写锁，否则后台任务一重 UI 就冻住。
-            let input = self.build_update_settings();
-            let db = self.db.clone();
-            self.rt.spawn(async move {
-                if let Err(error) = db.update_settings(input).await {
-                    tracing::error!(%error, "periodic settings save failed");
-                }
-            });
+            // 统一复用 save_settings() 状态机，确保落库后再同步 vproxy.yaml 与系统自启项。
+            self.save_settings();
         }
         // 发布服务器配置存在 settings 表里（见 save_publisher）：eframe 的
         // `persistence` feature 没开，storage 在这个 build 里永远是 None。
@@ -6106,13 +6101,19 @@ impl eframe::App for VpnApp {
         // 退出路径必须同步完成（runtime 马上要关），但要加超时上限：
         // SQLite 写锁被后台任务占用或内核停止卡住时，退出不能无限期挂死。
         if self.settings_dirty() {
+            let prev_startup = self.settings.launch_at_startup;
             let input = self.build_update_settings();
             let db = self.db.clone();
-            if let Err(error) = self.rt.block_on(async {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    db.update_settings(input),
-                )
+            match self.rt.block_on(async {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let saved = db.update_settings(input).await?;
+                    if let Some(ctrl) = crate::config_file::active_controller() {
+                        if let Err(error) = ctrl.sync_from_db(&db).await {
+                            tracing::warn!(%error, "sync vproxy.yaml on GUI exit failed");
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(saved)
+                })
                 .await
                 {
                     Ok(res) => res,
@@ -6121,7 +6122,17 @@ impl eframe::App for VpnApp {
                     )),
                 }
             }) {
-                tracing::error!(%error, "save settings on GUI exit failed");
+                Ok(saved) => {
+                    if saved.launch_at_startup != prev_startup {
+                        if saved.launch_at_startup {
+                            let _ = crate::platform::clear_startup_disabled_override();
+                        }
+                        crate::platform::sync_launch_at_startup(saved.launch_at_startup);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "save settings on GUI exit failed");
+                }
             }
         }
         // 流量小时桶收尾：退出前把挂账增量落库（3 秒超时，退出不能被写库卡死）

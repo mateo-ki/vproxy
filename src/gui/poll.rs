@@ -399,6 +399,7 @@ impl VpnApp {
                         BgMsg::Stats(Ok(s)) => self.stats = Some(s),
                         BgMsg::Stats(Err(e)) => self.status = format!("加载统计失败: {e}"),
                         BgMsg::Settings(Ok(s)) => {
+                            let was_dirty = self.settings_dirty();
                             self.settings = s;
                             if self.settings.gist_pages > 0 {
                                 self.gist_pages = self.settings.gist_pages.clamp(1, 300) as usize;
@@ -448,7 +449,7 @@ impl VpnApp {
                                     Some(crate::models::is_simple_dashboard_mode(
                                         &self.settings.dashboard_ui_mode,
                                     ));
-                            } else if !self.settings_dirty() && !self.settings_saving {
+                            } else if !was_dirty && !self.settings_saving {
                                 self.sync_edit_settings();
                             }
                             // 「以管理员方式启动」的提权决策已前移到 main() 窗口创建之前
@@ -484,20 +485,33 @@ impl VpnApp {
                                 self.status = "设置已保存".into();
                             }
                             if self.settings.launch_at_startup != prev_startup {
+                                if self.settings.launch_at_startup
+                                    && crate::platform::clear_startup_disabled_override()
+                                {
+                                    crate::startup_log(
+                                        "[登录自动启动] 已清除 Windows 任务管理器中的禁用覆盖标记",
+                                    );
+                                }
                                 let ok = crate::platform::sync_launch_at_startup(
                                     self.settings.launch_at_startup,
                                 );
                                 if !self.kernel_busy {
                                     if ok {
-                                        self.status = if self.settings.launch_at_startup {
-                                            if cfg!(target_os = "macos") {
-                                                "设置已保存：登录自动启动并连接已开启".into()
-                                            } else {
-                                                "设置已保存：登录自动启动已开启".into()
-                                            }
+                                        if self.settings.launch_at_startup
+                                            && crate::platform::is_startup_approved_disabled()
+                                        {
+                                            self.status = "设置已保存，但 Windows 任务管理器禁用了 VProxy 启动项，请前往「启动应用」启用".into();
                                         } else {
-                                            "设置已保存：登录自动启动已关闭".into()
-                                        };
+                                            self.status = if self.settings.launch_at_startup {
+                                                if cfg!(target_os = "macos") {
+                                                    "设置已保存：登录自动启动并连接已开启".into()
+                                                } else {
+                                                    "设置已保存：登录自动启动已开启".into()
+                                                }
+                                            } else {
+                                                "设置已保存：登录自动启动已关闭".into()
+                                            };
+                                        }
                                     } else {
                                         self.status =
                                             "设置已保存，但用户登录启动项写入失败（详见 startup.log）"
@@ -680,6 +694,22 @@ impl VpnApp {
                                 self.reload_nodes();
                                 self.invalidate_group_drawer_nodes();
                                 self.reload_settings();
+                                if summary.settings_updated {
+                                    let prev_startup = self.settings.launch_at_startup;
+                                    let db = self.db.clone();
+                                    self.rt.spawn(async move {
+                                        if let Ok(settings) = db.get_settings().await {
+                                            if settings.launch_at_startup != prev_startup {
+                                                if settings.launch_at_startup {
+                                                    let _ = crate::platform::clear_startup_disabled_override();
+                                                }
+                                                crate::platform::sync_launch_at_startup(
+                                                    settings.launch_at_startup,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
                                 let db = self.db.clone();
                                 let tx = self.tx.clone();
                                 self.rt.spawn(async move {
@@ -696,7 +726,16 @@ impl VpnApp {
                             }
                         },
                         BgMsg::ConfigFileSynced { settings, routing } => {
+                            let prev_startup = self.settings.launch_at_startup;
                             self.settings = settings;
+                            if self.settings.launch_at_startup != prev_startup {
+                                if self.settings.launch_at_startup {
+                                    let _ = crate::platform::clear_startup_disabled_override();
+                                }
+                                crate::platform::sync_launch_at_startup(
+                                    self.settings.launch_at_startup,
+                                );
+                            }
                             self.auto_failover = self.settings.auto_failover;
                             self.sync_edit_settings();
                             self.set_proxy_config(routing);

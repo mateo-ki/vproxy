@@ -561,12 +561,26 @@ async fn get_settings(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+async fn sync_os_startup_async(enabled: bool) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if enabled {
+            let _ = crate::platform::clear_startup_disabled_override();
+        }
+        crate::platform::sync_launch_at_startup(enabled);
+    })
+    .await;
+}
+
 async fn update_settings(
     State(st): State<Arc<AppState>>,
     Json(body): Json<UpdateSettings>,
 ) -> impl IntoResponse {
+    let startup_requested = body.launch_at_startup;
     match st.db.update_settings(body).await {
         Ok(s) => {
+            if startup_requested.is_some() {
+                sync_os_startup_async(s.launch_at_startup).await;
+            }
             crate::config_file::spawn_sync_from_db(st.db.clone());
             Json(ApiResponse::ok(s)).into_response()
         }
@@ -605,7 +619,14 @@ async fn put_config_file(State(st): State<Arc<AppState>>, body: String) -> impl 
         crate::config_file::apply_config_str_to_db(&st.db, Some(&st.proxy_manager), &content).await
     };
     match result {
-        Ok(report) => Json(ApiResponse::ok(report)).into_response(),
+        Ok(report) => {
+            if report.settings_updated {
+                if let Ok(settings) = st.db.get_settings().await {
+                    sync_os_startup_async(settings.launch_at_startup).await;
+                }
+            }
+            Json(ApiResponse::ok(report)).into_response()
+        }
         Err(e) => error_resp(e),
     }
 }
@@ -618,7 +639,14 @@ async fn reload_config_file(State(st): State<Arc<AppState>>) -> impl IntoRespons
         .reload_if_changed(&st.db, Some(&st.proxy_manager), true)
         .await
     {
-        Ok(Some(report)) => Json(ApiResponse::ok(report)).into_response(),
+        Ok(Some(report)) => {
+            if report.settings_updated {
+                if let Ok(settings) = st.db.get_settings().await {
+                    sync_os_startup_async(settings.launch_at_startup).await;
+                }
+            }
+            Json(ApiResponse::ok(report)).into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::<()>::err("配置文件尚不存在")),
