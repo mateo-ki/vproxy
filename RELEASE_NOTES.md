@@ -1,3 +1,12 @@
+# 🚀 VProxy v1.17.17 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.17** 正式发布！本版本修复 Windows 11 桌面左上角出现隐藏辅助窗口小圆点泄漏的问题（Issue `#31`）。
+
+### 🪟 Windows 窗口渲染修复（`platform/tray.rs`, `platform/window_park.rs`）
+- **过滤 winit 与 IME 辅助窗口（`#31`）**：`round_window_corners()` 不再对同线程的所有窗口无差别设置 `DWMWA_WINDOW_CORNER_PREFERENCE`（`DWMWCP_ROUND`），而是与 `window_park` 共享 `MAIN_WINDOW_CLASS`（`"Window Class"`）并校验有效窗口尺寸，彻底跳过 `Winit Thread Event Target`、`IME` 及托盘隐藏窗口，消除 Win11 DWM 给 16×16 隐藏事件窗口套圆角后在桌面左上角渲染出的“幽灵小圆点”。
+
+---
+
 # 🚀 VProxy v1.17.16 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.16** 正式发布！本版本修复 **Windows 开机自启注册表项异常丢失与多入口同步不一致** 缺陷，并同步升级 **VP-Core v1.7.14 兜底版本标签**（包含 VLESS / REALITY `X25519MLKEM768` 与 RSA 验签修复）。
