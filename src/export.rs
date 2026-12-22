@@ -385,20 +385,44 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
         }
     }
 
-    let network = first_str(obj, &["network", "net"]).unwrap_or_else(|| "tcp".into());
+    let raw_network = first_str(obj, &["network", "net"])
+        .unwrap_or_else(|| "tcp".into())
+        .trim()
+        .to_ascii_lowercase();
+    let network = match raw_network.as_str() {
+        "" | "raw" => "tcp".to_string(),
+        "websocket" => "ws".to_string(),
+        other => other.to_string(),
+    };
     obj.insert("network".into(), json!(network.clone()));
 
     let security = first_str(obj, &["security", "tls"]).unwrap_or_default();
     let sec_l = security.to_ascii_lowercase();
-    let is_reality = sec_l == "reality";
+    let pbk_flat = first_str(obj, &["pbk", "public-key"]).filter(|s| !s.is_empty());
+    let sid_flat = first_str(obj, &["sid", "short-id"]).filter(|s| !s.is_empty());
+    let has_reality_opts = obj
+        .get("reality-opts")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let is_reality = sec_l == "reality" || has_reality_opts || pbk_flat.is_some();
     let is_tls = is_reality || sec_l == "tls" || sec_l == "true" || sec_l == "1";
     obj.insert("tls".into(), json!(is_tls));
     if is_reality {
-        let mut ro = Map::new();
-        if let Some(pbk) = first_str(obj, &["pbk", "public-key"]).filter(|s| !s.is_empty()) {
-            ro.insert("public-key".into(), json!(pbk));
+        let mut ro = match obj.get("reality-opts").cloned() {
+            Some(Value::Object(existing)) => existing,
+            _ => Map::new(),
+        };
+        if !ro.contains_key("public-key") {
+            if let Some(pbk) = pbk_flat {
+                ro.insert("public-key".into(), json!(pbk));
+            }
         }
-        if let Some(sid) = first_str(obj, &["sid", "short-id"]).filter(|s| !s.is_empty()) {
+        // YAML 里全数字的 short-id（如 12345678）可能被解析为整数，统一归一化为字符串
+        if let Some(sid_val) = ro.get("short-id").cloned() {
+            if let Some(n) = sid_val.as_u64() {
+                ro.insert("short-id".into(), json!(n.to_string()));
+            }
+        } else if let Some(sid) = sid_flat {
             ro.insert("short-id".into(), json!(sid));
         }
         obj.insert("reality-opts".into(), Value::Object(ro));
@@ -415,11 +439,33 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
     if let Some(fp) = first_str(obj, &["fp", "client-fingerprint"]).filter(|s| !s.is_empty()) {
         obj.insert("client-fingerprint".into(), json!(fp));
     }
-    if let Some(flow) = first_str(obj, &["flow"]).filter(|s| !s.is_empty()) {
+    if let Some(flow) = first_str(obj, &["flow"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
         obj.insert("flow".into(), json!(flow));
     } else {
         obj.remove("flow");
     }
+    if let Some(enc) = first_str(obj, &["encryption"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        obj.insert("encryption".into(), json!(enc));
+    } else {
+        obj.remove("encryption");
+    }
+    if let Some(pe) = first_str(
+        obj,
+        &["packet-encoding", "packetEncoding", "packet_encoding"],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    {
+        obj.insert("packet-encoding".into(), json!(pe));
+    }
+    obj.remove("packetEncoding");
+    obj.remove("packet_encoding");
 
     // ECH：分享链接 `ech=<查询名>+<DoH URL>` / 裸查询名 → 内核 ech-opts
     // （mihomo / VP-Core 同语法：enable + query-server-name + doh）。
@@ -445,10 +491,11 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
 
     let path = first_str(obj, &["path"]).unwrap_or_default();
     let host = first_str(obj, &["host"]).unwrap_or_default();
+    let mode = first_str(obj, &["mode"]).unwrap_or_default();
+    let extra = obj.get("extra").cloned();
 
     match network.as_str() {
-        "ws" | "websocket" => {
-            obj.insert("network".into(), json!("ws"));
+        "ws" | "httpupgrade" => {
             if !obj.contains_key("ws-opts") {
                 let mut headers = Map::new();
                 if !host.is_empty() {
@@ -466,8 +513,48 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
                 }
             }
         }
+        "xhttp" | "splithttp" if !obj.contains_key("xhttp-opts") => {
+            let mut xhttp = Map::new();
+            if !path.is_empty() {
+                xhttp.insert("path".into(), json!(path));
+            }
+            if !mode.is_empty() {
+                xhttp.insert("mode".into(), json!(mode));
+            }
+            if !host.is_empty() {
+                xhttp.insert("headers".into(), json!({ "Host": host }));
+            }
+            if let Some(extra_val) = extra {
+                let parsed = match extra_val {
+                    Value::String(ref s) if !s.trim().is_empty() => {
+                        serde_json::from_str::<Value>(s).unwrap_or(extra_val)
+                    }
+                    Value::Object(_) => extra_val,
+                    _ => Value::Null,
+                };
+                if !parsed.is_null() {
+                    xhttp.insert("extra".into(), parsed);
+                }
+            }
+            if !xhttp.is_empty() {
+                obj.insert("xhttp-opts".into(), Value::Object(xhttp));
+            }
+        }
+        "h2" if !obj.contains_key("h2-opts") => {
+            let mut h2 = Map::new();
+            if !path.is_empty() {
+                h2.insert("path".into(), json!(path));
+            }
+            if !host.is_empty() {
+                h2.insert("host".into(), json!([host]));
+            }
+            if !h2.is_empty() {
+                obj.insert("h2-opts".into(), Value::Object(h2));
+            }
+        }
         "grpc" if !obj.contains_key("grpc-opts") => {
-            let sn = first_str(obj, &["serviceName", "servicename"]).unwrap_or(path);
+            let sn = first_str(obj, &["serviceName", "servicename", "grpc-service-name"])
+                .unwrap_or(path);
             if !sn.is_empty() {
                 obj.insert("grpc-opts".into(), json!({ "grpc-service-name": sn }));
             }
@@ -484,27 +571,44 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
 
     for k in [
         "security",
-        "encryption",
         "pbk",
         "sid",
+        "public-key",
+        "short-id",
         "fp",
         "sni",
         "serviceName",
+        "servicename",
         "allowInsecure",
+        "allow_insecure",
         "insecure",
         "id",
         "net",
         "add",
+        "mode",
+        "extra",
     ] {
         obj.remove(k);
     }
-    if obj.contains_key("ws-opts") || obj.contains_key("grpc-opts") {
+    if obj.contains_key("ws-opts")
+        || obj.contains_key("grpc-opts")
+        || obj.contains_key("xhttp-opts")
+        || obj.contains_key("h2-opts")
+    {
         obj.remove("path");
         obj.remove("host");
     } else {
         strip_empty_strings(obj, &["path", "host"]);
     }
-    strip_empty_strings(obj, &["client-fingerprint", "servername", "flow"]);
+    strip_empty_strings(
+        obj,
+        &[
+            "client-fingerprint",
+            "servername",
+            "flow",
+            "packet-encoding",
+        ],
+    );
 
     cfg.clone()
 }
@@ -1397,12 +1501,12 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
         {
             q.push(("pbk".into(), pbk));
         }
-        if let Some(sid) = cfg
-            .pointer("/reality-opts/short-id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| str_field(cfg, &["sid"]))
-            .filter(|s| !s.is_empty())
+        if let Some(sid) = match cfg.pointer("/reality-opts/short-id") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => str_field(cfg, &["sid", "short-id"]),
+        }
+        .filter(|s| !s.is_empty())
         {
             q.push(("sid".into(), sid));
         }
@@ -1416,20 +1520,56 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
     if let Some(fp) = str_field(cfg, &["client-fingerprint", "fp"]).filter(|s| !s.is_empty()) {
         q.push(("fp".into(), fp));
     }
-    if let Some(flow) = str_field(cfg, &["flow"]).filter(|s| !s.is_empty()) {
+    if let Some(flow) =
+        str_field(cfg, &["flow"]).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
         q.push(("flow".into(), flow));
     }
+    if let Some(pe) =
+        str_field(cfg, &["packet-encoding", "packetEncoding"]).filter(|s| !s.is_empty())
+    {
+        q.push(("packetEncoding".into(), pe));
+    }
     if let Some(path) = ws_path(cfg)
+        .or_else(|| {
+            cfg.pointer("/xhttp-opts/path")
+                .or_else(|| cfg.pointer("/h2-opts/path"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
         .or_else(|| str_field(cfg, &["path"]))
         .filter(|s| !s.is_empty())
     {
         q.push(("path".into(), path));
     }
     if let Some(host) = ws_host(cfg)
+        .or_else(|| {
+            cfg.pointer("/xhttp-opts/headers/Host")
+                .or_else(|| cfg.pointer("/xhttp-opts/headers/host"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            cfg.pointer("/h2-opts/host")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
         .or_else(|| str_field(cfg, &["host"]))
         .filter(|s| !s.is_empty())
     {
         q.push(("host".into(), host));
+    }
+    if matches!(network.as_str(), "xhttp" | "splithttp") {
+        if let Some(mode) = cfg
+            .pointer("/xhttp-opts/mode")
+            .and_then(|v| v.as_str())
+            .or_else(|| cfg.get("mode").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+        {
+            q.push(("mode".into(), mode.to_string()));
+        }
     }
     if network == "grpc" {
         if let Some(sn) = cfg
@@ -1940,6 +2080,55 @@ mod tests {
         assert_eq!(eo["query-server-name"], "cloudflare-ech.com");
         assert_eq!(eo["doh"], "https://dns.alidns.com/dns-query");
         assert!(proxies[0].get("ech").is_none(), "原始 ech 字段应被消费掉");
+    }
+
+    #[test]
+    fn vless_xhttp_h2_reality_and_raw_normalize_and_roundtrip() {
+        let xhttp_uri = "vless://aaaaaaaa-bbbb-4ccc-8ddd-000000000010@1.2.3.4:443?encryption=none&security=tls&type=xhttp&host=cdn.example.com&path=%2Fxhttp&mode=packet-up&sni=cdn.example.com#xhttp-node";
+        let xhttp_node = crate::parser::parse_uri(xhttp_uri, None).expect("parse xhttp");
+        let xhttp_clash = nodes_to_clash_proxies(std::slice::from_ref(&xhttp_node));
+        assert_eq!(xhttp_clash[0]["network"], "xhttp");
+        assert_eq!(xhttp_clash[0]["xhttp-opts"]["path"], "/xhttp");
+        assert_eq!(xhttp_clash[0]["xhttp-opts"]["mode"], "packet-up");
+        assert_eq!(
+            xhttp_clash[0]["xhttp-opts"]["headers"]["Host"],
+            "cdn.example.com"
+        );
+        assert!(xhttp_clash[0].get("path").is_none());
+        let rebuilt = rebuild_vless_uri(&xhttp_clash[0], &xhttp_node).expect("rebuild xhttp");
+        assert!(rebuilt.contains("type=xhttp"), "{rebuilt}");
+        assert!(rebuilt.contains("mode=packet-up"), "{rebuilt}");
+        assert!(rebuilt.contains("path=%2Fxhttp"), "{rebuilt}");
+        assert!(rebuilt.contains("host=cdn.example.com"), "{rebuilt}");
+
+        // Clash YAML 导入的 REALITY 节点若漏写 tls: true，不得被误判为 tls: false，且数字 short-id 应归一化为字符串
+        let reality_yaml_node = sample_node(
+            "vless",
+            json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-000000000011",
+                "name": "reality-no-tls-flag",
+                "network": "raw",
+                "flow": "none",
+                "servername": "www.microsoft.com",
+                "reality-opts": {
+                    "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                    "short-id": 12345678
+                }
+            }),
+            "",
+        );
+        let reality_clash = nodes_to_clash_proxies(std::slice::from_ref(&reality_yaml_node));
+        assert_eq!(reality_clash[0]["tls"], true);
+        assert_eq!(reality_clash[0]["network"], "tcp");
+        assert!(reality_clash[0].get("flow").is_none());
+        assert_eq!(reality_clash[0]["reality-opts"]["short-id"], "12345678");
+        let reality_uri =
+            rebuild_vless_uri(&reality_clash[0], &reality_yaml_node).expect("rebuild reality");
+        assert!(reality_uri.contains("security=reality"), "{reality_uri}");
+        assert!(reality_uri.contains("sid=12345678"), "{reality_uri}");
     }
 
     #[test]

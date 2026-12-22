@@ -352,115 +352,8 @@ impl BackendCompiler for VpCoreCompiler {
             let mut dropped: Vec<String> = Vec::new();
             if let Some(proxies) = obj.get_mut("proxies").and_then(|p| p.as_array_mut()) {
                 for p in proxies.iter_mut() {
-                    // "raw" 是部分订阅源的 tcp 别名，vp-core 不识别，归一成 tcp
-                    if p.get("network").and_then(|v| v.as_str()) == Some("raw") {
-                        if let Some(po) = p.as_object_mut() {
-                            po.insert("network".into(), serde_json::json!("tcp"));
-                        }
-                    }
                     if let Some(po) = p.as_object_mut() {
-                        let ty = po
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        // 补全所有支持 UDP 协议的节点 udp: true 标记 (特别是 Hysteria2 / Tuic / WireGuard / SS 等)
-                        if matches!(
-                            ty.as_str(),
-                            "hysteria"
-                                | "hysteria2"
-                                | "hy2"
-                                | "tuic"
-                                | "juicity"
-                                | "wireguard"
-                                | "masque"
-                                | "ss"
-                                | "vmess"
-                                | "vless"
-                                | "trojan"
-                        ) && !po.contains_key("udp")
-                        {
-                            po.insert("udp".into(), serde_json::json!(true));
-                        }
-
-                        // Issue #13: 针对基于 UDP/QUIC 的协议 (Hysteria2/Tuic/WireGuard/Masque)，
-                        // 当开启 IPv6 或目标服务器为 IPv6 地址时，Windows PPPoE/局域网下默认 1500/1452 MTU
-                        // 会引发 WSAEMSGSIZE (10040) "数据报套接字上的消息大于内部缓冲区" 警告。
-                        // 钳制其最大 MTU: IPv6 环境设为 1280 (RFC 8200 标准 IPv6 保证尺寸)，IPv4 设为 1360 (留足封装开销)。
-                        if matches!(
-                            ty.as_str(),
-                            "hysteria" | "hysteria2" | "hy2" | "tuic" | "wireguard" | "masque"
-                        ) {
-                            let is_ipv6_dest = po
-                                .get("server")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s.contains(':'));
-                            let safe_mtu = if plan.dns.ipv6 || is_ipv6_dest {
-                                1280
-                            } else {
-                                1360
-                            };
-                            if let Some(m) = po.get("mtu").and_then(|v| v.as_u64()) {
-                                if m > safe_mtu {
-                                    po.insert("mtu".into(), serde_json::json!(safe_mtu));
-                                }
-                            } else {
-                                po.insert("mtu".into(), serde_json::json!(safe_mtu));
-                            }
-                        }
-
-                        // 彻底清理重名 alias 字段，防止 serde 抛出 duplicate field `server_name` 错误
-                        let s1 = po.remove("server_name");
-                        let s2 = po.remove("server-name");
-                        let s3 = po.remove("sni");
-                        let s4 = po.remove("servername");
-                        if let Some(s) = s1.or(s2).or(s3).or(s4) {
-                            po.insert("servername".into(), s);
-                        }
-
-                        let k1 = po.remove("skip-cert-verify");
-                        let k2 = po.remove("skip_cert_verify");
-                        let k3 = po.remove("allowInsecure");
-                        let k4 = po.remove("allow_insecure");
-                        let k5 = po.remove("insecure");
-                        if let Some(s) = k1.or(k2).or(k3).or(k4).or(k5) {
-                            po.insert("skip-cert-verify".into(), s);
-                        }
-
-                        let c1 = po.remove("congestion-control");
-                        let c2 = po.remove("congestion_control");
-                        let c3 = po.remove("congestion-controller");
-                        let c4 = po.remove("congestion_controller");
-                        if let Some(s) = c1.or(c2).or(c3).or(c4) {
-                            po.insert("congestion-controller".into(), s);
-                        }
-
-                        let f1 = po.remove("client-fingerprint");
-                        let f2 = po.remove("client_fingerprint");
-                        let f3 = po.remove("fp");
-                        if let Some(f) = f1.or(f2).or(f3) {
-                            po.insert("client-fingerprint".into(), f);
-                        }
-
-                        // 剥离大陆防火墙(GFW)全网阻断丢包的 ECH 扩展，防止触发黑洞导致代理出站硬超时
-                        po.remove("ech");
-                        po.remove("ech-opts");
-
-                        // 补齐 WebSocket 握手标准 User-Agent 标头，防止被 Cloudflare WAF 识别拦截 (400 Bad Request)
-                        if let Some(ws_opts) = po.get_mut("ws-opts").and_then(|v| v.as_object_mut())
-                        {
-                            let headers = ws_opts
-                                .entry("headers")
-                                .or_insert_with(|| serde_json::json!({}));
-                            if let Some(h) = headers.as_object_mut() {
-                                if !h.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-                                    h.insert(
-                                        "User-Agent".into(),
-                                        serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"),
-                                    );
-                                }
-                            }
-                        }
+                        sanitize_vpcore_proxy_in_place(po, plan.dns.ipv6);
                     }
                 }
                 proxies.retain(|p| {
@@ -753,6 +646,126 @@ pub(crate) fn is_valid_vpcore_geoip_code(code: &str) -> bool {
         return true;
     }
     code.eq_ignore_ascii_case("LAN") || code.eq_ignore_ascii_case("PRIVATE")
+}
+
+/// 将单条 Clash 代理对象归一化为 VP-Core 兼容格式（运行时编译与批量测速探针共用）。
+pub(crate) fn sanitize_vpcore_proxy_in_place(
+    po: &mut serde_json::Map<String, serde_json::Value>,
+    ipv6: bool,
+) {
+    // "raw" 是部分订阅源的 tcp 别名，vp-core 不识别，归一成 tcp
+    if let Some(net) = po.get("network").and_then(|v| v.as_str()) {
+        if net.eq_ignore_ascii_case("raw") {
+            po.insert("network".into(), serde_json::json!("tcp"));
+        } else if net.eq_ignore_ascii_case("websocket") {
+            po.insert("network".into(), serde_json::json!("ws"));
+        }
+    }
+    if po
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
+    {
+        po.remove("flow");
+    }
+
+    let ty = po
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // 补全所有支持 UDP 协议的节点 udp: true 标记 (特别是 Hysteria2 / Tuic / WireGuard / SS 等)
+    if matches!(
+        ty.as_str(),
+        "hysteria"
+            | "hysteria2"
+            | "hy2"
+            | "tuic"
+            | "juicity"
+            | "wireguard"
+            | "masque"
+            | "ss"
+            | "vmess"
+            | "vless"
+            | "trojan"
+    ) && !po.contains_key("udp")
+    {
+        po.insert("udp".into(), serde_json::json!(true));
+    }
+
+    // Issue #13: 针对基于 UDP/QUIC 的协议 (Hysteria2/Tuic/WireGuard/Masque)，
+    // 当开启 IPv6 或目标服务器为 IPv6 地址时，Windows PPPoE/局域网下默认 1500/1452 MTU
+    // 会引发 WSAEMSGSIZE (10040) "数据报套接字上的消息大于内部缓冲区" 警告。
+    // 钳制其最大 MTU: IPv6 环境设为 1280 (RFC 8200 标准 IPv6 保证尺寸)，IPv4 设为 1360 (留足封装开销)。
+    if matches!(
+        ty.as_str(),
+        "hysteria" | "hysteria2" | "hy2" | "tuic" | "wireguard" | "masque"
+    ) {
+        let is_ipv6_dest = po
+            .get("server")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains(':'));
+        let safe_mtu = if ipv6 || is_ipv6_dest { 1280 } else { 1360 };
+        if let Some(m) = po.get("mtu").and_then(|v| v.as_u64()) {
+            if m > safe_mtu {
+                po.insert("mtu".into(), serde_json::json!(safe_mtu));
+            }
+        } else {
+            po.insert("mtu".into(), serde_json::json!(safe_mtu));
+        }
+    }
+
+    // 彻底清理重名 alias 字段，防止 serde 抛出 duplicate field `server_name` 错误
+    let s1 = po.remove("server_name");
+    let s2 = po.remove("server-name");
+    let s3 = po.remove("sni");
+    let s4 = po.remove("servername");
+    if let Some(s) = s1.or(s2).or(s3).or(s4) {
+        po.insert("servername".into(), s);
+    }
+
+    let k1 = po.remove("skip-cert-verify");
+    let k2 = po.remove("skip_cert_verify");
+    let k3 = po.remove("allowInsecure");
+    let k4 = po.remove("allow_insecure");
+    let k5 = po.remove("insecure");
+    if let Some(s) = k1.or(k2).or(k3).or(k4).or(k5) {
+        po.insert("skip-cert-verify".into(), s);
+    }
+
+    let c1 = po.remove("congestion-control");
+    let c2 = po.remove("congestion_control");
+    let c3 = po.remove("congestion-controller");
+    let c4 = po.remove("congestion_controller");
+    if let Some(s) = c1.or(c2).or(c3).or(c4) {
+        po.insert("congestion-controller".into(), s);
+    }
+
+    let f1 = po.remove("client-fingerprint");
+    let f2 = po.remove("client_fingerprint");
+    let f3 = po.remove("fp");
+    if let Some(f) = f1.or(f2).or(f3) {
+        po.insert("client-fingerprint".into(), f);
+    }
+
+    // 剥离大陆防火墙(GFW)全网阻断丢包的 ECH 扩展，防止触发黑洞导致代理出站硬超时
+    po.remove("ech");
+    po.remove("ech-opts");
+
+    // 补齐 WebSocket 握手标准 User-Agent 标头，防止被 Cloudflare WAF 识别拦截 (400 Bad Request)
+    if let Some(ws_opts) = po.get_mut("ws-opts").and_then(|v| v.as_object_mut()) {
+        let headers = ws_opts
+            .entry("headers")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(h) = headers.as_object_mut() {
+            if !h.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                h.insert(
+                    "User-Agent".into(),
+                    serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"),
+                );
+            }
+        }
+    }
 }
 
 /// 将对象内与 `canonical` 同义的蛇形/别名键移除并将值合并到规范键（保留后写入的别名值）。

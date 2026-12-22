@@ -417,6 +417,17 @@ mod tests {
     fn builds_hysteria2_tuic_and_anytls_outbounds() {
         let cases = [
             node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "flow": "xtls-rprx-vision", "servername": "www.microsoft.com",
+                    "reality-opts": {
+                        "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                        "short-id": "1234"
+                    }
+                }),
+            ),
+            node(
                 "hysteria2",
                 json!({
                     "server": "1.2.3.4", "port": 443, "password": "secret",
@@ -515,6 +526,17 @@ mod tests {
             return;
         };
         let cases = [
+            node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "flow": "xtls-rprx-vision", "servername": "www.microsoft.com",
+                    "reality-opts": {
+                        "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                        "short-id": "1234"
+                    }
+                }),
+            ),
             node(
                 "hysteria2",
                 json!({

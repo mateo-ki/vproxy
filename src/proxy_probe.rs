@@ -345,6 +345,11 @@ async fn verify_nodes_with_vpcore_path(
     if let Some(entry_cfg) = chain_entry_cfg {
         proxies_val.push(entry_cfg);
     }
+    for p in &mut proxies_val {
+        if let Some(po) = p.as_object_mut() {
+            crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
+        }
+    }
     let group = json!({
         "name": "PROBE_ALL",
         "type": "select",

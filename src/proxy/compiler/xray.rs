@@ -213,15 +213,31 @@ fn build_outbound(node: &Node, client_fingerprint: Option<&str>) -> Result<Value
                 "security": string(&cfg, &["cipher", "security"]).unwrap_or("auto")
             }]
         }]}),
-        "vless" => json!({"vnext": [{
-            "address": node.server,
-            "port": node.port,
-            "users": [{
-                "id": required(&cfg, &["uuid", "id"])?,
-                "encryption": "none",
-                "flow": string(&cfg, &["flow"]).unwrap_or("")
-            }]
-        }]}),
+        "vless" => {
+            let network = string(&cfg, &["network", "type"])
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "tcp".to_string());
+            let is_tcp_family = matches!(network.as_str(), "" | "tcp" | "raw");
+            let flow = if is_tcp_family {
+                string(&cfg, &["flow"])
+                    .filter(|f| !f.eq_ignore_ascii_case("none"))
+                    .unwrap_or("")
+            } else {
+                ""
+            };
+            let encryption = string(&cfg, &["encryption"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            json!({"vnext": [{
+                "address": node.server,
+                "port": node.port,
+                "users": [{
+                    "id": required(&cfg, &["uuid", "id"])?,
+                    "encryption": encryption,
+                    "flow": flow
+                }]
+            }]})
+        }
         "trojan" => json!({"servers": [{
             "address": node.server,
             "port": node.port,
@@ -261,35 +277,151 @@ fn server_with_users(node: &Node, cfg: &Map<String, Value>) -> Value {
     server
 }
 
+fn nested_string_owned(cfg: &Map<String, Value>, pointer: &str) -> Option<String> {
+    let mut parts = pointer.split('/').skip(1);
+    let first = parts.next()?;
+    let mut cur = cfg.get(first)?;
+    for seg in parts {
+        cur = cur.get(seg)?;
+    }
+    match cur {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&str>) -> Value {
-    let network = string(cfg, &["network", "type"]).unwrap_or("tcp");
+    let raw_network = string(cfg, &["network", "type"])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".to_string());
+    let network = match raw_network.as_str() {
+        "" | "raw" => "tcp",
+        "websocket" => "ws",
+        "splithttp" => "xhttp",
+        other => other,
+    };
+
+    let has_reality_opts = cfg
+        .get("reality-opts")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+        || string(cfg, &["public-key", "publicKey", "pbk"]).is_some();
     let security = string(cfg, &["security"])
-        .filter(|value| matches!(*value, "tls" | "reality"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "tls" | "reality"))
         .or_else(|| {
-            if bool_val(cfg, &["tls"]).unwrap_or(false) {
-                Some("tls")
+            if has_reality_opts {
+                Some("reality".to_string())
+            } else if bool_val(cfg, &["tls"]).unwrap_or(false) {
+                Some("tls".to_string())
             } else {
                 None
             }
         })
-        .unwrap_or("none");
+        .unwrap_or_else(|| "none".to_string());
+
     let mut stream = json!({"network": network, "security": security});
-    if network == "ws" {
-        let host = string(cfg, &["host"]);
-        let mut ws = json!({
-            "path": string(cfg, &["path"]).unwrap_or("/"),
-        });
-        if let Some(host_val) = host {
-            ws["host"] = json!(host_val);
+    match network {
+        "ws" => {
+            let path = nested_string_owned(cfg, "/ws-opts/path")
+                .or_else(|| string(cfg, &["path"]).map(str::to_string))
+                .unwrap_or_else(|| "/".to_string());
+            let host = nested_string_owned(cfg, "/ws-opts/headers/Host")
+                .or_else(|| nested_string_owned(cfg, "/ws-opts/headers/host"))
+                .or_else(|| string(cfg, &["host"]).map(str::to_string));
+            let mut ws = json!({ "path": path });
+            if let Some(host_val) = host {
+                ws["host"] = json!(host_val);
+                ws["headers"] = json!({ "Host": host_val });
+            }
+            stream["wsSettings"] = ws;
         }
-        stream["wsSettings"] = ws;
-    } else if network == "grpc" {
-        stream["grpcSettings"] = json!({
-            "serviceName": string(cfg, &["serviceName", "service-name"]).unwrap_or("")
-        });
+        "httpupgrade" => {
+            let path = nested_string_owned(cfg, "/ws-opts/path")
+                .or_else(|| string(cfg, &["path"]).map(str::to_string))
+                .unwrap_or_else(|| "/".to_string());
+            let host = nested_string_owned(cfg, "/ws-opts/headers/Host")
+                .or_else(|| nested_string_owned(cfg, "/ws-opts/headers/host"))
+                .or_else(|| string(cfg, &["host"]).map(str::to_string));
+            let mut hu = json!({ "path": path });
+            if let Some(host_val) = host {
+                hu["host"] = json!(host_val);
+            }
+            stream["httpupgradeSettings"] = hu;
+        }
+        "xhttp" => {
+            let path = nested_string_owned(cfg, "/xhttp-opts/path")
+                .or_else(|| string(cfg, &["path"]).map(str::to_string))
+                .unwrap_or_else(|| "/".to_string());
+            let host = nested_string_owned(cfg, "/xhttp-opts/headers/Host")
+                .or_else(|| nested_string_owned(cfg, "/xhttp-opts/headers/host"))
+                .or_else(|| string(cfg, &["host"]).map(str::to_string));
+            let mode = nested_string_owned(cfg, "/xhttp-opts/mode")
+                .or_else(|| string(cfg, &["mode"]).map(str::to_string));
+            let mut xhttp = json!({ "path": path });
+            if let Some(host_val) = host {
+                xhttp["host"] = json!(host_val);
+            }
+            if let Some(mode_val) = mode {
+                xhttp["mode"] = json!(mode_val);
+            }
+            if let Some(extra) = cfg
+                .get("xhttp-opts")
+                .and_then(|v| v.get("extra"))
+                .filter(|v| v.is_object())
+            {
+                xhttp["extra"] = extra.clone();
+            }
+            stream["xhttpSettings"] = xhttp;
+        }
+        "h2" => {
+            let path = nested_string_owned(cfg, "/h2-opts/path")
+                .or_else(|| string(cfg, &["path"]).map(str::to_string))
+                .unwrap_or_else(|| "/".to_string());
+            let mut hosts: Vec<String> = cfg
+                .get("h2-opts")
+                .and_then(|v| v.get("host"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if hosts.is_empty() {
+                if let Some(h) = string(cfg, &["host"]) {
+                    hosts.push(h.to_string());
+                }
+            }
+            let mut http = json!({ "path": path });
+            if !hosts.is_empty() {
+                http["host"] = json!(hosts);
+            }
+            stream["httpSettings"] = http;
+        }
+        "grpc" => {
+            let service_name = nested_string_owned(cfg, "/grpc-opts/grpc-service-name")
+                .or_else(|| nested_string_owned(cfg, "/grpc-opts/service-name"))
+                .or_else(|| {
+                    string(cfg, &["serviceName", "service-name", "servicename"]).map(str::to_string)
+                })
+                .unwrap_or_default();
+            stream["grpcSettings"] = json!({ "serviceName": service_name });
+        }
+        _ => {}
     }
+
     let fp =
         client_fingerprint.or_else(|| string(cfg, &["client-fingerprint", "fingerprint", "fp"]));
+    let server_name =
+        string(cfg, &["servername", "sni", "server-name", "server_name"]).unwrap_or("");
     if security == "tls" {
         let allow_insecure = bool_val(
             cfg,
@@ -303,19 +435,31 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
         )
         .unwrap_or(false);
         let mut tls = json!({
-            "serverName": string(cfg, &["sni", "servername", "server-name"]).unwrap_or(""),
+            "serverName": server_name,
             "allowInsecure": allow_insecure
         });
         if let Some(fp_str) = fp {
             tls["fingerprint"] = json!(fp_str);
         }
+        if let Some(alpn) = cfg.get("alpn").and_then(Value::as_array) {
+            let alpn_list: Vec<&str> = alpn.iter().filter_map(Value::as_str).collect();
+            if !alpn_list.is_empty() {
+                tls["alpn"] = json!(alpn_list);
+            }
+        }
         stream["tlsSettings"] = tls;
     } else if security == "reality" {
         let fp_str = fp.unwrap_or("chrome");
+        let public_key = nested_string_owned(cfg, "/reality-opts/public-key")
+            .or_else(|| string(cfg, &["public-key", "publicKey", "pbk"]).map(str::to_string))
+            .unwrap_or_default();
+        let short_id = nested_string_owned(cfg, "/reality-opts/short-id")
+            .or_else(|| string(cfg, &["short-id", "shortId", "sid"]).map(str::to_string))
+            .unwrap_or_default();
         stream["realitySettings"] = json!({
-            "serverName": string(cfg, &["sni", "servername", "server-name"]).unwrap_or(""),
-            "publicKey": string(cfg, &["public-key", "publicKey", "pbk"]).unwrap_or(""),
-            "shortId": string(cfg, &["short-id", "shortId", "sid"]).unwrap_or(""),
+            "serverName": server_name,
+            "publicKey": public_key,
+            "shortId": short_id,
             "fingerprint": fp_str
         });
     }
@@ -403,5 +547,127 @@ mod tests {
                 "Xray 不支持带 TUN 的 {mode:?} 模式"
             );
         }
+    }
+
+    #[test]
+    fn xray_compiles_clash_vless_ws_xhttp_grpc_and_reality_opts() {
+        let now = chrono::Utc::now();
+        let mk = |config: Value| Node {
+            id: "xray-vless".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "vless".into(),
+            server: "1.2.3.4".into(),
+            port: 443,
+            raw: String::new(),
+            config,
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let compiler = XrayCompiler::new();
+
+        // Clash 风格 ws-opts + flow 错填在 ws 上时自动清零 + reality-opts 嵌套读取
+        let ws_node = mk(json!({
+            "type": "vless",
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "ws",
+            "flow": "xtls-rprx-vision",
+            "servername": "cdn.example.com",
+            "tls": true,
+            "ws-opts": {
+                "path": "/vless-ws",
+                "headers": { "Host": "ws.example.com" }
+            }
+        }));
+        let ws_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&ws_node),
+            ))
+            .expect("compile ws")
+            .as_json_value()
+            .unwrap();
+        let proxy = &ws_out["outbounds"][0];
+        assert_eq!(proxy["settings"]["vnext"][0]["users"][0]["flow"], "");
+        assert_eq!(proxy["streamSettings"]["network"], "ws");
+        assert_eq!(proxy["streamSettings"]["wsSettings"]["path"], "/vless-ws");
+        assert_eq!(
+            proxy["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "ws.example.com"
+        );
+        assert_eq!(
+            proxy["streamSettings"]["tlsSettings"]["serverName"],
+            "cdn.example.com"
+        );
+
+        let reality_node = mk(json!({
+            "type": "vless",
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "raw",
+            "flow": "xtls-rprx-vision",
+            "servername": "www.microsoft.com",
+            "reality-opts": {
+                "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                "short-id": 987654
+            }
+        }));
+        let reality_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&reality_node),
+            ))
+            .expect("compile reality")
+            .as_json_value()
+            .unwrap();
+        let rproxy = &reality_out["outbounds"][0];
+        assert_eq!(
+            rproxy["settings"]["vnext"][0]["users"][0]["flow"],
+            "xtls-rprx-vision"
+        );
+        assert_eq!(rproxy["streamSettings"]["network"], "tcp");
+        assert_eq!(rproxy["streamSettings"]["security"], "reality");
+        assert_eq!(
+            rproxy["streamSettings"]["realitySettings"]["publicKey"],
+            "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c"
+        );
+        assert_eq!(
+            rproxy["streamSettings"]["realitySettings"]["shortId"],
+            "987654"
+        );
+
+        let xhttp_node = mk(json!({
+            "type": "vless",
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "xhttp",
+            "tls": true,
+            "xhttp-opts": {
+                "path": "/xh",
+                "mode": "auto",
+                "headers": { "Host": "xh.example.com" }
+            }
+        }));
+        let xhttp_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&xhttp_node),
+            ))
+            .expect("compile xhttp")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(
+            xhttp_out["outbounds"][0]["streamSettings"]["xhttpSettings"]["path"],
+            "/xh"
+        );
+        assert_eq!(
+            xhttp_out["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"],
+            "auto"
+        );
     }
 }

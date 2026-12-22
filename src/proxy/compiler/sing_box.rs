@@ -481,12 +481,205 @@ fn str_field_ss(cfg: &Value) -> Option<String> {
 fn build_proxy_outbound(node: &Node, plan: &RoutingPlan) -> Result<Value> {
     let protocol = node.protocol.to_ascii_lowercase();
     match protocol.as_str() {
+        "vless" => build_vless(node, plan),
         "hysteria2" | "hy2" => build_hysteria2(node, plan),
         "tuic" => build_tuic(node, plan),
         "anytls" => build_anytls(node, plan),
         "ssh" => build_ssh(node),
         _ => Err(anyhow!("Sing-box 暂不支持协议转换: {}", node.protocol)),
     }
+}
+
+fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
+    let cfg = &node.config;
+    let uuid = required_string(cfg, &["uuid", "id"])?;
+    let mut outbound = common_outbound("vless", node);
+    outbound.insert("uuid".into(), json!(uuid));
+
+    let raw_network = string_value(cfg, &["network", "type"])
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let network = match raw_network.as_str() {
+        "" | "raw" => "tcp",
+        "websocket" => "ws",
+        other => other,
+    };
+    if matches!(network, "xhttp" | "splithttp") {
+        return Err(anyhow!(
+            "Sing-box 暂不支持 {network} 传输层，请改用 VP-Core / Mihomo / Xray"
+        ));
+    }
+
+    if network == "tcp" {
+        if let Some(flow) = string_value(cfg, &["flow"]).filter(|f| !f.eq_ignore_ascii_case("none"))
+        {
+            outbound.insert("flow".into(), json!(flow));
+        }
+    }
+    let packet_encoding = string_value(
+        cfg,
+        &["packet-encoding", "packetEncoding", "packet_encoding"],
+    )
+    .unwrap_or("xudp");
+    if cfg.get("udp").and_then(Value::as_bool) != Some(false) {
+        outbound.insert("packet_encoding".into(), json!(packet_encoding));
+    }
+
+    let public_key = cfg
+        .pointer("/reality-opts/public-key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| string_value(cfg, &["public-key", "publicKey", "pbk"]));
+    let has_reality = string_value(cfg, &["security"])
+        .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
+        || cfg
+            .get("reality-opts")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || public_key.is_some();
+    let tls_enabled = has_reality
+        || string_value(cfg, &["security"]).is_some_and(|s| s.eq_ignore_ascii_case("tls"))
+        || bool_value(cfg, &["tls"]).unwrap_or(false);
+
+    if tls_enabled {
+        let mut tls = tls_config(node, plan.outbounds.client_fingerprint.as_deref());
+        if has_reality {
+            let Some(tls_obj) = tls.as_object_mut() else {
+                unreachable!();
+            };
+            if !tls_obj.contains_key("utls") {
+                tls_obj.insert(
+                    "utls".into(),
+                    json!({
+                        "enabled": true,
+                        "fingerprint": "chrome"
+                    }),
+                );
+            }
+            let short_id = match cfg.pointer("/reality-opts/short-id") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => string_value(cfg, &["short-id", "shortId", "sid"])
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            let mut reality = json!({ "enabled": true });
+            if let Some(pk) = public_key {
+                reality["public_key"] = json!(pk);
+            }
+            if !short_id.is_empty() {
+                reality["short_id"] = json!(short_id);
+            }
+            tls_obj.insert("reality".into(), reality);
+        }
+        outbound.insert("tls".into(), tls);
+    }
+
+    match network {
+        "ws" => {
+            let path = cfg
+                .pointer("/ws-opts/path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["path"]))
+                .unwrap_or("/");
+            let host = cfg
+                .pointer("/ws-opts/headers/Host")
+                .or_else(|| cfg.pointer("/ws-opts/headers/host"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["host"]));
+            let mut tr = json!({
+                "type": "ws",
+                "path": path
+            });
+            if let Some(h) = host {
+                tr["headers"] = json!({ "Host": h });
+            }
+            outbound.insert("transport".into(), tr);
+        }
+        "httpupgrade" => {
+            let path = cfg
+                .pointer("/ws-opts/path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["path"]))
+                .unwrap_or("/");
+            let host = cfg
+                .pointer("/ws-opts/headers/Host")
+                .or_else(|| cfg.pointer("/ws-opts/headers/host"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["host"]));
+            let mut tr = json!({
+                "type": "httpupgrade",
+                "path": path
+            });
+            if let Some(h) = host {
+                tr["host"] = json!(h);
+            }
+            outbound.insert("transport".into(), tr);
+        }
+        "h2" | "http" => {
+            let path = cfg
+                .pointer("/h2-opts/path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["path"]))
+                .unwrap_or("/");
+            let mut hosts: Vec<String> = cfg
+                .pointer("/h2-opts/host")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if hosts.is_empty() {
+                if let Some(h) = string_value(cfg, &["host"]) {
+                    hosts.push(h.to_string());
+                }
+            }
+            let mut tr = json!({
+                "type": "http",
+                "path": path
+            });
+            if !hosts.is_empty() {
+                tr["host"] = json!(hosts);
+            }
+            outbound.insert("transport".into(), tr);
+        }
+        "grpc" => {
+            let sn = cfg
+                .pointer("/grpc-opts/grpc-service-name")
+                .or_else(|| cfg.pointer("/grpc-opts/service-name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| string_value(cfg, &["serviceName", "service-name", "servicename"]))
+                .unwrap_or("");
+            outbound.insert(
+                "transport".into(),
+                json!({
+                    "type": "grpc",
+                    "service_name": sn
+                }),
+            );
+        }
+        _ => {}
+    }
+
+    Ok(Value::Object(outbound))
 }
 
 /// sing-box SSH 出站：user + 密码 / 私钥（二选一），host_key 为数组语义
@@ -681,9 +874,12 @@ fn common_outbound(kind: &str, node: &Node) -> Map<String, Value> {
 }
 
 fn tls_config(node: &Node, client_fingerprint: Option<&str>) -> Value {
-    let server_name = string_value(&node.config, &["sni", "server_name"])
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&node.server);
+    let server_name = string_value(
+        &node.config,
+        &["servername", "sni", "server_name", "server-name"],
+    )
+    .filter(|value| !value.is_empty())
+    .unwrap_or(&node.server);
     let insecure = bool_value(
         &node.config,
         &[
@@ -996,5 +1192,79 @@ mod shadowtls_export_tests {
         let plan = lower_options_to_ir(&opts, Some(&node));
         let err = SingBoxCompiler::new().compile(&plan).unwrap_err();
         assert!(err.to_string().contains("nonexistent-cat"), "{err}");
+    }
+
+    #[test]
+    fn sing_box_compiles_vless_reality_ws_grpc_and_rejects_xhttp() {
+        let mut reality = test_node(json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "raw",
+            "flow": "xtls-rprx-vision",
+            "servername": "www.microsoft.com",
+            "reality-opts": {
+                "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                "short-id": 1234
+            }
+        }));
+        reality.protocol = "vless".into();
+        let val = SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&reality),
+            ))
+            .expect("compile vless reality")
+            .as_json_value()
+            .unwrap();
+        let out = &val["outbounds"][0];
+        assert_eq!(out["type"], "vless");
+        assert_eq!(out["flow"], "xtls-rprx-vision");
+        assert_eq!(out["tls"]["enabled"], true);
+        assert_eq!(out["tls"]["reality"]["enabled"], true);
+        assert_eq!(out["tls"]["reality"]["short_id"], "1234");
+        assert_eq!(out["tls"]["utls"]["fingerprint"], "chrome");
+
+        let mut ws = test_node(json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "ws",
+            "tls": true,
+            "servername": "ws.example.com",
+            "ws-opts": {
+                "path": "/ws",
+                "headers": { "Host": "ws.example.com" }
+            }
+        }));
+        ws.protocol = "vless".into();
+        let ws_val = SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&ws),
+            ))
+            .expect("compile vless ws")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(ws_val["outbounds"][0]["transport"]["type"], "ws");
+        assert_eq!(ws_val["outbounds"][0]["transport"]["path"], "/ws");
+
+        let mut xhttp = test_node(json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "xhttp",
+            "tls": true
+        }));
+        xhttp.protocol = "vless".into();
+        assert!(SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&xhttp)
+            ))
+            .is_err());
     }
 }

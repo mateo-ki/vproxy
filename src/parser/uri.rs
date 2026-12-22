@@ -306,23 +306,55 @@ fn vless_node(
     name: &str,
     q: std::collections::HashMap<String, String>,
 ) -> Node {
+    let raw_network = q
+        .get("type")
+        .or_else(|| q.get("net"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let network = match raw_network.as_str() {
+        "" | "raw" => "tcp".to_string(),
+        "websocket" => "ws".to_string(),
+        other => other.to_string(),
+    };
+    let security = q
+        .get("security")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let pbk = q.get("pbk").cloned().unwrap_or_default();
+    let sid = q.get("sid").cloned().unwrap_or_default();
+    let flow = q
+        .get("flow")
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        .cloned()
+        .unwrap_or_default();
+    let ws_host = q.get("host").cloned().unwrap_or_default();
+    let ws_path = q.get("path").cloned().unwrap_or_default();
+    let mode = q.get("mode").cloned().unwrap_or_default();
+    let extra = q.get("extra").cloned().unwrap_or_default();
+    let service_name = q.get("serviceName").cloned().unwrap_or_default();
+    let packet_encoding = q
+        .get("packetEncoding")
+        .or_else(|| q.get("packet-encoding"))
+        .cloned()
+        .unwrap_or_default();
+
     let mut config = json!({
         "type": "vless",
         "server": host,
         "port": port,
         "uuid": uuid,
         "name": name,
-        "flow": q.get("flow").cloned().unwrap_or_default(),
+        "flow": flow,
         "encryption": q.get("encryption").cloned().unwrap_or_else(|| "none".into()),
-        "network": q.get("type").cloned().unwrap_or_else(|| "tcp".into()),
-        "security": q.get("security").cloned().unwrap_or_default(),
+        "network": network,
+        "security": security,
         "sni": q.get("sni").cloned().unwrap_or_default(),
         "fp": q.get("fp").cloned().unwrap_or_default(),
-        "pbk": q.get("pbk").cloned().unwrap_or_default(),
-        "sid": q.get("sid").cloned().unwrap_or_default(),
-        "path": q.get("path").cloned().unwrap_or_default(),
-        "host": q.get("host").cloned().unwrap_or_default(),
-        "serviceName": q.get("serviceName").cloned().unwrap_or_default(),
+        "pbk": pbk,
+        "sid": sid,
+        "path": ws_path,
+        "host": ws_host,
+        "serviceName": service_name,
         "alpn": q.get("alpn").cloned().unwrap_or_default(),
         // ECH（Encrypted Client Hello）请求：`<HTTPS(type65) 查询名>+<DoH URL>`
         // 或裸查询名；导出时转成内核的 ech-opts。
@@ -330,26 +362,80 @@ fn vless_node(
         // 自签证书服务端（家宽/自建）依赖链接里的 insecure 开关，如实解析（UI 可见）
         "allowInsecure": json!(query_insecure(&q)),
     });
-    // 标准 clash 字段补齐：security→tls 布尔；network=ws 时 path/host 归位 ws-opts
-    // （顶层 host/path 是旧版写法，mihomo 兼容但部分内核不认）
+    // 标准 clash 字段补齐：security/pbk→tls + reality-opts；各传输层归位到对应 *-opts
     if let Some(obj) = config.as_object_mut() {
-        let security = q.get("security").cloned().unwrap_or_default();
-        obj.insert(
-            "tls".into(),
-            json!(matches!(security.as_str(), "tls" | "reality")),
-        );
-        let network = q.get("type").cloned().unwrap_or_default();
-        let ws_host = q.get("host").cloned().unwrap_or_default();
-        let ws_path = q.get("path").cloned().unwrap_or_default();
-        if network == "ws" && (!ws_host.is_empty() || !ws_path.is_empty()) {
-            let mut ws_opts = serde_json::Map::new();
-            if !ws_path.is_empty() {
-                ws_opts.insert("path".into(), json!(ws_path));
+        if !packet_encoding.is_empty() {
+            obj.insert("packet-encoding".into(), json!(packet_encoding));
+        }
+        let is_reality = security == "reality" || !pbk.is_empty();
+        obj.insert("tls".into(), json!(is_reality || security == "tls"));
+        if is_reality {
+            let mut ro = serde_json::Map::new();
+            if !pbk.is_empty() {
+                ro.insert("public-key".into(), json!(pbk));
             }
-            if !ws_host.is_empty() {
-                ws_opts.insert("headers".into(), json!({ "Host": ws_host }));
+            if !sid.is_empty() {
+                ro.insert("short-id".into(), json!(sid));
             }
-            obj.insert("ws-opts".into(), serde_json::Value::Object(ws_opts));
+            if !ro.is_empty() {
+                obj.insert("reality-opts".into(), serde_json::Value::Object(ro));
+            }
+        }
+        match network.as_str() {
+            "ws" | "httpupgrade" if !ws_host.is_empty() || !ws_path.is_empty() => {
+                let mut ws_opts = serde_json::Map::new();
+                if !ws_path.is_empty() {
+                    ws_opts.insert("path".into(), json!(ws_path));
+                }
+                if !ws_host.is_empty() {
+                    ws_opts.insert("headers".into(), json!({ "Host": ws_host }));
+                }
+                obj.insert("ws-opts".into(), serde_json::Value::Object(ws_opts));
+            }
+            "xhttp" | "splithttp"
+                if !ws_host.is_empty()
+                    || !ws_path.is_empty()
+                    || !mode.is_empty()
+                    || !extra.is_empty() =>
+            {
+                let mut xhttp_opts = serde_json::Map::new();
+                if !ws_path.is_empty() {
+                    xhttp_opts.insert("path".into(), json!(ws_path));
+                }
+                if !mode.is_empty() {
+                    xhttp_opts.insert("mode".into(), json!(mode));
+                }
+                if !ws_host.is_empty() {
+                    xhttp_opts.insert("headers".into(), json!({ "Host": ws_host }));
+                }
+                if !extra.is_empty() {
+                    let extra_val = serde_json::from_str::<serde_json::Value>(&extra)
+                        .unwrap_or_else(|_| json!(extra));
+                    xhttp_opts.insert("extra".into(), extra_val);
+                }
+                obj.insert("xhttp-opts".into(), serde_json::Value::Object(xhttp_opts));
+            }
+            "h2" if !ws_host.is_empty() || !ws_path.is_empty() => {
+                let mut h2_opts = serde_json::Map::new();
+                if !ws_path.is_empty() {
+                    h2_opts.insert("path".into(), json!(ws_path));
+                }
+                if !ws_host.is_empty() {
+                    h2_opts.insert("host".into(), json!([ws_host]));
+                }
+                obj.insert("h2-opts".into(), serde_json::Value::Object(h2_opts));
+            }
+            "grpc" => {
+                let sn = if !service_name.is_empty() {
+                    service_name
+                } else {
+                    ws_path
+                };
+                if !sn.is_empty() {
+                    obj.insert("grpc-opts".into(), json!({ "grpc-service-name": sn }));
+                }
+            }
+            _ => {}
         }
     }
     make_node("vless", name, host, port, uri, config, source_id)
