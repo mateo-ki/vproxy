@@ -330,6 +330,30 @@ async fn verify_nodes_with_vpcore_path(
         return Ok(results.into_iter().flatten().collect());
     }
 
+    for p in &mut prepared {
+        if let Some(po) = p.config.as_object_mut() {
+            crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
+        }
+    }
+    let mut supported_prepared = Vec::with_capacity(prepared.len());
+    for p in prepared {
+        if crate::proxy::compiler::vp_core::vpcore_supports_proxy(&p.config) {
+            supported_prepared.push(p);
+        } else {
+            results[p.index] = Some(ProxyProbeResult {
+                id: p.id,
+                ok: false,
+                latency_ms: None,
+                message: "VP-Core 暂不支持该节点类型或传输层".to_string(),
+            });
+        }
+    }
+    let mut prepared = supported_prepared;
+    report_proxy_progress(&progress, &results, total, started.elapsed());
+    if prepared.is_empty() {
+        return Ok(results.into_iter().flatten().collect());
+    }
+
     let chain_entry_cfg = if let Some(entry) = chain_entry {
         prepare_chain_entry_and_wire(entry, &mut prepared)?
     } else {
@@ -342,13 +366,11 @@ async fn verify_nodes_with_vpcore_path(
 
     let member_names: Vec<String> = prepared.iter().map(|p| p.name.clone()).collect();
     let mut proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
-    if let Some(entry_cfg) = chain_entry_cfg {
-        proxies_val.push(entry_cfg);
-    }
-    for p in &mut proxies_val {
-        if let Some(po) = p.as_object_mut() {
+    if let Some(mut entry_cfg) = chain_entry_cfg {
+        if let Some(po) = entry_cfg.as_object_mut() {
             crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
         }
+        proxies_val.push(entry_cfg);
     }
     let group = json!({
         "name": "PROBE_ALL",

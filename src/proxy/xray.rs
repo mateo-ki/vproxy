@@ -451,44 +451,92 @@ mod tests {
         let Some(binary) = find_kernel_executable(KernelKind::Xray) else {
             return;
         };
-        let config = build_xray_config(
-            &node(
+        let cases = [
+            node(
                 "trojan",
                 json!({"password":"p","security":"tls","sni":"example.com"}),
             ),
-            MihomoConfigOptions {
-                mixed_port: 17891,
-                controller_port: 19091,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let directory = std::env::temp_dir().join(format!("vproxy-xray-check-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&directory).await.unwrap();
-        let path = directory.join("config.json");
-        tokio::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap())
-            .await
+            node(
+                "vless",
+                json!({
+                    "uuid": Uuid::nil().to_string(),
+                    "network": "tcp",
+                    "flow": "xtls-rprx-vision",
+                    "sni": "www.microsoft.com",
+                    "reality-opts": {
+                        "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                        "short-id": "1234"
+                    }
+                }),
+            ),
+            node(
+                "vless",
+                json!({
+                    "uuid": Uuid::nil().to_string(),
+                    "network": "ws",
+                    "tls": true,
+                    "sni": "ws.example.com",
+                    "alpn": ["h2", "http/1.1"],
+                    "ws-opts": {
+                        "path": "/ws",
+                        "headers": { "Host": "ws.example.com" }
+                    }
+                }),
+            ),
+            node(
+                "vless",
+                json!({
+                    "uuid": Uuid::nil().to_string(),
+                    "network": "xhttp",
+                    "tls": true,
+                    "sni": "xh.example.com",
+                    "xhttp-opts": {
+                        "path": "/xhttp",
+                        "mode": "packet-up",
+                        "headers": { "Host": "xh.example.com" }
+                    }
+                }),
+            ),
+        ];
+        for n in cases {
+            let config = build_xray_config(
+                &n,
+                MihomoConfigOptions {
+                    mixed_port: 17891,
+                    controller_port: 19091,
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        let mut cmd = Command::new(binary);
-        let geo_dir = crate::geo::mihomo_dir();
-        if geo_dir.exists() {
-            cmd.env("XRAY_LOCATION_ASSET", &geo_dir);
-            cmd.current_dir(&geo_dir);
+            let directory =
+                std::env::temp_dir().join(format!("vproxy-xray-check-{}", Uuid::new_v4()));
+            tokio::fs::create_dir_all(&directory).await.unwrap();
+            let path = directory.join("config.json");
+            tokio::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap())
+                .await
+                .unwrap();
+            let mut cmd = Command::new(&binary);
+            let geo_dir = crate::geo::mihomo_dir();
+            if geo_dir.exists() {
+                cmd.env("XRAY_LOCATION_ASSET", &geo_dir);
+                cmd.current_dir(&geo_dir);
+            }
+            let output = cmd
+                .arg("run")
+                .arg("-test")
+                .arg("-c")
+                .arg(&path)
+                .output()
+                .await
+                .unwrap();
+            let _ = tokio::fs::remove_dir_all(directory).await;
+            assert!(
+                output.status.success(),
+                "{}: {}{}",
+                n.protocol,
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
-        let output = cmd
-            .arg("run")
-            .arg("-test")
-            .arg("-c")
-            .arg(&path)
-            .output()
-            .await
-            .unwrap();
-        let _ = tokio::fs::remove_dir_all(directory).await;
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stderr),
-            String::from_utf8_lossy(&output.stdout)
-        );
     }
 }

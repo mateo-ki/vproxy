@@ -428,6 +428,30 @@ mod tests {
                 }),
             ),
             node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "network": "ws", "tls": true, "servername": "ws.example.com",
+                    "alpn": ["h2", "http/1.1"],
+                    "ws-opts": {
+                        "path": "/ws",
+                        "headers": { "Host": "ws.example.com" }
+                    }
+                }),
+            ),
+            node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "network": "grpc", "servername": "grpc.example.com",
+                    "grpc-opts": { "grpc-service-name": "mygrpc" },
+                    "reality-opts": {
+                        "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                        "short-id": "abcd"
+                    }
+                }),
+            ),
+            node(
                 "hysteria2",
                 json!({
                     "server": "1.2.3.4", "port": 443, "password": "secret",
@@ -534,6 +558,30 @@ mod tests {
                     "reality-opts": {
                         "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
                         "short-id": "1234"
+                    }
+                }),
+            ),
+            node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "network": "ws", "tls": true, "servername": "ws.example.com",
+                    "alpn": ["h2", "http/1.1"],
+                    "ws-opts": {
+                        "path": "/ws",
+                        "headers": { "Host": "ws.example.com" }
+                    }
+                }),
+            ),
+            node(
+                "vless",
+                json!({
+                    "server": "1.2.3.4", "port": 443, "uuid": Uuid::nil().to_string(),
+                    "network": "grpc", "servername": "grpc.example.com",
+                    "grpc-opts": { "grpc-service-name": "mygrpc" },
+                    "reality-opts": {
+                        "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                        "short-id": "abcd"
                     }
                 }),
             ),

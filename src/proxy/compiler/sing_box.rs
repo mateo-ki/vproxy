@@ -493,10 +493,15 @@ fn build_proxy_outbound(node: &Node, plan: &RoutingPlan) -> Result<Value> {
 fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
     let cfg = &node.config;
     let uuid = required_string(cfg, &["uuid", "id"])?;
+    if let Some(encryption) = string_value(cfg, &["encryption"]) {
+        if !encryption.eq_ignore_ascii_case("none") {
+            return Err(anyhow!("Sing-box VLESS 不支持的加密方式: {encryption}"));
+        }
+    }
     let mut outbound = common_outbound("vless", node);
     outbound.insert("uuid".into(), json!(uuid));
 
-    let raw_network = string_value(cfg, &["network", "type"])
+    let raw_network = string_value(cfg, &["network", "net"])
         .unwrap_or("tcp")
         .to_ascii_lowercase();
     let network = match raw_network.as_str() {
@@ -516,13 +521,21 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
             outbound.insert("flow".into(), json!(flow));
         }
     }
-    let packet_encoding = string_value(
+    let raw_pe = string_value(
         cfg,
         &["packet-encoding", "packetEncoding", "packet_encoding"],
     )
     .unwrap_or("xudp");
-    if cfg.get("udp").and_then(Value::as_bool) != Some(false) {
-        outbound.insert("packet_encoding".into(), json!(packet_encoding));
+    let packet_encoding = match raw_pe.to_ascii_lowercase().as_str() {
+        "xudp" => Some("xudp"),
+        "packetaddr" => Some("packetaddr"),
+        "none" => None,
+        _ => return Err(anyhow!("Sing-box VLESS 不支持的 packet_encoding: {raw_pe}")),
+    };
+    if bool_value(cfg, &["udp"]).unwrap_or(true) {
+        if let Some(pe) = packet_encoding {
+            outbound.insert("packet_encoding".into(), json!(pe));
+        }
     }
 
     let public_key = cfg
@@ -531,12 +544,19 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| string_value(cfg, &["public-key", "publicKey", "pbk"]));
+    let has_non_empty_reality_opts = cfg
+        .get("reality-opts")
+        .and_then(Value::as_object)
+        .is_some_and(|m| {
+            m.values().any(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+        });
     let has_reality = string_value(cfg, &["security"])
         .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
-        || cfg
-            .get("reality-opts")
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty())
+        || has_non_empty_reality_opts
         || public_key.is_some();
     let tls_enabled = has_reality
         || string_value(cfg, &["security"]).is_some_and(|s| s.eq_ignore_ascii_case("tls"))
@@ -545,6 +565,7 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
     if tls_enabled {
         let mut tls = tls_config(node, plan.outbounds.client_fingerprint.as_deref());
         if has_reality {
+            let pk = public_key.ok_or_else(|| anyhow!("Sing-box VLESS REALITY 缺少 public-key"))?;
             let Some(tls_obj) = tls.as_object_mut() else {
                 unreachable!();
             };
@@ -564,10 +585,10 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
                     .unwrap_or("")
                     .to_string(),
             };
-            let mut reality = json!({ "enabled": true });
-            if let Some(pk) = public_key {
-                reality["public_key"] = json!(pk);
-            }
+            let mut reality = json!({
+                "enabled": true,
+                "public_key": pk
+            });
             if !short_id.is_empty() {
                 reality["short_id"] = json!(short_id);
             }
@@ -628,6 +649,7 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
         "h2" | "http" => {
             let path = cfg
                 .pointer("/h2-opts/path")
+                .or_else(|| cfg.pointer("/http-opts/path"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -635,14 +657,22 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
                 .unwrap_or("/");
             let mut hosts: Vec<String> = cfg
                 .pointer("/h2-opts/host")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
+                .or_else(|| cfg.pointer("/http-opts/host"))
+                .map(|val| match val {
+                    Value::Array(arr) => arr
+                        .iter()
                         .filter_map(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .collect()
+                        .collect(),
+                    Value::String(s) => s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    _ => Vec::new(),
                 })
                 .unwrap_or_default();
             if hosts.is_empty() {
@@ -676,7 +706,10 @@ fn build_vless(node: &Node, plan: &RoutingPlan) -> Result<Value> {
                 }),
             );
         }
-        _ => {}
+        "tcp" => {}
+        other => {
+            return Err(anyhow!("Sing-box VLESS 暂不支持 {other} 传输层"));
+        }
     }
 
     Ok(Value::Object(outbound))
@@ -895,11 +928,39 @@ fn tls_config(node: &Node, client_fingerprint: Option<&str>) -> Value {
     tls.insert("enabled".into(), json!(true));
     tls.insert("server_name".into(), json!(server_name));
     tls.insert("insecure".into(), json!(insecure));
-    if let Some(alpn) = node.config.get("alpn").and_then(Value::as_array) {
-        tls.insert("alpn".into(), Value::Array(alpn.clone()));
+    let alpn_list: Vec<String> = match node.config.get("alpn") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !alpn_list.is_empty() {
+        tls.insert("alpn".into(), json!(alpn_list));
     }
-    let fp =
-        client_fingerprint.or_else(|| string_value(&node.config, &["fp", "client-fingerprint"]));
+    let fp = client_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            string_value(
+                &node.config,
+                &[
+                    "fp",
+                    "client-fingerprint",
+                    "fingerprint",
+                    "client_fingerprint",
+                ],
+            )
+        });
     if let Some(fp_str) = fp {
         tls.insert(
             "utls".into(),
@@ -1266,5 +1327,96 @@ mod shadowtls_export_tests {
                 Some(&xhttp)
             ))
             .is_err());
+
+        // URI 解析结果（含 alpn 与空字符串字段）与异常入参校验
+        let ws_uri = "vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443?encryption=none&security=tls&type=ws&path=%2Fws&host=ws.example.com&sni=tls.example.com&alpn=h2,http/1.1#ws";
+        let ws_parsed = crate::parser::parse_uri(ws_uri, None).expect("parse vless ws");
+        let ws_compiled = SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&ws_parsed),
+            ))
+            .expect("compile uri ws")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(
+            ws_compiled["outbounds"][0]["tls"]["alpn"],
+            json!(["h2", "http/1.1"])
+        );
+
+        let bad_enc = {
+            let mut n = test_node(json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "encryption": "mlkem768x25519plus"
+            }));
+            n.protocol = "vless".into();
+            n
+        };
+        assert!(SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&bad_enc)
+            ))
+            .is_err());
+
+        let bad_kcp = {
+            let mut n = test_node(json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "network": "kcp"
+            }));
+            n.protocol = "vless".into();
+            n
+        };
+        assert!(SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&bad_kcp)
+            ))
+            .is_err());
+
+        let bad_pe = {
+            let mut n = test_node(json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "packet-encoding": "bogus"
+            }));
+            n.protocol = "vless".into();
+            n
+        };
+        assert!(SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&bad_pe)
+            ))
+            .is_err());
+
+        let pe_none = {
+            let mut n = test_node(json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "packet-encoding": "none"
+            }));
+            n.protocol = "vless".into();
+            n
+        };
+        let pe_none_val = SingBoxCompiler::new()
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&pe_none),
+            ))
+            .expect("compile packet_encoding=none")
+            .as_json_value()
+            .unwrap();
+        assert!(pe_none_val["outbounds"][0].get("packet_encoding").is_none());
     }
 }

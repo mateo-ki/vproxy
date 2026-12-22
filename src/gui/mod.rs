@@ -3334,12 +3334,22 @@ impl VpnApp {
                 return Some(KernelKind::Mihomo);
             }
         }
-        missing_kernel_for(
-            &node.protocol,
-            self.proxy_config.kernel_preference,
-            !self.proxy_config.mode.has_tun(),
-            |kind| find_kernel_executable(kind).is_some(),
-        )
+        if let Ok(Some(full_node)) = self.rt.block_on(self.db.get_node(&node.id)) {
+            crate::kernel::missing_kernel_for_node(
+                &full_node,
+                self.proxy_config.kernel_preference,
+                !self.proxy_config.mode.has_tun(),
+                self.proxy_config.mode.has_tun(),
+                |kind| find_kernel_executable(kind).is_some(),
+            )
+        } else {
+            missing_kernel_for(
+                &node.protocol,
+                self.proxy_config.kernel_preference,
+                !self.proxy_config.mode.has_tun(),
+                |kind| find_kernel_executable(kind).is_some(),
+            )
+        }
     }
 
     /// 勾选「节点故障自动切换」就立刻落库。以前这个开关只活在内存里，

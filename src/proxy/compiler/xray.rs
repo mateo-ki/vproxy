@@ -214,8 +214,8 @@ fn build_outbound(node: &Node, client_fingerprint: Option<&str>) -> Result<Value
             }]
         }]}),
         "vless" => {
-            let network = string(&cfg, &["network", "type"])
-                .map(|s| s.trim().to_ascii_lowercase())
+            let network = string(&cfg, &["network", "net"])
+                .map(str::to_ascii_lowercase)
                 .unwrap_or_else(|| "tcp".to_string());
             let is_tcp_family = matches!(network.as_str(), "" | "tcp" | "raw");
             let flow = if is_tcp_family {
@@ -225,9 +225,7 @@ fn build_outbound(node: &Node, client_fingerprint: Option<&str>) -> Result<Value
             } else {
                 ""
             };
-            let encryption = string(&cfg, &["encryption"])
-                .filter(|s| !s.is_empty())
-                .unwrap_or("none");
+            let encryption = string(&cfg, &["encryption"]).unwrap_or("none");
             json!({"vnext": [{
                 "address": node.server,
                 "port": node.port,
@@ -295,8 +293,8 @@ fn nested_string_owned(cfg: &Map<String, Value>, pointer: &str) -> Option<String
 }
 
 fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&str>) -> Value {
-    let raw_network = string(cfg, &["network", "type"])
-        .map(|s| s.trim().to_ascii_lowercase())
+    let raw_network = string(cfg, &["network", "net"])
+        .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "tcp".to_string());
     let network = match raw_network.as_str() {
         "" | "raw" => "tcp",
@@ -305,11 +303,18 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
         other => other,
     };
 
-    let has_reality_opts = cfg
+    let has_non_empty_reality_opts = cfg
         .get("reality-opts")
         .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-        || string(cfg, &["public-key", "publicKey", "pbk"]).is_some();
+        .is_some_and(|m| {
+            m.values().any(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+        });
+    let has_reality_opts =
+        has_non_empty_reality_opts || string(cfg, &["public-key", "publicKey", "pbk"]).is_some();
     let security = string(cfg, &["security"])
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|value| matches!(value.as_str(), "tls" | "reality"))
@@ -357,7 +362,8 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
             let path = nested_string_owned(cfg, "/xhttp-opts/path")
                 .or_else(|| string(cfg, &["path"]).map(str::to_string))
                 .unwrap_or_else(|| "/".to_string());
-            let host = nested_string_owned(cfg, "/xhttp-opts/headers/Host")
+            let host = nested_string_owned(cfg, "/xhttp-opts/host")
+                .or_else(|| nested_string_owned(cfg, "/xhttp-opts/headers/Host"))
                 .or_else(|| nested_string_owned(cfg, "/xhttp-opts/headers/host"))
                 .or_else(|| string(cfg, &["host"]).map(str::to_string));
             let mode = nested_string_owned(cfg, "/xhttp-opts/mode")
@@ -369,30 +375,50 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
             if let Some(mode_val) = mode {
                 xhttp["mode"] = json!(mode_val);
             }
-            if let Some(extra) = cfg
-                .get("xhttp-opts")
-                .and_then(|v| v.get("extra"))
-                .filter(|v| v.is_object())
-            {
-                xhttp["extra"] = extra.clone();
+            if let Some(extra_val) = cfg.get("xhttp-opts").and_then(|v| v.get("extra")) {
+                match extra_val {
+                    Value::Object(_) => {
+                        xhttp["extra"] = extra_val.clone();
+                    }
+                    Value::String(raw) => {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(parsed @ Value::Object(_)) =
+                                serde_json::from_str::<Value>(trimmed)
+                            {
+                                xhttp["extra"] = parsed;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             stream["xhttpSettings"] = xhttp;
         }
-        "h2" => {
+        "h2" | "http" => {
             let path = nested_string_owned(cfg, "/h2-opts/path")
+                .or_else(|| nested_string_owned(cfg, "/http-opts/path"))
                 .or_else(|| string(cfg, &["path"]).map(str::to_string))
                 .unwrap_or_else(|| "/".to_string());
             let mut hosts: Vec<String> = cfg
                 .get("h2-opts")
+                .or_else(|| cfg.get("http-opts"))
                 .and_then(|v| v.get("host"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
+                .map(|val| match val {
+                    Value::Array(arr) => arr
+                        .iter()
                         .filter_map(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .collect()
+                        .collect(),
+                    Value::String(s) => s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    _ => Vec::new(),
                 })
                 .unwrap_or_default();
             if hosts.is_empty() {
@@ -418,8 +444,10 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
         _ => {}
     }
 
-    let fp =
-        client_fingerprint.or_else(|| string(cfg, &["client-fingerprint", "fingerprint", "fp"]));
+    let fp = client_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| string(cfg, &["client-fingerprint", "fingerprint", "fp"]));
     let server_name =
         string(cfg, &["servername", "sni", "server-name", "server_name"]).unwrap_or("");
     if security == "tls" {
@@ -441,11 +469,24 @@ fn build_stream_settings(cfg: &Map<String, Value>, client_fingerprint: Option<&s
         if let Some(fp_str) = fp {
             tls["fingerprint"] = json!(fp_str);
         }
-        if let Some(alpn) = cfg.get("alpn").and_then(Value::as_array) {
-            let alpn_list: Vec<&str> = alpn.iter().filter_map(Value::as_str).collect();
-            if !alpn_list.is_empty() {
-                tls["alpn"] = json!(alpn_list);
-            }
+        let alpn_list: Vec<String> = match cfg.get("alpn") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(raw)) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !alpn_list.is_empty() {
+            tls["alpn"] = json!(alpn_list);
         }
         stream["tlsSettings"] = tls;
     } else if security == "reality" {
@@ -471,8 +512,12 @@ fn required<'a>(cfg: &'a Map<String, Value>, keys: &[&str]) -> Result<&'a str> {
 }
 
 fn string<'a>(cfg: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| cfg.get(*key).and_then(Value::as_str))
+    keys.iter().find_map(|key| {
+        cfg.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
 }
 
 fn number(cfg: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
@@ -668,6 +713,92 @@ mod tests {
         assert_eq!(
             xhttp_out["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"],
             "auto"
+        );
+    }
+
+    #[test]
+    fn xray_compiles_uri_parsed_vless_without_empty_reality_false_positive() {
+        let compiler = XrayCompiler::new();
+        let plain_uri = "vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443?encryption=none&type=tcp#plain";
+        let plain_node = crate::parser::parse_uri(plain_uri, None).expect("parse plain vless");
+        let plain_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&plain_node),
+            ))
+            .expect("compile plain vless")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(
+            plain_out["outbounds"][0]["streamSettings"]["network"],
+            "tcp"
+        );
+        assert_eq!(
+            plain_out["outbounds"][0]["streamSettings"]["security"],
+            "none"
+        );
+
+        let tls_uri = "vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443?security=tls&type=ws&path=%2Fws&host=ws.example.com&sni=tls.example.com&alpn=h2,http/1.1#tls-ws";
+        let tls_node = crate::parser::parse_uri(tls_uri, None).expect("parse tls ws vless");
+        let tls_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&tls_node),
+            ))
+            .expect("compile tls ws vless")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(tls_out["outbounds"][0]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            tls_out["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"],
+            json!(["h2", "http/1.1"])
+        );
+
+        let now = chrono::Utc::now();
+        let xhttp_extra_node = Node {
+            id: "xray-xhttp-extra".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "xhttp-extra".into(),
+            server: "1.2.3.4".into(),
+            port: 443,
+            raw: String::new(),
+            config: json!({
+                "type": "vless",
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "network": "xhttp",
+                "tls": true,
+                "xhttp-opts": {
+                    "path": "/xh",
+                    "host": "direct.example.com",
+                    "extra": "{\"noGRPCHeader\":true}"
+                }
+            }),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let xhttp_out = compiler
+            .compile(&lower_options_to_ir(
+                &MihomoConfigOptions::default(),
+                Some(&xhttp_extra_node),
+            ))
+            .expect("compile xhttp extra")
+            .as_json_value()
+            .unwrap();
+        assert_eq!(
+            xhttp_out["outbounds"][0]["streamSettings"]["xhttpSettings"]["host"],
+            "direct.example.com"
+        );
+        assert_eq!(
+            xhttp_out["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["noGRPCHeader"],
+            true
         );
     }
 }

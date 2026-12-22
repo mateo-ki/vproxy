@@ -110,7 +110,11 @@ fn query_insecure(q: &std::collections::HashMap<String, String>) -> bool {
 
 /// ss://uuid@host:port?type=ws&security=tls... is often a mislabeled vless link.
 fn try_parse_mislabeled_ss_as_vless(uri: &str, source_id: Option<&str>) -> Option<Node> {
-    let rest = uri.trim_start_matches("ss://").trim_start_matches("SS://");
+    let rest = if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("ss://") {
+        &uri[5..]
+    } else {
+        uri
+    };
     let (body, _) = split_fragment(rest);
     if !body.contains('@') || !body.contains('?') {
         return None;
@@ -120,6 +124,9 @@ fn try_parse_mislabeled_ss_as_vless(uri: &str, source_id: Option<&str>) -> Optio
     // UUID-like, or plain user with vless-style query.
     let q = body.split_once('?').map(|(_, q)| q).unwrap_or("");
     let ql = q.to_ascii_lowercase();
+    if ql.contains("plugin=") && !looks_like_uuid(userinfo) {
+        return None;
+    }
     let vless_like = ql.contains("security=")
         || ql.contains("encryption=")
         || ql.contains("type=")
@@ -297,6 +304,27 @@ fn parse_vless(uri: &str, source_id: Option<&str>) -> Option<Node> {
     Some(vless_node(uri, source_id, &uuid, &host, port, &name, q))
 }
 
+fn query_ci<'a>(
+    q: &'a std::collections::HashMap<String, String>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for want in keys {
+        if let Some(val) = q.get(*want) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        if let Some((_, val)) = q
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(want) && !v.trim().is_empty())
+        {
+            return Some(val.trim());
+        }
+    }
+    None
+}
+
 fn vless_node(
     uri: &str,
     source_id: Option<&str>,
@@ -306,37 +334,69 @@ fn vless_node(
     name: &str,
     q: std::collections::HashMap<String, String>,
 ) -> Node {
-    let raw_network = q
-        .get("type")
-        .or_else(|| q.get("net"))
-        .map(|s| s.trim().to_ascii_lowercase())
+    let raw_network = query_ci(&q, &["type", "net"])
+        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let network = match raw_network.as_str() {
         "" | "raw" => "tcp".to_string(),
         "websocket" => "ws".to_string(),
         other => other.to_string(),
     };
-    let security = q
-        .get("security")
-        .map(|s| s.trim().to_ascii_lowercase())
+    let security = query_ci(&q, &["security"])
+        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let pbk = q.get("pbk").cloned().unwrap_or_default();
-    let sid = q.get("sid").cloned().unwrap_or_default();
-    let flow = q
-        .get("flow")
-        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
-        .cloned()
+    let pbk = query_ci(&q, &["pbk", "public-key"])
+        .unwrap_or_default()
+        .to_string();
+    let sid = query_ci(&q, &["sid", "short-id"])
+        .unwrap_or_default()
+        .to_string();
+    let flow = if network == "tcp" {
+        query_ci(&q, &["flow"])
+            .filter(|s| !s.eq_ignore_ascii_case("none"))
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let encryption = query_ci(&q, &["encryption"]).unwrap_or("none").to_string();
+    let ws_host = query_ci(&q, &["host"]).unwrap_or_default().to_string();
+    let ws_path = query_ci(&q, &["path"]).unwrap_or_default().to_string();
+    let mode = query_ci(&q, &["mode"]).unwrap_or_default().to_string();
+    let extra = query_ci(&q, &["extra"]).unwrap_or_default().to_string();
+    let service_name = query_ci(
+        &q,
+        &[
+            "serviceName",
+            "servicename",
+            "service-name",
+            "grpc-service-name",
+        ],
+    )
+    .unwrap_or_default()
+    .to_string();
+    let packet_encoding = query_ci(
+        &q,
+        &["packetEncoding", "packet-encoding", "packet_encoding"],
+    )
+    .unwrap_or_default()
+    .to_string();
+    let sni = query_ci(&q, &["sni", "servername", "server-name"])
+        .unwrap_or_default()
+        .to_string();
+    let fp = query_ci(&q, &["fp", "client-fingerprint", "fingerprint"])
+        .unwrap_or_default()
+        .to_string();
+    let alpn_list: Vec<String> = query_ci(&q, &["alpn"])
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
-    let ws_host = q.get("host").cloned().unwrap_or_default();
-    let ws_path = q.get("path").cloned().unwrap_or_default();
-    let mode = q.get("mode").cloned().unwrap_or_default();
-    let extra = q.get("extra").cloned().unwrap_or_default();
-    let service_name = q.get("serviceName").cloned().unwrap_or_default();
-    let packet_encoding = q
-        .get("packetEncoding")
-        .or_else(|| q.get("packet-encoding"))
-        .cloned()
-        .unwrap_or_default();
+    let ech = query_ci(&q, &["ech"]).unwrap_or_default().to_string();
 
     let mut config = json!({
         "type": "vless",
@@ -345,25 +405,27 @@ fn vless_node(
         "uuid": uuid,
         "name": name,
         "flow": flow,
-        "encryption": q.get("encryption").cloned().unwrap_or_else(|| "none".into()),
+        "encryption": encryption,
         "network": network,
         "security": security,
-        "sni": q.get("sni").cloned().unwrap_or_default(),
-        "fp": q.get("fp").cloned().unwrap_or_default(),
+        "sni": sni,
+        "fp": fp,
         "pbk": pbk,
         "sid": sid,
         "path": ws_path,
         "host": ws_host,
         "serviceName": service_name,
-        "alpn": q.get("alpn").cloned().unwrap_or_default(),
         // ECH（Encrypted Client Hello）请求：`<HTTPS(type65) 查询名>+<DoH URL>`
         // 或裸查询名；导出时转成内核的 ech-opts。
-        "ech": q.get("ech").cloned().unwrap_or_default(),
+        "ech": ech,
         // 自签证书服务端（家宽/自建）依赖链接里的 insecure 开关，如实解析（UI 可见）
         "allowInsecure": json!(query_insecure(&q)),
     });
     // 标准 clash 字段补齐：security/pbk→tls + reality-opts；各传输层归位到对应 *-opts
     if let Some(obj) = config.as_object_mut() {
+        if !alpn_list.is_empty() {
+            obj.insert("alpn".into(), json!(alpn_list));
+        }
         if !packet_encoding.is_empty() {
             obj.insert("packet-encoding".into(), json!(packet_encoding));
         }
@@ -415,7 +477,7 @@ fn vless_node(
                 }
                 obj.insert("xhttp-opts".into(), serde_json::Value::Object(xhttp_opts));
             }
-            "h2" if !ws_host.is_empty() || !ws_path.is_empty() => {
+            "h2" | "http" if !ws_host.is_empty() || !ws_path.is_empty() => {
                 let mut h2_opts = serde_json::Map::new();
                 if !ws_path.is_empty() {
                     h2_opts.insert("path".into(), json!(ws_path));

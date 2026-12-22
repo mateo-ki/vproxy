@@ -392,6 +392,7 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
     let network = match raw_network.as_str() {
         "" | "raw" => "tcp".to_string(),
         "websocket" => "ws".to_string(),
+        "http" if !obj.contains_key("http-opts") => "h2".to_string(),
         other => other.to_string(),
     };
     obj.insert("network".into(), json!(network.clone()));
@@ -403,7 +404,13 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
     let has_reality_opts = obj
         .get("reality-opts")
         .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty());
+        .is_some_and(|m| {
+            m.values().any(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+        });
     let is_reality = sec_l == "reality" || has_reality_opts || pbk_flat.is_some();
     let is_tls = is_reality || sec_l == "tls" || sec_l == "true" || sec_l == "1";
     obj.insert("tls".into(), json!(is_tls));
@@ -441,7 +448,11 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
     }
     if let Some(flow) = first_str(obj, &["flow"])
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("none")
+                && matches!(network.as_str(), "tcp" | "")
+        })
     {
         obj.insert("flow".into(), json!(flow));
     } else {
@@ -469,8 +480,9 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
 
     // ECH：分享链接 `ech=<查询名>+<DoH URL>` / 裸查询名 → 内核 ech-opts
     // （mihomo / VP-Core 同语法：enable + query-server-name + doh）。
-    if let Some(ech) = first_str(obj, &["ech"]).filter(|s| !s.is_empty()) {
-        obj.remove("ech");
+    let ech_val = first_str(obj, &["ech"]).filter(|s| !s.is_empty());
+    obj.remove("ech");
+    if let Some(ech) = ech_val {
         if !obj.contains_key("ech-opts") {
             let mut eo = Map::new();
             eo.insert("enable".into(), json!(true));
@@ -496,56 +508,75 @@ fn normalize_vless(cfg: &mut Value, node: &Node) -> Value {
 
     match network.as_str() {
         "ws" | "httpupgrade" => {
-            if !obj.contains_key("ws-opts") {
-                let mut headers = Map::new();
-                if !host.is_empty() {
+            let mut ws = match obj.get("ws-opts").cloned() {
+                Some(Value::Object(existing)) => existing,
+                _ => Map::new(),
+            };
+            if !path.is_empty() && !ws.contains_key("path") {
+                ws.insert("path".into(), json!(path));
+            }
+            if !host.is_empty() {
+                let mut headers = match ws.get("headers").cloned() {
+                    Some(Value::Object(existing)) => existing,
+                    _ => Map::new(),
+                };
+                if !headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
                     headers.insert("Host".into(), json!(host));
                 }
-                let mut ws = Map::new();
-                if !path.is_empty() {
-                    ws.insert("path".into(), json!(path));
-                }
-                if !headers.is_empty() {
-                    ws.insert("headers".into(), Value::Object(headers));
-                }
-                if !ws.is_empty() {
-                    obj.insert("ws-opts".into(), Value::Object(ws));
-                }
+                ws.insert("headers".into(), Value::Object(headers));
+            }
+            if !ws.is_empty() {
+                obj.insert("ws-opts".into(), Value::Object(ws));
             }
         }
-        "xhttp" | "splithttp" if !obj.contains_key("xhttp-opts") => {
-            let mut xhttp = Map::new();
-            if !path.is_empty() {
+        "xhttp" | "splithttp" => {
+            let mut xhttp = match obj.get("xhttp-opts").cloned() {
+                Some(Value::Object(existing)) => existing,
+                _ => Map::new(),
+            };
+            if !path.is_empty() && !xhttp.contains_key("path") {
                 xhttp.insert("path".into(), json!(path));
             }
-            if !mode.is_empty() {
+            if !mode.is_empty() && !xhttp.contains_key("mode") {
                 xhttp.insert("mode".into(), json!(mode));
             }
             if !host.is_empty() {
-                xhttp.insert("headers".into(), json!({ "Host": host }));
-            }
-            if let Some(extra_val) = extra {
-                let parsed = match extra_val {
-                    Value::String(ref s) if !s.trim().is_empty() => {
-                        serde_json::from_str::<Value>(s).unwrap_or(extra_val)
-                    }
-                    Value::Object(_) => extra_val,
-                    _ => Value::Null,
+                let mut headers = match xhttp.get("headers").cloned() {
+                    Some(Value::Object(existing)) => existing,
+                    _ => Map::new(),
                 };
-                if !parsed.is_null() {
-                    xhttp.insert("extra".into(), parsed);
+                if !headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+                    headers.insert("Host".into(), json!(host));
+                }
+                xhttp.insert("headers".into(), Value::Object(headers));
+            }
+            if !xhttp.contains_key("extra") {
+                if let Some(extra_val) = extra {
+                    let parsed = match extra_val {
+                        Value::String(ref s) if !s.trim().is_empty() => {
+                            serde_json::from_str::<Value>(s).unwrap_or(extra_val)
+                        }
+                        Value::Object(_) => extra_val,
+                        _ => Value::Null,
+                    };
+                    if !parsed.is_null() {
+                        xhttp.insert("extra".into(), parsed);
+                    }
                 }
             }
             if !xhttp.is_empty() {
                 obj.insert("xhttp-opts".into(), Value::Object(xhttp));
             }
         }
-        "h2" if !obj.contains_key("h2-opts") => {
-            let mut h2 = Map::new();
-            if !path.is_empty() {
+        "h2" | "http" => {
+            let mut h2 = match obj.get("h2-opts").cloned() {
+                Some(Value::Object(existing)) => existing,
+                _ => Map::new(),
+            };
+            if !path.is_empty() && !h2.contains_key("path") {
                 h2.insert("path".into(), json!(path));
             }
-            if !host.is_empty() {
+            if !host.is_empty() && !h2.contains_key("host") {
                 h2.insert("host".into(), json!([host]));
             }
             if !h2.is_empty() {
@@ -635,8 +666,9 @@ fn normalize_trojan(cfg: &mut Value, node: &Node) -> Value {
     normalize_sni_aliases(obj);
 
     // ECH：分享链接 `ech=<查询名>+<DoH URL>` / 裸查询名 → 内核 ech-opts
-    if let Some(ech) = first_str(obj, &["ech"]).filter(|s| !s.is_empty()) {
-        obj.remove("ech");
+    let ech_val = first_str(obj, &["ech"]).filter(|s| !s.is_empty());
+    obj.remove("ech");
+    if let Some(ech) = ech_val {
         if !obj.contains_key("ech-opts") {
             let mut eo = Map::new();
             eo.insert("enable".into(), json!(true));
@@ -1480,8 +1512,17 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
     ));
     q.push(("type".into(), network.clone()));
 
-    let is_reality = cfg.get("reality-opts").is_some()
-        || str_field(cfg, &["security"]).as_deref() == Some("reality");
+    let is_reality = cfg
+        .get("reality-opts")
+        .and_then(Value::as_object)
+        .is_some_and(|m| {
+            m.values().any(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+        })
+        || str_field(cfg, &["security"]).is_some_and(|s| s.eq_ignore_ascii_case("reality"));
     let tls = match cfg.get("tls") {
         Some(Value::Bool(true)) => true,
         Some(Value::String(s)) => {
@@ -1520,10 +1561,12 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
     if let Some(fp) = str_field(cfg, &["client-fingerprint", "fp"]).filter(|s| !s.is_empty()) {
         q.push(("fp".into(), fp));
     }
-    if let Some(flow) =
-        str_field(cfg, &["flow"]).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-    {
-        q.push(("flow".into(), flow));
+    if matches!(network.as_str(), "tcp" | "raw" | "") {
+        if let Some(flow) =
+            str_field(cfg, &["flow"]).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        {
+            q.push(("flow".into(), flow));
+        }
     }
     if let Some(pe) =
         str_field(cfg, &["packet-encoding", "packetEncoding"]).filter(|s| !s.is_empty())
@@ -1570,6 +1613,20 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
         {
             q.push(("mode".into(), mode.to_string()));
         }
+        if let Some(extra_val) = cfg
+            .pointer("/xhttp-opts/extra")
+            .or_else(|| cfg.get("extra"))
+            .filter(|v| !v.is_null())
+        {
+            let extra_str = match extra_val {
+                Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                Value::Object(m) if !m.is_empty() => serde_json::to_string(extra_val).ok(),
+                _ => None,
+            };
+            if let Some(raw_extra) = extra_str {
+                q.push(("extra".into(), raw_extra));
+            }
+        }
     }
     if network == "grpc" {
         if let Some(sn) = cfg
@@ -1601,12 +1658,54 @@ fn rebuild_vless_uri(cfg: &Value, node: &Node) -> Option<String> {
         q.push(("alpn".into(), alpn));
     }
 
+    if let Some(ech) = cfg
+        .get("ech-opts")
+        .and_then(Value::as_object)
+        .and_then(|eo| {
+            let enabled = eo.get("enable").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                return None;
+            }
+            let qname = eo
+                .get("query-server-name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let doh = eo
+                .get("doh")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (qname, doh) {
+                (Some(n), Some(d)) => Some(format!("{n}+{d}")),
+                (Some(n), None) => Some(n.to_string()),
+                (None, Some(d)) => Some(format!("+{d}")),
+                (None, None) => None,
+            }
+        })
+        .or_else(|| str_field(cfg, &["ech"]))
+        .filter(|s| !s.is_empty())
+    {
+        q.push(("ech".into(), ech));
+    }
+    if cfg
+        .as_object()
+        .is_some_and(|obj| extract_skip_cert_verify(obj, node))
+    {
+        q.push(("allowInsecure".into(), "1".into()));
+    }
+
     let query = q
         .into_iter()
         .map(|(k, v)| format!("{}={}", k, urlencoding_lite(&v)))
         .collect::<Vec<_>>()
         .join("&");
-    let mut uri = format!("vless://{uuid}@{server}:{port}?{query}");
+    let server_host = if server.contains(':') && !server.starts_with('[') {
+        format!("[{server}]")
+    } else {
+        server
+    };
+    let mut uri = format!("vless://{uuid}@{server_host}:{port}?{query}");
     if !name.is_empty() {
         uri.push('#');
         uri.push_str(&urlencoding_lite(&name));
@@ -1897,7 +1996,7 @@ fn first_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Some(v) = obj.get(*k) {
             match v {
-                Value::String(s) => return Some(s.clone()),
+                Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
                 Value::Number(n) => return Some(n.to_string()),
                 Value::Bool(b) => return Some(b.to_string()),
                 _ => {}
@@ -2129,6 +2228,62 @@ mod tests {
             rebuild_vless_uri(&reality_clash[0], &reality_yaml_node).expect("rebuild reality");
         assert!(reality_uri.contains("security=reality"), "{reality_uri}");
         assert!(reality_uri.contains("sid=12345678"), "{reality_uri}");
+
+        // h2 / httpupgrade / allowInsecure / ech / xhttp extra / IPv6 / 空字符串 sni 回退 / 非 TCP flow 清除
+        let h2_node = sample_node(
+            "vless",
+            json!({
+                "type": "vless",
+                "server": "::1",
+                "port": 443,
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-000000000012",
+                "name": "h2-v6",
+                "network": "http",
+                "flow": "xtls-rprx-vision",
+                "servername": "",
+                "sni": "real.example.com",
+                "skip-cert-verify": true,
+                "ech": "ech-config-b64",
+                "h2-opts": {
+                    "path": "/h2p",
+                    "host": ["h2a.example.com", "h2b.example.com"]
+                }
+            }),
+            "",
+        );
+        let h2_clash = nodes_to_clash_proxies(std::slice::from_ref(&h2_node));
+        assert_eq!(h2_clash[0]["network"], "h2");
+        assert!(h2_clash[0].get("flow").is_none());
+        assert_eq!(h2_clash[0]["servername"], "real.example.com");
+        let h2_uri = rebuild_vless_uri(&h2_clash[0], &h2_node).expect("rebuild h2 ipv6");
+        assert!(h2_uri.contains("@[::1]:443?"), "{h2_uri}");
+        assert!(h2_uri.contains("allowInsecure=1"), "{h2_uri}");
+        assert!(h2_uri.contains("ech=ech-config-b64"), "{h2_uri}");
+        assert!(h2_uri.contains("sni=real.example.com"), "{h2_uri}");
+        assert!(h2_uri.contains("type=h2"), "{h2_uri}");
+        assert!(!h2_uri.contains("flow="), "{h2_uri}");
+
+        let xhttp_extra_node = sample_node(
+            "vless",
+            json!({
+                "type": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-000000000013",
+                "name": "xh-extra",
+                "network": "xhttp",
+                "tls": true,
+                "xhttp-opts": {
+                    "path": "/xh",
+                    "extra": {"noGRPCHeader": true}
+                }
+            }),
+            "",
+        );
+        let xh_clash = nodes_to_clash_proxies(std::slice::from_ref(&xhttp_extra_node));
+        let xh_uri =
+            rebuild_vless_uri(&xh_clash[0], &xhttp_extra_node).expect("rebuild xhttp extra");
+        assert!(xh_uri.contains("extra="), "{xh_uri}");
     }
 
     #[test]

@@ -121,7 +121,9 @@ impl VpCoreCompiler {
                         } else if let Some(arr) = v.as_array() {
                             let mut items = Vec::new();
                             for item in arr {
-                                items.push(dsl_scalar(item)?);
+                                if !item.is_null() {
+                                    items.push(dsl_scalar(item)?);
+                                }
                             }
                             if !items.is_empty() {
                                 dsl.push_str(&format!("    {key}: [{}]\n", items.join(", ")));
@@ -247,6 +249,14 @@ fn dsl_ident(raw: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn dsl_object_key(raw: &str) -> Result<String> {
+    if let Ok(ident) = dsl_ident(raw) {
+        Ok(ident.to_string())
+    } else {
+        dsl_quote(raw)
+    }
+}
+
 fn emit_dsl_object(
     dsl: &mut String,
     key: &str,
@@ -260,9 +270,9 @@ fn emit_dsl_object(
         if ov.is_null() {
             continue;
         }
-        let okey = dsl_ident(ok)?;
+        let okey = dsl_object_key(ok)?;
         if let Some(nested) = ov.as_object() {
-            emit_dsl_object(dsl, okey, nested, depth + 1)?;
+            emit_dsl_object(dsl, &okey, nested, depth + 1)?;
         } else if let Some(arr) = ov.as_array() {
             let mut items = Vec::new();
             for item in arr {
@@ -648,25 +658,71 @@ pub(crate) fn is_valid_vpcore_geoip_code(code: &str) -> bool {
     code.eq_ignore_ascii_case("LAN") || code.eq_ignore_ascii_case("PRIVATE")
 }
 
+fn coalesce_non_empty_alias(
+    po: &mut serde_json::Map<String, serde_json::Value>,
+    canonical: &str,
+    aliases: &[&str],
+) {
+    let mut chosen: Option<serde_json::Value> = None;
+    for key in aliases {
+        let Some(val) = po.remove(*key) else {
+            continue;
+        };
+        let keep = match &val {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if keep && chosen.is_none() {
+            chosen = Some(val);
+        }
+    }
+    if let Some(val) = chosen {
+        po.insert(canonical.to_string(), val);
+    }
+}
+
 /// 将单条 Clash 代理对象归一化为 VP-Core 兼容格式（运行时编译与批量测速探针共用）。
 pub(crate) fn sanitize_vpcore_proxy_in_place(
     po: &mut serde_json::Map<String, serde_json::Value>,
     ipv6: bool,
 ) {
-    // "raw" 是部分订阅源的 tcp 别名，vp-core 不识别，归一成 tcp
-    if let Some(net) = po.get("network").and_then(|v| v.as_str()) {
-        if net.eq_ignore_ascii_case("raw") {
-            po.insert("network".into(), serde_json::json!("tcp"));
-        } else if net.eq_ignore_ascii_case("websocket") {
-            po.insert("network".into(), serde_json::json!("ws"));
-        }
-    }
-    if po
-        .get("flow")
+    if let Some(ty) = po
+        .get("type")
         .and_then(|v| v.as_str())
-        .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
     {
+        po.insert("type".into(), serde_json::json!(ty));
+    }
+
+    // "raw" 是部分订阅源的 tcp 别名，vp-core 不识别，归一成 tcp
+    let mut network_lower = po
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if network_lower == "raw" {
+        network_lower = "tcp".to_string();
+        po.insert("network".into(), serde_json::json!("tcp"));
+    } else if network_lower == "websocket" {
+        network_lower = "ws".to_string();
+        po.insert("network".into(), serde_json::json!("ws"));
+    } else if !network_lower.is_empty() {
+        po.insert("network".into(), serde_json::json!(network_lower));
+    }
+
+    let is_tcp_family = matches!(network_lower.as_str(), "" | "tcp");
+    if po.get("flow").and_then(|v| v.as_str()).is_some_and(|s| {
+        !is_tcp_family || s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none")
+    }) {
         po.remove("flow");
+    }
+
+    if let Some(ro) = po.get_mut("reality-opts").and_then(|v| v.as_object_mut()) {
+        if let Some(sid) = ro.get("short-id").and_then(|v| v.as_u64()) {
+            ro.insert("short-id".into(), serde_json::json!(sid.to_string()));
+        }
     }
 
     let ty = po
@@ -715,38 +771,38 @@ pub(crate) fn sanitize_vpcore_proxy_in_place(
         }
     }
 
-    // 彻底清理重名 alias 字段，防止 serde 抛出 duplicate field `server_name` 错误
-    let s1 = po.remove("server_name");
-    let s2 = po.remove("server-name");
-    let s3 = po.remove("sni");
-    let s4 = po.remove("servername");
-    if let Some(s) = s1.or(s2).or(s3).or(s4) {
-        po.insert("servername".into(), s);
-    }
-
-    let k1 = po.remove("skip-cert-verify");
-    let k2 = po.remove("skip_cert_verify");
-    let k3 = po.remove("allowInsecure");
-    let k4 = po.remove("allow_insecure");
-    let k5 = po.remove("insecure");
-    if let Some(s) = k1.or(k2).or(k3).or(k4).or(k5) {
-        po.insert("skip-cert-verify".into(), s);
-    }
-
-    let c1 = po.remove("congestion-control");
-    let c2 = po.remove("congestion_control");
-    let c3 = po.remove("congestion-controller");
-    let c4 = po.remove("congestion_controller");
-    if let Some(s) = c1.or(c2).or(c3).or(c4) {
-        po.insert("congestion-controller".into(), s);
-    }
-
-    let f1 = po.remove("client-fingerprint");
-    let f2 = po.remove("client_fingerprint");
-    let f3 = po.remove("fp");
-    if let Some(f) = f1.or(f2).or(f3) {
-        po.insert("client-fingerprint".into(), f);
-    }
+    // 彻底清理重名 alias 字段，跳过空串/null，防止空字段覆盖有效值或触发 serde duplicate field 错误
+    coalesce_non_empty_alias(
+        po,
+        "servername",
+        &["server_name", "server-name", "sni", "servername"],
+    );
+    coalesce_non_empty_alias(
+        po,
+        "skip-cert-verify",
+        &[
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "allowInsecure",
+            "allow_insecure",
+            "insecure",
+        ],
+    );
+    coalesce_non_empty_alias(
+        po,
+        "congestion-controller",
+        &[
+            "congestion-control",
+            "congestion_control",
+            "congestion-controller",
+            "congestion_controller",
+        ],
+    );
+    coalesce_non_empty_alias(
+        po,
+        "client-fingerprint",
+        &["client-fingerprint", "client_fingerprint", "fp"],
+    );
 
     // 剥离大陆防火墙(GFW)全网阻断丢包的 ECH 扩展，防止触发黑洞导致代理出站硬超时
     po.remove("ech");
@@ -788,9 +844,14 @@ fn dedup_alias_keys(
 
 /// VP-Core 可运行的节点类型与传输层白名单（内核遇到未知类型/传输会整进程拒绝启动）
 pub(crate) fn vpcore_supports_proxy(p: &serde_json::Value) -> bool {
-    let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let ty = p
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let type_ok = matches!(
-        ty,
+        ty.as_str(),
         "ss" | "ssr"
             | "vmess"
             | "vless"
@@ -823,13 +884,17 @@ pub(crate) fn vpcore_supports_proxy(p: &serde_json::Value) -> bool {
         .get("network")
         .and_then(|v| v.as_str())
         .unwrap_or("tcp")
-        .trim();
-    if ty == "hysteria" || ty == "masque" || ty == "wireguard" || ty == "tailscale" {
-        return matches!(net, "" | "tcp" | "udp");
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        ty.as_str(),
+        "hysteria" | "masque" | "wireguard" | "tailscale"
+    ) {
+        return matches!(net.as_str(), "" | "tcp" | "udp");
     }
     // xhttp/splithttp、httpupgrade、h2 已由 VP-Core 1.7.4 原生支持
     matches!(
-        net,
+        net.as_str(),
         "" | "tcp" | "ws" | "grpc" | "http" | "h2" | "httpupgrade" | "xhttp" | "splithttp" | "udp"
     )
 }
@@ -1118,8 +1183,8 @@ rules:
             "insecure 应归一为 skip-cert-verify 并保留:\n{yaml}"
         );
         assert!(
-            yaml.contains("congestion-control"),
-            "congestion-control 应保留:\n{yaml}"
+            yaml.contains("congestion-controller:"),
+            "congestion-controller 应保留:\n{yaml}"
         );
         assert!(
             yaml.contains("pinned-cert-chain"),
@@ -1668,5 +1733,56 @@ rules:
         assert!(dsl.contains("\\\"Node\\\" \\\\ Line1"), "{dsl}");
         assert!(dsl.contains("password: \"p\\\"a\\\\s\\ns\""), "{dsl}");
         assert!(!dsl.contains("=> \"no-resolve\""), "{dsl}");
+    }
+
+    #[test]
+    fn vpcore_vless_sanitize_preserves_non_empty_alias_and_compiles_dsl() {
+        let node = test_node(
+            "vless",
+            json!({
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-000000000088",
+                "network": "WS",
+                "flow": "xtls-rprx-vision",
+                "sni": "real.example.com",
+                "servername": "",
+                "xhttp-opts": {
+                    "path": "/xh",
+                    "headers": {
+                        "X-Custom-Header": "1",
+                        "X Custom": "2"
+                    },
+                    "extra": { "noGRPCHeader": true }
+                },
+                "reality-opts": {
+                    "public-key": "TepNujm-9RJYXvQTB3CGDCnSccm05k6p_NmaHhj1C2c",
+                    "short-id": 1234
+                }
+            }),
+        );
+        let options = MihomoConfigOptions {
+            mixed_port: 7890,
+            controller_port: 9090,
+            ..Default::default()
+        };
+        let plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&node));
+        let artifact = VpCoreCompiler.compile(&plan).expect("compile vless vpcore");
+        let yaml = match artifact {
+            CompiledArtifact::Yaml(y) => y,
+            _ => panic!("expected Yaml"),
+        };
+        assert!(yaml.contains("network: ws"), "{yaml}");
+        assert!(!yaml.contains("xtls-rprx-vision"), "{yaml}");
+        assert!(yaml.contains("servername: real.example.com"), "{yaml}");
+        assert!(
+            yaml.contains("short-id: '1234'") || yaml.contains("short-id: \"1234\""),
+            "{yaml}"
+        );
+
+        let dsl = VpCoreCompiler
+            .compile_vp_dsl(&plan)
+            .expect("compile vless dsl");
+        assert!(dsl.contains("X-Custom-Header: \"1\""), "{dsl}");
+        assert!(dsl.contains("\"X Custom\": \"2\""), "{dsl}");
+        assert!(dsl.contains("noGRPCHeader: true"), "{dsl}");
     }
 }

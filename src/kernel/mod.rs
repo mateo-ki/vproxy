@@ -457,17 +457,29 @@ pub fn select_proxy_kernel(protocol: &str) -> Result<KernelKind> {
 /// 检测特定节点或运行模式是否与 Meow 内核存在已知不兼容/致命缺陷（如 SplitHTTP、ECH、Windows TUN 网卡环路）
 /// 节点传输层是否为 xhttp/splithttp（config network 或 raw 查询参数，与 Meow 排除逻辑同源）
 fn node_uses_xhttp_transport(node: &Node) -> bool {
-    if let Some(net) = node.config.get("network").and_then(|v| v.as_str()) {
-        let n = net.to_ascii_lowercase();
-        if n.contains("xhttp") || n.contains("splithttp") {
-            return true;
+    for key in ["network", "net", "type"] {
+        if let Some(net) = node.config.get(key).and_then(|v| v.as_str()) {
+            let n = net.to_ascii_lowercase();
+            if n.contains("xhttp") || n.contains("splithttp") {
+                return true;
+            }
         }
+    }
+    if node
+        .config
+        .get("xhttp-opts")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty())
+    {
+        return true;
     }
     let raw_low = node.raw.to_ascii_lowercase();
     raw_low.contains("type=xhttp")
         || raw_low.contains("type=splithttp")
         || raw_low.contains("network=xhttp")
         || raw_low.contains("network=splithttp")
+        || raw_low.contains("network: xhttp")
+        || raw_low.contains("network: splithttp")
 }
 
 pub fn is_node_incompatible_with_meow(node: &Node, has_tun: bool) -> Option<&'static str> {
@@ -880,19 +892,44 @@ pub fn select_proxy_kernel_preference_for_node_with_platform(
         prefer_mihomo_tun,
         &available,
     )?;
-    if kind != KernelKind::VpCore
-        && !prefer_mihomo_tun
-        && node_uses_xhttp_transport(node)
-        && KernelKind::VpCore.supports_proxy_protocol(&node.protocol)
-        && is_node_incompatible_with_vpcore(node).is_none()
-        && available(KernelKind::VpCore)
-    {
-        const UPGRADE: &str = "XHTTP/SplitHTTP 传输层仅 VP-Core 支持，已自动改由 VP-Core 运行";
-        let merged = match notice {
-            Some(n) => format!("{n}；{UPGRADE}"),
-            None => UPGRADE.to_string(),
-        };
-        return Ok((KernelKind::VpCore, Some(merged)));
+    if node_uses_xhttp_transport(node) {
+        if !prefer_mihomo_tun
+            && kind != KernelKind::VpCore
+            && KernelKind::VpCore.supports_proxy_protocol(&node.protocol)
+            && is_node_incompatible_with_vpcore(node).is_none()
+            && available(KernelKind::VpCore)
+        {
+            const UPGRADE: &str =
+                "XHTTP/SplitHTTP 传输层仅 VP-Core 原生优先支持，已自动改由 VP-Core 运行";
+            let merged = match notice {
+                Some(n) => format!("{n}；{UPGRADE}"),
+                None => UPGRADE.to_string(),
+            };
+            return Ok((KernelKind::VpCore, Some(merged)));
+        }
+        // Sing-box 暂不支持 xhttp/splithttp：不可返回 SingBox 导致编译必挂
+        if kind == KernelKind::SingBox {
+            if available(KernelKind::Mihomo)
+                && KernelKind::Mihomo.supports_proxy_protocol(&node.protocol)
+            {
+                return Ok((
+                    KernelKind::Mihomo,
+                    Some("Sing-box 暂不支持 XHTTP/SplitHTTP 传输层，已平滑改由 Mihomo 运行".into()),
+                ));
+            }
+            if allow_xray
+                && available(KernelKind::Xray)
+                && KernelKind::Xray.supports_proxy_protocol(&node.protocol)
+            {
+                return Ok((
+                    KernelKind::Xray,
+                    Some("Sing-box 暂不支持 XHTTP/SplitHTTP 传输层，已平滑改由 Xray 运行".into()),
+                ));
+            }
+            return Err(anyhow::anyhow!(
+                "Sing-box 暂不支持 XHTTP/SplitHTTP 传输层，请先安装 VP-Core 或 Mihomo"
+            ));
+        }
     }
     Ok((kind, notice))
 }
@@ -959,6 +996,13 @@ pub fn missing_kernel_for_node(
         && is_node_incompatible_with_meow(node, has_tun).is_some()
     {
         return (!available(KernelKind::Mihomo)).then_some(KernelKind::Mihomo);
+    }
+    if node_uses_xhttp_transport(node)
+        && !available(KernelKind::VpCore)
+        && !available(KernelKind::Mihomo)
+        && !(system_mode && available(KernelKind::Xray))
+    {
+        return Some(KernelKind::VpCore);
     }
     missing_kernel_for(&node.protocol, preference, system_mode, available)
 }
@@ -2227,5 +2271,67 @@ Use tags: with_gvisor
             ),
             Some(KernelKind::Xray)
         );
+    }
+
+    #[test]
+    fn vless_xhttp_avoids_singbox_and_selects_supported_kernel() {
+        let now = chrono::Utc::now();
+        let xhttp_node = Node {
+            id: "vless-xhttp-select".into(),
+            source_id: None,
+            protocol: "vless".into(),
+            name: "xhttp".into(),
+            server: "example.com".into(),
+            port: 443,
+            raw: String::new(),
+            config: serde_json::json!({
+                "type": "vless",
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "network": "xhttp",
+                "tls": true
+            }),
+            country: None,
+            latency_ms: None,
+            latency_ok: None,
+            download_kbps: None,
+            latency_kernel: None,
+            latency_test_kind: None,
+            latency_tested_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert!(node_uses_xhttp_transport(&xhttp_node));
+        // 仅 Sing-box 可用时不得误选 Sing-box
+        assert_eq!(
+            missing_kernel_for_node(&xhttp_node, KernelPreference::Auto, true, false, |k| {
+                k == KernelKind::SingBox
+            }),
+            Some(KernelKind::VpCore)
+        );
+        // 偏好 Sing-box 且无 VpCore、有 Mihomo 时回退到 Mihomo
+        let (kind, notice) = select_proxy_kernel_preference_for_node_with_platform(
+            &xhttp_node,
+            KernelPreference::SingBox,
+            true,
+            false,
+            false,
+            |k| k == KernelKind::SingBox || k == KernelKind::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(kind, KernelKind::Mihomo);
+        assert!(notice.is_some());
+
+        // 无 VpCore 且有 SingBox + Xray 时，允许回退 Xray
+        let (kind, _) = select_proxy_kernel_preference_for_node_with_platform(
+            &xhttp_node,
+            KernelPreference::SingBox,
+            true,
+            false,
+            false,
+            |k| k == KernelKind::SingBox || k == KernelKind::Xray,
+        )
+        .unwrap();
+        assert_eq!(kind, KernelKind::Xray);
     }
 }
