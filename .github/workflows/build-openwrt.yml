@@ -189,7 +189,9 @@ jobs:
             sleep 5
           done
           echo "Release 等待超时，创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"
+          if ! gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi
 
   build-luci-ipk:
     name: 构建 OpenWrt LuCI 控制面板 (.ipk / .apk)
@@ -268,4 +270,6 @@ jobs:
             sleep 5
           done
           echo "Release 等待超时，创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"
+          if ! gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi

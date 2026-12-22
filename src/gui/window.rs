@@ -12,8 +12,10 @@ impl VpnApp {
     pub(crate) fn ui_title_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         const BAR_H: f32 = TITLE_BAR_H;
+        #[cfg(not(target_os = "macos"))]
         const BTN_W: f32 = TITLE_BAR_BTN_W;
 
+        #[cfg(not(target_os = "macos"))]
         #[derive(Clone, Copy)]
         enum Glyph {
             Minimize,
@@ -22,6 +24,7 @@ impl VpnApp {
             Close,
         }
 
+        #[cfg(not(target_os = "macos"))]
         fn title_button(
             ui: &Ui,
             rect: egui::Rect,

@@ -238,4 +238,6 @@ jobs:
             sleep 5
           done
           echo "Release 等待超时，创建 prerelease 并上传资产..."
-          gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"
+          if ! gh release create "$tag" "${files[@]}" --prerelease --title "VProxy $tag"; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi
