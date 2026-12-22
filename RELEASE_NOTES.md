@@ -1,3 +1,19 @@
+# 🚀 VProxy v1.17.16 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.16** 正式发布！本版本修复 **Windows 开机自启注册表项异常丢失与多入口同步不一致** 缺陷，并同步升级 **VP-Core v1.7.14 兜底版本标签**（包含 VLESS / REALITY `X25519MLKEM768` 与 RSA 验签修复）。
+
+### 🪟 Windows 开机自启可靠性修复（`platform/mod.rs`, `gui/`, `api/mod.rs`）
+- **隔离 `startup_sync_e2e` 注册表测试**：修复原端到端测试直接在真实 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VProxy` 执行写入后删除、导致本地运行 `cargo test` 会抹掉用户真实开机启动项的问题；改为在带进程 ID 隔离的临时测试键下运行并通过 RAII 自动清理。
+- **补齐多入口自启状态同步与原子持久化**：
+  - 将系统自启同步补全至配置文件热重载（`BgMsg::ConfigFileSynced`）、配置恢复（`BgMsg::ProfileImported`）、HTTP API（`PUT /api/settings`、`PUT /api/config-file`、`POST /api/config-file/reload`）及窗口退出保存（`on_exit`）路径；
+  - 统一 `VpnApp::save` 走 `save_settings()` 状态机，确保 `on_exit` 先完成数据库与 `vproxy.yaml` 同步持久化后再更新系统自启项，防止下次启动被旧配置文件覆盖回滚；修复导入配置后 `BgMsg::Settings` 误判脏状态导致覆盖回旧设置的问题。
+- **任务管理器禁用状态识别与诊断防护**：增加 `StartupApproved\Run` 禁用状态检测与 `startup.log` 写/删/告警日志记录；用户在软件内将开机自启从关切为开时自动清理 Windows 任务管理器的禁用覆盖标记；补齐 `VPROXY_DIAG` 诊断实例防护与进程内注册表同步互斥锁。
+
+### ⚙️ 内核协同（`constants/proxy.rs`）
+- **同步 VP-Core 兜底标签至 `v1.7.14`**：衔接上游 VP-Core `v1.7.14`（支持 `X25519MLKEM768` 后量子混合密钥交换，并修复 RSA 证书 `CertificateVerify` 验签导致的 VLESS / REALITY 握手失败）。
+
+---
+
 # 🚀 VProxy v1.17.15 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.15** 正式发布！本版本重点修复 **VLESS 多内核全链路解析、导出回环与配置编译缺陷**，同步 **VP-Core v1.7.13 兜底标签**，并恢复 **Linux / OpenWrt / macOS / Windows 全平台 Release 原子构建**。
