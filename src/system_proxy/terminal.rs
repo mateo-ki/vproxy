@@ -17,6 +17,7 @@ pub const PROXY_VARS: [&str; 6] = [
 pub use crate::constants::network::{NO_PROXY_VALUE, NO_PROXY_VAR};
 
 /// 我们自己写进去的值长这样，用来区分"用户原有的代理设置"。
+#[cfg(any(windows, test))]
 fn is_ours(value: &str) -> bool {
     value.trim().starts_with("http://127.0.0.1:")
 }

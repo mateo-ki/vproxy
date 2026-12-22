@@ -9,6 +9,7 @@ use std::os::windows::process::CommandExt;
 
 pub mod terminal;
 
+#[cfg(windows)]
 const INTERNET_SETTINGS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -1578,6 +1579,7 @@ pub fn parse_reg_value(output: &str, name: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 fn parse_dword(value: &str) -> Option<bool> {
     if let Some(hex) = value.strip_prefix("0x") {
         return u32::from_str_radix(hex, 16).ok().map(|value| value != 0);

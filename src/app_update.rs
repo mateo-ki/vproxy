@@ -1409,7 +1409,7 @@ pub fn launch_installer(path: &Path) -> Result<Handoff> {
             "[更新] macOS 已打开新版磁盘映像: {}",
             path.display()
         ));
-        return Ok(Handoff::MacDmgOpened);
+        Ok(Handoff::MacDmgOpened)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1440,7 +1440,7 @@ pub fn launch_installer(path: &Path) -> Result<Handoff> {
             command,
             path.metadata().map(|m| m.len()).unwrap_or(0)
         ));
-        return Ok(Handoff::ManualInstall { command });
+        Ok(Handoff::ManualInstall { command })
     }
     #[cfg(windows)]
     {

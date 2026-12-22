@@ -311,6 +311,7 @@ pub fn prune_stale_run_entries(active_work_root: Option<&Path>, min_age: Duratio
 
 pub(crate) enum ProxyChild {
     Standard(Box<Child>),
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Elevated(crate::platform::ElevatedChild),
 }
 
@@ -2529,6 +2530,7 @@ impl ProxyManager {
 
         let mut runtime = self.runtime.lock().await;
         let startup_started = tokio::time::Instant::now();
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
         let mut startup_deadline = startup_started + STARTUP_PROXY_TOTAL_TIMEOUT;
         runtime.status.message = format!("正在启动 {}", kernel.display_name());
 

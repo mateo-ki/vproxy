@@ -19,6 +19,7 @@ pub use window_park::{
     restore_and_repaint_main_window, unpark as unpark_main_window, wake_main_window_message_loop,
 };
 
+#[cfg(windows)]
 use crate::constants::platform::SINGLE_INSTANCE_MUTEX as SINGLE_INSTANCE_MUTEX_NAME;
 
 /// 「以管理员方式启动」在窗口创建前提权时被 UAC 取消的会话标记：
@@ -104,17 +105,13 @@ pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
     std::thread::Builder::new()
         .name("single-instance-listener".to_string())
         .spawn(move || {
-            for stream in listener.incoming() {
-                if let Ok(mut s) = stream {
-                    let mut buf = [0u8; 16];
-                    if let Ok(n) = std::io::Read::read(&mut s, &mut buf) {
-                        let msg = String::from_utf8_lossy(&buf[..n]);
-                        if msg.contains("WAKEUP") || msg.contains("SHOW") {
-                            crate::startup_log(
-                                "Unix socket 收到外部实例唤醒请求，通知前台显示窗口",
-                            );
-                            tray::notify_existing_instance();
-                        }
+            for mut s in listener.incoming().flatten() {
+                let mut buf = [0u8; 16];
+                if let Ok(n) = std::io::Read::read(&mut s, &mut buf) {
+                    let msg = String::from_utf8_lossy(&buf[..n]);
+                    if msg.contains("WAKEUP") || msg.contains("SHOW") {
+                        crate::startup_log("Unix socket 收到外部实例唤醒请求，通知前台显示窗口");
+                        tray::notify_existing_instance();
                     }
                 }
             }

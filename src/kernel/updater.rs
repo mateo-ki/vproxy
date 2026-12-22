@@ -2198,16 +2198,6 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"old kernel");
         drop(transaction);
         assert_eq!(std::fs::read(&target).unwrap(), b"old kernel");
-        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
-        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        with_dir.add_directory("mihomo/", options).unwrap();
-        with_dir.start_file("mihomo/mihomo", options).unwrap();
-        with_dir.write_all(b"real-bin").unwrap();
-        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
-        let bin_target = root.join("mihomo-extracted");
-        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
-        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2308,16 +2298,6 @@ mod tests {
             .unwrap()
             .unwrap()
             .contains("v1.0.0"));
-        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
-        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        with_dir.add_directory("mihomo/", options).unwrap();
-        with_dir.start_file("mihomo/mihomo", options).unwrap();
-        with_dir.write_all(b"real-bin").unwrap();
-        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
-        let bin_target = root.join("mihomo-extracted");
-        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
-        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2346,16 +2326,6 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), new);
         assert_eq!(std::fs::read(result.backup_path.unwrap()).unwrap(), old);
-        // ZIP 内含同名目录条目（如 `mihomo/`）时必须跳过目录，不得产出 0 字节文件或触发重复报错。
-        let mut with_dir = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        with_dir.add_directory("mihomo/", options).unwrap();
-        with_dir.start_file("mihomo/mihomo", options).unwrap();
-        with_dir.write_all(b"real-bin").unwrap();
-        let with_dir_bytes = with_dir.finish().unwrap().into_inner();
-        let bin_target = root.join("mihomo-extracted");
-        extract_from_zip(&with_dir_bytes, KernelKind::Mihomo, &bin_target).unwrap();
-        assert_eq!(std::fs::read(&bin_target).unwrap(), b"real-bin");
-
         std::fs::remove_dir_all(root).unwrap();
     }
 

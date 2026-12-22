@@ -58,6 +58,7 @@ pub fn rule_exists(program: &Path) -> bool {
 /// netsh 把错误写在 **stdout**，stderr 通常是空的。这台机上实测：`add rule` 缺权限时
 /// stdout = 56 字节 UTF-8「请求的操作需要提升(作为管理员运行)。」，stderr = 0 字节。
 /// 只读 stderr 的话，界面上就永远是一句没用的"未知错误"（2026-10-15 他报的那条）。
+#[cfg(any(windows, test))]
 fn netsh_error_line(stdout: &[u8], stderr: &[u8], code: Option<i32>) -> String {
     for stream in [stdout, stderr] {
         let text = String::from_utf8_lossy(stream);
@@ -70,6 +71,7 @@ fn netsh_error_line(stdout: &[u8], stderr: &[u8], code: Option<i32>) -> String {
 
 /// 把 netsh 的原话翻成"下一步该干什么"，并把提权状态一起报出来 —— 这条链路上
 /// "是不是管理员"就是第一嫌疑，界面不该让人猜。
+#[cfg(any(windows, test))]
 fn explain_failure(raw: &str, elevated: bool) -> String {
     let needs_admin = raw.contains("需要提升")
         || raw.contains("管理员")
@@ -94,6 +96,7 @@ fn explain_failure(raw: &str, elevated: bool) -> String {
 /// 被 netsh 当场拒掉，报的就是用户看到的那句"应用程序包含无效的字符，或具有无效的长度"；
 /// 同一个路径把前缀去掉就解析通过（走到权限检查）。而 `Path::canonicalize()` 在 Windows
 /// 上偏偏就会给出带前缀的那种 —— 所以规范化借它做，前缀必须摘掉再交给 netsh。
+#[cfg(any(windows, test))]
 fn netsh_program_value(path: &Path) -> String {
     let text = path.to_string_lossy().to_string();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
