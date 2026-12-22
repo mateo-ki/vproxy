@@ -1,3 +1,18 @@
+# 🚀 VProxy v1.17.15 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.15** 正式发布！本版本重点修复 **VLESS 多内核全链路解析、导出回环与配置编译缺陷**，同步 **VP-Core v1.7.13 兜底标签**，并恢复 **Linux / OpenWrt / macOS / Windows 全平台 Release 原子构建**。
+
+### 🌐 VLESS 全传输层解析与多内核编译修复
+- **URI 解析与误标识别（`parser/uri.rs`, `export.rs`）**：修正误标 `ss://` 到 VLESS 的大小写与 SIP002 `plugin=` 判定；大小写不敏感解析 query 参数，`encryption=""` 归为 `"none"`，非 TCP 传输（`ws` / `xhttp` / `grpc` / `h2`）自动剥除无效 `flow`；仅非空 `reality-opts` 才触发 TLS/REALITY 判定，平铺 `path`/`host`/`mode`/`extra` 合并进不完整传输块，无 `http-opts` 的 `network: http` 归一化为 `h2`；清理空字符串 `ech` 字段残留，分享链接回环补全 `xhttp-opts.extra`、`ech`/`ech-opts`、`allowInsecure=1` 与 IPv6 `[...]` 包裹。
+- **Xray / Sing-box / VP-Core 编译器对齐（`proxy/compiler/`）**：过滤空白字符串避免空 `"pbk": ""` 触发 REALITY 误判，按 `network`/`net` 识别传输层避免 `"type": "vless"` 串扰；`XrayCompiler` 与 `SingBoxCompiler` 补齐 `h2`/`http`/`http-opts` 及逗号分隔 `alpn`，`SingBoxCompiler` 显式校验 `encryption` / 传输层 / `packet_encoding` 与 REALITY 非空公钥；`VpCoreCompiler` 保留非空别名、整数 `short-id` 转字符串并对带特殊字符嵌套键自动加引号。
+- **测速预检与 XHTTP 选核对齐（`proxy_probe.rs`, `kernel/mod.rs`, `gui/mod.rs`）**：VP-Core 批量测速先规整再筛选单节点，`xhttp` 节点在缺少 VP-Core 时避免误选或误回 fallback 到 Sing-box，GUI 启动缺核预检读取完整节点配置后再弹窗提示。
+
+### ⚙️ 内核协同与多平台 CI / Release 加固
+- **同步 VP-Core 兜底版本标签至 `v1.7.13`（`constants/proxy.rs`）**：衔接上游 VP-Core `v1.7.13`（新增 `.vp` 具名多用户、`IN-USER` 规则与 `vmess`/`vless`/`trojan`/`tls-mux` 按用户选路）。
+- **macOS / Linux / OpenWrt 构建与 Release 汇总加固（`.github/workflows/`, `system_proxy/terminal.rs`, `gui/window.rs`）**：修复 macOS 非测试 release 构建 `is_ours` 未定义与无边框标题栏 `dead_code` 告警；各平台 Release 创建增加 `gh release upload --clobber` 防并发竞态，Windows `installer` 补齐前置依赖与 70 分钟汇总等待并校验 `.sha256` 及 OpenWrt `musl` 包完整落盘。
+
+---
+
 # 🚀 VProxy v1.17.14 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.14** 正式发布！本版本集中落地 **全链路安全加固、数据库与编译器一致性修复、多平台发布原子性治理**，并解决 **策略组抽屉地区节点过滤不可见** 与 **底栏卡片悬停说明** 等实测反馈问题（对应修复/覆盖 GitHub Issues `#22` / `#23` / `#24` / `#25` / `#26` / `#29`）：
