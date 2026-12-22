@@ -9,6 +9,9 @@
 //! 所有跨线程等待的 API 都不在这里出现：park / unpark 都只允许在**拥有窗口的 UI 线程**上调用
 //! （`SetWindowPos` 对自己的窗口是同步但不等别人配合）。
 
+/// winit 给真实桌面主窗口用的类名；`Winit Thread Event Target` / `IME` 等辅助窗口另有其名，必须排掉。
+pub(crate) const MAIN_WINDOW_CLASS: &str = "Window Class";
+
 /// 停放点：足够远，任何实际显示器布局都不会把窗口拉回可见区域。
 pub const PARKED_X: i32 = -32_000;
 pub const PARKED_Y: i32 = -32_000;
@@ -39,7 +42,7 @@ pub fn can_paint(is_visible: bool, iconic: bool, parked: bool) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{is_parked_rect, Spot, PARKED_X, PARKED_Y};
+    use super::{is_parked_rect, Spot, MAIN_WINDOW_CLASS, PARKED_X, PARKED_Y};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -56,9 +59,6 @@ mod imp {
         WM_PAINT, WM_SETICON, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
         WS_SYSMENU,
     };
-
-    /// winit 给真实窗口用的类名；事件窗口 / IME 助手窗口都另有其名，必须排掉。
-    const MAIN_WINDOW_CLASS: &str = "Window Class";
 
     /// 本进程的主窗口句柄（按面积取最大的那个非辅助窗口）。
     fn find_main() -> Option<HWND> {

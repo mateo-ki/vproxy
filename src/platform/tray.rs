@@ -224,18 +224,26 @@ impl Drop for TrayHandle {
 // （日志停在「queueing show-window event」之后无输出，左键右键全无反应）。
 // 别再把它加回来。
 
+/// 判断枚举到的窗口是否应设置 Win11 DWM 圆角属性。
+/// 仅放行 winit 真实主窗口类名（`Window Class`）且具备有效桌面尺寸，
+/// 彻底排除 `Winit Thread Event Target`（16x16 分层事件窗口）、`IME` 与托盘隐藏窗口，
+/// 防止 Win11 DWM 对辅助隐藏窗口套圆角后在桌面左上角渲染出幽灵圆点（#31）。
+pub fn should_round_window_corners(class_name: &str, width: i32, height: i32) -> bool {
+    class_name == super::window_park::MAIN_WINDOW_CLASS && width >= 100 && height >= 100
+}
+
 /// 让 Win11 给窗口圆角。`with_decorations(false)` 之后系统那条属性不再作用
 /// （它管的是非客户区），无边框窗口的四个角是方的，只能自己向 DWM 要。
 /// Win10 上没有 33 号属性，返回错误就静默跳过 —— 那边无边框窗口本来也圆不了。
 #[cfg(windows)]
 pub fn round_window_corners() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+        EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -245,8 +253,22 @@ pub fn round_window_corners() {
         if pid == current_pid && window_thread == GetCurrentThreadId() {
             let mut class_buf = [0u16; 64];
             let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if len <= 0 {
+                return 1;
+            }
             let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if class_name != TRAY_WINDOW_CLASS {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if should_round_window_corners(&class_name, width, height) {
                 let preference = DWMWCP_ROUND;
                 let result = DwmSetWindowAttribute(
                     hwnd,
@@ -255,8 +277,8 @@ pub fn round_window_corners() {
                     std::mem::size_of::<i32>() as u32,
                 );
                 crate::startup_log(&format!(
-                    "round_window_corners hwnd={:?} class={} hr=0x{:08X}",
-                    hwnd, class_name, result as u32
+                    "round_window_corners hwnd={:?} class={} size={}x{} hr=0x{:08X}",
+                    hwnd, class_name, width, height, result as u32
                 ));
             }
         }
@@ -818,5 +840,28 @@ mod tests {
         tray.set_tooltip("VProxy Test");
         assert_eq!(tray.try_recv_event(), None);
         tray.shutdown();
+    }
+
+    #[test]
+    fn round_window_corners_skips_winit_and_ime_helper_windows() {
+        assert!(should_round_window_corners(
+            crate::platform::window_park::MAIN_WINDOW_CLASS,
+            1280,
+            800
+        ));
+        assert!(
+            !should_round_window_corners("Winit Thread Event Target", 16, 16),
+            "16x16 事件辅助窗口绝不能套用 DWM 圆角（#31）"
+        );
+        assert!(
+            !should_round_window_corners("Winit Thread Event Target", 1280, 800),
+            "非主窗口类名不得套用 DWM 圆角"
+        );
+        assert!(!should_round_window_corners("IME", 0, 0));
+        assert!(!should_round_window_corners(TRAY_WINDOW_CLASS, 0, 0));
+        assert!(
+            !should_round_window_corners(crate::platform::window_park::MAIN_WINDOW_CLASS, 16, 16),
+            "极小尺寸的辅助窗不应设置圆角"
+        );
     }
 }
