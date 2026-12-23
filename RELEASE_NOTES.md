@@ -1,3 +1,17 @@
+# 🚀 VProxy v1.17.20 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.20** 正式发布！本版本新增 **原生 WireGuard `.conf`（`[Interface]` / `[Peer]`）导入与剪贴板识别**，补齐 **纯 IPv6 WireGuard 与 `ip-version` 编译归一化**，修复部分环境下 `geosite.dat` 空/半截文件误伤分流测试的缺陷，并同步升级 **VP-Core v1.7.18 兜底版本标签**。
+
+### ⚡ WireGuard `.conf` 导入与纯 IPv6 兼容（`parser/wireguard.rs`, `proxy/compiler/vp_core.rs`, `export.rs`, `gui/paste.rs`）
+- **原生 `.conf` INI 导入支持**：支持通过订阅导入、本地 `.conf` 文件选择及剪贴板直接粘贴 `[Interface]` / `[Peer]` 格式配置（含纯 IPv6 `Address`、`PersistentKeepalive`、`MTU`、`AllowedIPs`、[IPv6]`Endpoint` 与 AmneziaWG 参数），导出分享链接保留 `ipv6` 地址。
+- **VP-Core 纯 IPv6 & `ip-version` 编译器归一化**：`VpCoreCompiler` 自动拆分数组/逗号形态 `ip` / `address` / `ipv6` 为标量 `ip` 与 `ipv6`、合并 `ip-version` 别名，并为含 `ipv6` / `ip-version: ipv6` 的 WireGuard 节点启用 `1280` MTU 钳制。
+- **同步 VP-Core 兜底标签至 `v1.7.18`**：衔接上游 VP-Core `v1.7.18`（完整支持仅含 `ipv6` 的 WireGuard 隧道、`ip-version` 解析策略与 `update_timers` 握手重传，经 Route64 真网验证通过）。
+
+### 🛡️ GeoData 与测试稳定性（`geo.rs`）
+- `find_geo_dat_file_in` / `dat_has_category` 自动忽略 0 字节或未达 `MIN_GEOSITE_BYTES` / `MIN_GEOIP_BYTES` 的半截词库文件并回退默认放行。
+
+---
+
 # 🚀 VProxy v1.17.19 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.19** 正式发布！本版本修复 **规则模式（TUN / TUN + 系统代理）下 VP-Core 与公网 `IP-CIDR` 规则触发的国内 DNS 泄露**，并同步升级 **VP-Core v1.7.17 兜底版本标签**。
