@@ -1829,9 +1829,7 @@ unsafe extern "system" fn seh_crash_unhandled_exception_filter(
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn console_ctrl_handler(
-    ctrl_type: u32,
-) -> windows_sys::Win32::Foundation::BOOL {
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
     use windows_sys::Win32::System::Console::*;
     match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT

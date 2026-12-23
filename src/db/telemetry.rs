@@ -8,7 +8,21 @@
 use super::Database;
 use anyhow::Result;
 use chrono::{DateTime, Local, Timelike, Utc};
-use sqlx::Row;
+use sqlx::{sqlite::SqliteRow, FromRow, Row};
+
+macro_rules! impl_sqlite_from_row {
+    ($name:ident { $($field:ident),+ $(,)? }) => {
+        impl<'r> FromRow<'r, SqliteRow> for $name {
+            fn from_row(row: &'r SqliteRow) -> sqlx::Result<Self> {
+                Ok(Self {
+                    $(
+                        $field: row.try_get(stringify!($field))?,
+                    )+
+                })
+            }
+        }
+    };
+}
 
 /// 健康探测记录保留 7 天：界面上的健康条只画 24 小时，留一周够回看"昨晚是不是又挂了"。
 const RETENTION_HEALTH_DAYS: i64 = 7;
@@ -21,7 +35,7 @@ const FETCH_HISTORY_KEEP: i64 = 40;
 /// 流量小时桶保留 30 天：按天聚合看一个月趋势，再早的没有回看价值。
 pub const RETENTION_TRAFFIC_DAYS: i64 = 30;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct HealthRow {
     pub at: String,
@@ -32,8 +46,17 @@ pub struct HealthRow {
     pub node_name: Option<String>,
     pub kind: String,
 }
+impl_sqlite_from_row!(HealthRow {
+    at,
+    ok,
+    latency_ms,
+    error,
+    node_id,
+    node_name,
+    kind,
+});
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct SwitchRow {
     pub at: String,
@@ -44,14 +67,28 @@ pub struct SwitchRow {
     pub reason: String,
     pub latency_ms: Option<i64>,
 }
+impl_sqlite_from_row!(SwitchRow {
+    at,
+    from_node,
+    from_name,
+    to_node,
+    to_name,
+    reason,
+    latency_ms,
+});
 
 /// 流量按天聚合行（本地日），upload/download 单位字节。
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct TrafficDayRow {
     pub day: String,
     pub upload: i64,
     pub download: i64,
 }
+impl_sqlite_from_row!(TrafficDayRow {
+    day,
+    upload,
+    download,
+});
 
 /// 本地小时桶键："YYYY-MM-DD HH:00"（字典序即时间序，裁剪直接按字符串比较）。
 #[allow(dead_code)]
@@ -68,7 +105,7 @@ pub struct RuleHit {
     pub at: String,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct RuleHitRow {
     pub rule: String,
@@ -76,8 +113,14 @@ pub struct RuleHitRow {
     pub hits: i64,
     pub last_at: Option<String>,
 }
+impl_sqlite_from_row!(RuleHitRow {
+    rule,
+    target,
+    hits,
+    last_at,
+});
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct FetchHistoryRow {
     pub at: String,
@@ -85,6 +128,12 @@ pub struct FetchHistoryRow {
     pub node_count: i64,
     pub status: String,
 }
+impl_sqlite_from_row!(FetchHistoryRow {
+    at,
+    ok,
+    node_count,
+    status,
+});
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()

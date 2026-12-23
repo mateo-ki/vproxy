@@ -43,7 +43,8 @@ pub fn can_paint(is_visible: bool, iconic: bool, parked: bool) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::{is_parked_rect, Spot, MAIN_WINDOW_CLASS, PARKED_X, PARKED_Y};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
     };

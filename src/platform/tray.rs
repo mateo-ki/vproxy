@@ -237,7 +237,8 @@ pub fn should_round_window_corners(class_name: &str, width: i32, height: i32) ->
 /// Win10 上没有 33 号属性，返回错误就静默跳过 —— 那边无边框窗口本来也圆不了。
 #[cfg(windows)]
 pub fn round_window_corners() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
@@ -778,7 +779,8 @@ fn run_tray_loop(
 /// 通过向通知栏 ToolbarWindow32 发送微小鼠标移动消息，促使系统重绘并移除已死亡进程的图标。
 #[cfg(windows)]
 pub fn refresh_notification_area() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, FindWindowW, GetClientRect, SendMessageW, WM_MOUSEMOVE,
     };
