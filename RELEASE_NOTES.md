@@ -1,3 +1,14 @@
+# 🚀 VProxy v1.17.19 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.19** 正式发布！本版本修复 **规则模式（TUN / TUN + 系统代理）下 VP-Core 与公网 `IP-CIDR` 规则触发的国内 DNS 泄露**，并同步升级 **VP-Core v1.7.17 兜底版本标签**。
+
+### 🔒 规则模式 DNS 防泄露修复（`proxy/ir/lower.rs`, `proxy/compiler/vp_core.rs`, `constants/proxy.rs`）
+- **公网 `IP-CIDR` 规则自动附加 `,no-resolve`**：`convert_matcher` 对所有 `RuleMatcher::IpCidr`（不再仅限私有网段）统一启用 `no_resolve = true`，防止 Telegram / 自定义 `IP-CIDR` 等公网 IP 规则在规则模式下抢在 `GEOSITE` / `MATCH,PROXY` 前触发本地 DNS 解析。
+- **VP-Core 规则模式默认启用 `respect-rules: true` + 境外 DoH `#PROXY`**：不再把 `dns.nameserver` 覆写回国内 DoH，保留 `geosite:geolocation-!cn` 并为境外 DoH（`dns.nameserver` 与 `geosite:geolocation-!cn`）固定 `#PROXY` 出站标记，即使规则表中含有 `IP-CIDR,1.1.1.1/32,DIRECT` 等直连规则，海外 DNS 仍经代理隧道解析。
+- **同步 VP-Core 兜底标签至 `v1.7.17`**：衔接上游 VP-Core `v1.7.17`（原生支持 `respect-rules`、`proxy-server-nameserver` 与 `#PROXY` 出站后缀，并优化 Debug 构建体积）。
+
+---
+
 # 🚀 VProxy v1.17.18 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.18** 正式发布！本版本为 **VP-Core 内核解锁 Hysteria v1（`hysteria`）协议原生支持**（涵盖 `udp` 与 `wechat-video` 伪装及 `faketcp` 平滑回退），并同步升级 **VP-Core v1.7.15 兜底版本标签**。
