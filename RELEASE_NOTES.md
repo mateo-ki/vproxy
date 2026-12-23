@@ -1,3 +1,14 @@
+# 🚀 VProxy v1.17.18 发布说明 / Release Notes
+
+🎉 **VProxy v1.17.18** 正式发布！本版本为 **VP-Core 内核解锁 Hysteria v1（`hysteria`）协议原生支持**（涵盖 `udp` 与 `wechat-video` 伪装及 `faketcp` 平滑回退），并同步升级 **VP-Core v1.7.15 兜底版本标签**。
+
+### ⚡ 协议支持与内核协同（`kernel/mod.rs`, `proxy/compiler/vp_core.rs`, `constants/proxy.rs`）
+- **VP-Core 接入 Hysteria v1（`udp` / `wechat-video`）**：将 `hysteria` / `hy` 纳入 `KernelKind::VpCore` 支持列表，不再无条件回退到 Mihomo；仅在节点明确使用 `protocol: faketcp` 时自动平滑回退至 Mihomo。
+- **编译器字段归一化加固（`VpCoreCompiler`）**：自动合并 `auth-str`/`auth_str`、`ports`/`mport`，剔除 Hysteria v1 中空字符串的 `auth`/`obfs`/`obfs-password`，并将 `wechat_video` 规范化为 `wechat-video` 供内核加载。
+- **同步 VP-Core 兜底标签至 `v1.7.15`**：衔接上游 VP-Core `v1.7.15`（修复混淆 Socket Waker 死锁与零速率握手拒绝、补齐 `wechat-video` 与端口跳跃出站，并新增 `Hysteria1Inbound` 服务端入站且完成与 Mihomo v1.19.35 的实测互验）。
+
+---
+
 # 🚀 VProxy v1.17.17 发布说明 / Release Notes
 
 🎉 **VProxy v1.17.17** 正式发布！本版本修复 Windows 11 桌面左上角出现隐藏辅助窗口小圆点泄漏的问题（Issue `#31`）。
