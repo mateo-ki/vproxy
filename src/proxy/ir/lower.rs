@@ -379,10 +379,7 @@ fn convert_matcher(matcher: &RuleMatcher) -> (IRMatcher, bool) {
         RuleMatcher::DomainKeyword(k) => (IRMatcher::DomainKeyword(k.clone()), false),
         RuleMatcher::GeoSite(s) => (IRMatcher::GeoSite(s.clone()), false),
         RuleMatcher::GeoIp(country) => (IRMatcher::GeoIp(country.clone()), true),
-        RuleMatcher::IpCidr(cidr) => {
-            let no_res = crate::hostutil::is_private_cidr(cidr);
-            (IRMatcher::IpCidr(cidr.clone()), no_res)
-        }
+        RuleMatcher::IpCidr(cidr) => (IRMatcher::IpCidr(cidr.clone()), true),
         RuleMatcher::DestinationPort(p) => {
             if let Some((start, end)) = p.split_once('-').or_else(|| p.split_once(':')) {
                 if let (Ok(s), Ok(e)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
@@ -505,8 +502,8 @@ pub fn parse_clash_rules_yaml_to_ir(rules_yaml: Option<&str>, source: RuleSource
                 IRAction::Proxy(Some(action_str.to_string()))
             };
 
-        let is_private_ip = matches!(matcher_type.as_str(), "IP-CIDR" | "IP-CIDR6")
-            && crate::hostutil::is_private_cidr(target);
+        let is_ip_rule = matches!(matcher_type.as_str(), "IP-CIDR" | "IP-CIDR6");
+        let is_private_ip = is_ip_rule && crate::hostutil::is_private_cidr(target);
         if is_private_ip {
             // 私有局域网、本机环路与保留 CIDR 永远强制直连
             action = IRAction::Direct;

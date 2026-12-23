@@ -533,24 +533,48 @@ impl BackendCompiler for VpCoreCompiler {
                 if plan.dns.ipv6 {
                     dns.insert("ipv6".into(), serde_json::json!(true));
                 }
-                // 清洗 nameserver-policy：VP-Core 不支持 DNS respect-rules，海外 DoH 会直连挂起 3 秒；
-                // 但不得向 nameserver 插入明文 UDP DNS（223.5.5.5/119.29.29.29），否则触发明文泄露，
-                // 仅保留加密 DoH 并由 default-nameserver 负责 DoH 域名引导。
+                // VP-Core 现已原生支持 DNS `respect-rules` 与 `#PROXY` detour：
+                // 为境外 DoH（`dns.nameserver` 及 `nameserver-policy["geosite:geolocation-!cn"]`）统一附加 `#PROXY`，
+                // 确保即使规则表中含有 `IP-CIDR,1.1.1.1/32,DIRECT` 等直连规则，海外 DNS 解析仍强制走代理隧道，杜绝 Rule 模式 DNS 泄露。
+                let pin_proxy_detour = |url: &str| -> String {
+                    let trimmed = url.trim();
+                    if trimmed.contains('#') {
+                        trimmed.to_string()
+                    } else {
+                        format!("{trimmed}#PROXY")
+                    }
+                };
+                let overseas_pinned: Vec<serde_json::Value> = plan
+                    .dns
+                    .overseas_nameservers
+                    .iter()
+                    .map(|u| serde_json::Value::String(pin_proxy_detour(u)))
+                    .collect();
                 if let Some(nsp) = dns
                     .get_mut("nameserver-policy")
                     .and_then(|p| p.as_object_mut())
                 {
-                    nsp.remove("geosite:geolocation-!cn");
+                    if let Some(geo_non_cn) = nsp.get_mut("geosite:geolocation-!cn") {
+                        if let Some(arr) = geo_non_cn.as_array_mut() {
+                            for item in arr.iter_mut() {
+                                if let Some(s) = item.as_str() {
+                                    *item = serde_json::Value::String(pin_proxy_detour(s));
+                                }
+                            }
+                        } else if let Some(s) = geo_non_cn.as_str() {
+                            *geo_non_cn = serde_json::Value::String(pin_proxy_detour(s));
+                        }
+                    }
                 }
-                // MihomoCompiler 在默认 CN DoH 下会把 dns.nameserver 替换为 overseas_nameservers（via PROXY），
-                // 若未被 YAML/Rhai 覆写改走别的上游，VP-Core 必须还原为 plan.dns.nameservers（加密 DoH），
-                // 避免 VP-Core 直连 1.1.1.1/8.8.8.8 超时挂起；不用子串匹配以免误判 nameserver-policy。
-                if !plan.dns.nameservers.is_empty()
+                if !overseas_pinned.is_empty()
                     && dns
                         .get("nameserver")
                         .is_some_and(|cur| *cur == serde_json::json!(plan.dns.overseas_nameservers))
                 {
-                    dns.insert("nameserver".into(), serde_json::json!(plan.dns.nameservers));
+                    dns.insert(
+                        "nameserver".into(),
+                        serde_json::Value::Array(overseas_pinned),
+                    );
                 }
             }
 
@@ -1044,8 +1068,9 @@ mod tests {
             "dns.nameserver 不得强塞明文 UDP DNS: {nameservers:?}"
         );
 
-        // 即使 YAML 覆写里带有 nameserver-policy，VP-Core 仍不得把 Mihomo 的海外 DoH 留在 dns.nameserver 里
-        let mut with_policy_override = options;
+        // 规则模式 + 默认 CN DoH 时，VP-Core 通过 respect-rules + #PROXY 把境外 DoH 走代理，避免本地 DNS 泄露；
+        // 即使 YAML 覆写里带有 nameserver-policy，也保留该境外 DoH#PROXY 路由
+        let mut with_policy_override = options.clone();
         with_policy_override.override_yaml = Some(
             "dns:\n  nameserver-policy:\n    \"+.example.cn\":\n      - https://223.5.5.5/dns-query\n"
                 .into(),
@@ -1057,8 +1082,37 @@ mod tests {
         };
         let parsed2: serde_yaml::Value = serde_yaml::from_str(&y2).expect("valid yaml");
         assert_eq!(
+            parsed2["dns"]["respect-rules"],
+            serde_yaml::Value::Bool(true)
+        );
+        assert_eq!(
             parsed2["dns"]["nameserver"][0].as_str(),
-            Some(crate::constants::network::DEFAULT_DNS_PRIMARY)
+            Some("https://1.1.1.1/dns-query#PROXY")
+        );
+
+        // 所有由 TrafficRule::IpCidr 降阶生成的公网 IP-CIDR 规则在 Rule 模式下也必须带 no-resolve，
+        // 避免任意海外域名在命中 MATCH,PROXY 前触发本地 DNS 查询。
+        let mut opts_with_public_cidr = options;
+        opts_with_public_cidr.rules.push(crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::IpCidr("149.154.165.136/32".into()),
+            action: crate::proxy::RuleAction::Proxy,
+        });
+        opts_with_public_cidr.rules.push(crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::IpCidr("1.1.1.1/32".into()),
+            action: crate::proxy::RuleAction::Direct,
+        });
+        let p3 = crate::proxy::ir::lower_options_to_ir(&opts_with_public_cidr, Some(&node));
+        let y3 = match VpCoreCompiler.compile(&p3).expect("compile success") {
+            CompiledArtifact::Yaml(y) => y,
+            _ => panic!("expected Yaml artifact"),
+        };
+        assert!(
+            y3.contains("IP-CIDR,149.154.165.136/32,PROXY,no-resolve"),
+            "公网 IP-CIDR 规则必须带 no-resolve:\n{y3}"
+        );
+        assert!(
+            y3.contains("IP-CIDR,1.1.1.1/32,DIRECT,no-resolve"),
+            "公网 DIRECT IP-CIDR 规则必须带 no-resolve:\n{y3}"
         );
     }
 

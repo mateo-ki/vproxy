@@ -2795,3 +2795,124 @@ fn bypass_list_populates_tun_exclude_and_custom_direct_rules() {
     assert!(vp_exclude.iter().any(|v| v == "192.168.0.0/16"));
     assert!(vp_exclude.iter().any(|v| v == "10.88.0.0/16"));
 }
+
+#[test]
+fn test_rule_mode_public_ip_cidr_and_vpcore_respect_rules_no_dns_leak() {
+    let node = Node {
+        id: "n-dns-leak".into(),
+        source_id: None,
+        protocol: "vless".into(),
+        name: "US-Node".into(),
+        server: "203.0.113.10".into(),
+        port: 443,
+        raw: String::new(),
+        config: json!({
+            "type": "vless",
+            "server": "203.0.113.10",
+            "port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "tls": true,
+            "network": "tcp"
+        }),
+        country: Some("US".into()),
+        latency_ms: None,
+        latency_ok: None,
+        download_kbps: None,
+        latency_kernel: None,
+        latency_test_kind: None,
+        latency_tested_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    let mut rules = vec![
+        TrafficRule {
+            matcher: RuleMatcher::IpCidr("149.154.165.136/32".into()),
+            action: RuleAction::Proxy,
+        },
+        TrafficRule {
+            matcher: RuleMatcher::IpCidr("1.1.1.1/32".into()),
+            action: RuleAction::Direct,
+        },
+    ];
+    rules.extend(social_telegram_rules());
+    rules.extend(recommended_traffic_rules());
+
+    let opts = MihomoConfigOptions {
+        mode: ProxyMode::Tun,
+        routing_mode: RoutingMode::Rule,
+        rules,
+        ..MihomoConfigOptions::default()
+    };
+
+    let plan = lower_options_to_ir(&opts, Some(&node));
+
+    // 1. Mihomo 与 VP-Core 编译产出的所有公网 IP-CIDR 规则均必须携带 `,no-resolve`，
+    // 防止 Rule 模式下任何未知域名在到达 MATCH,PROXY 前触发本地 DNS 查询。
+    let mihomo_json = MihomoCompiler::new()
+        .compile(&plan)
+        .expect("mihomo compile")
+        .as_json_value()
+        .expect("mihomo json");
+    let m_rules = mihomo_json["rules"].as_array().expect("mihomo rules");
+    for expected in [
+        "IP-CIDR,149.154.165.136/32,PROXY,no-resolve",
+        "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve",
+        "IP-CIDR,91.108.4.0/22,PROXY,no-resolve",
+        "IP-CIDR,149.154.160.0/20,PROXY,no-resolve",
+    ] {
+        assert!(
+            m_rules.iter().any(|r| r == expected),
+            "Mihomo 缺少带 no-resolve 的 IP 规则 {expected}: {m_rules:?}"
+        );
+    }
+
+    let vp_json = crate::proxy::compiler::VpCoreCompiler::new()
+        .compile(&plan)
+        .expect("vpcore compile")
+        .as_json_value()
+        .expect("vpcore json");
+    let v_rules = vp_json["rules"].as_array().expect("vpcore rules");
+    for expected in [
+        "IP-CIDR,149.154.165.136/32,PROXY,no-resolve",
+        "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve",
+        "IP-CIDR,91.108.4.0/22,PROXY,no-resolve",
+        "IP-CIDR,149.154.160.0/20,PROXY,no-resolve",
+    ] {
+        assert!(
+            v_rules.iter().any(|r| r == expected),
+            "VP-Core 缺少带 no-resolve 的 IP 规则 {expected}: {v_rules:?}"
+        );
+    }
+
+    // 2. VP-Core Rule 模式保留 respect-rules: true 且境外 DoH 绑定 #PROXY（不被 1.1.1.1/32,DIRECT 拉回直连）
+    assert_eq!(vp_json["dns"]["respect-rules"], true);
+    assert_eq!(
+        vp_json["dns"]["nameserver"][0],
+        "https://1.1.1.1/dns-query#PROXY"
+    );
+    assert_eq!(
+        vp_json["dns"]["nameserver-policy"]["geosite:geolocation-!cn"][0],
+        "https://1.1.1.1/dns-query#PROXY"
+    );
+    assert_eq!(
+        vp_json["dns"]["nameserver-policy"]["geosite:cn"][0],
+        "https://223.5.5.5/dns-query"
+    );
+
+    // 3. Direct 模式下 VP-Core 仍保留用户本地加密 DoH（不走 #PROXY）
+    let direct_plan = lower_options_to_ir(
+        &MihomoConfigOptions {
+            mode: ProxyMode::Tun,
+            routing_mode: RoutingMode::Direct,
+            ..MihomoConfigOptions::default()
+        },
+        Some(&node),
+    );
+    let vp_direct = crate::proxy::compiler::VpCoreCompiler::new()
+        .compile(&direct_plan)
+        .expect("vpcore direct compile")
+        .as_json_value()
+        .expect("vpcore direct json");
+    assert_eq!(vp_direct["dns"]["nameserver"][0], DEFAULT_DNS_PRIMARY);
+}
