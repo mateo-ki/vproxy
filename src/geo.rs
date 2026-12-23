@@ -920,6 +920,9 @@ pub fn dat_has_category(path: &Path, code: &str) -> bool {
     let Ok(data) = std::fs::read(path) else {
         return true;
     };
+    if data.is_empty() {
+        return true;
+    }
     let code = code.as_bytes();
     let mut pos = 0usize;
     while pos < data.len() {
@@ -963,51 +966,65 @@ pub fn dat_has_category(path: &Path, code: &str) -> bool {
 
 /// 查找本地存在的 geo 数据文件路径（支持大小写兼容与各内核目录查找）
 pub fn find_geo_dat_file(name: &str) -> Option<PathBuf> {
-    let candidate_dirs = [
+    let dirs = geo_candidate_dirs();
+    find_geo_dat_file_in(&dirs, name, 0)
+}
+
+fn geo_candidate_dirs() -> [PathBuf; 6] {
+    [
         mihomo_dir(),
         crate::kernel::managed_kernel_root().join("vpcore"),
         crate::kernel::managed_kernel_root().join("vp_core"),
         crate::kernel::managed_kernel_root().join("meow"),
         crate::kernel::managed_kernel_root().join("xray"),
         crate::data_root().join("kernels").join("mihomo"),
-    ];
+    ]
+}
+
+fn find_geo_dat_file_in(candidate_dirs: &[PathBuf], name: &str, min_bytes: u64) -> Option<PathBuf> {
+    let cap_name = if name.eq_ignore_ascii_case("geosite.dat") {
+        "GeoSite.dat"
+    } else if name.eq_ignore_ascii_case("geoip.dat") {
+        "GeoIP.dat"
+    } else {
+        name
+    };
     for dir in candidate_dirs {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
-        }
-        let cap_name = if name.eq_ignore_ascii_case("geosite.dat") {
-            "GeoSite.dat"
-        } else if name.eq_ignore_ascii_case("geoip.dat") {
-            "GeoIP.dat"
-        } else {
-            name
-        };
-        let p_cap = dir.join(cap_name);
-        if p_cap.exists() {
-            return Some(p_cap);
+        for file_name in [name, cap_name] {
+            let p = dir.join(file_name);
+            if p.exists()
+                && (min_bytes == 0
+                    || std::fs::metadata(&p)
+                        .map(|m| m.len() >= min_bytes)
+                        .unwrap_or(false))
+            {
+                return Some(p);
+            }
         }
     }
     None
 }
 
-/// 检查 geosite.dat 中是否包含该类别；若本地暂无该库文件则默认放行（true），交由内核处理
+/// 检查 geosite.dat 中是否包含该类别；若本地暂无完整该库文件（< MIN_GEOSITE_BYTES）则默认放行（true），交由内核处理
 pub fn has_geosite_category(code: &str) -> bool {
     let normalized = normalize_geo_code(code);
-    if let Some(p) = find_geo_dat_file("geosite.dat") {
+    let dirs = geo_candidate_dirs();
+    if let Some(p) = find_geo_dat_file_in(&dirs, "geosite.dat", MIN_GEOSITE_BYTES) {
         dat_has_category(&p, normalized)
     } else {
         true
     }
 }
 
-/// 检查 geoip.dat 中是否包含该国家码/类别（2字母ISO代码及常规国家码直接放行，自定义分类如 telegram/private 做 dat 检索）
+/// 检查 geoip.dat 中是否包含该国家码/类别（2字母ISO代码及常规国家码直接放行，自定义分类如 telegram/private 做 dat 检索；
+/// 若本地暂无完整 geoip.dat 则默认放行 true）
 pub fn has_geoip_category(code: &str) -> bool {
     let normalized = normalize_geo_code(code);
     if normalized.len() == 2 && normalized.chars().all(|c| c.is_ascii_alphabetic()) {
         return true;
     }
-    if let Some(p) = find_geo_dat_file("geoip.dat") {
+    let dirs = geo_candidate_dirs();
+    if let Some(p) = find_geo_dat_file_in(&dirs, "geoip.dat", MIN_GEOIP_BYTES) {
         dat_has_category(&p, normalized)
     } else {
         true
@@ -1059,6 +1076,36 @@ mod tests {
         let corrupt = dir.join("corrupt.dat");
         std::fs::write(&corrupt, [0x08, 0x01, 0x02]).unwrap();
         assert!(dat_has_category(&corrupt, "cn"));
+        let empty = dir.join("empty.dat");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(dat_has_category(&empty, "cn"));
+
+        // 半截 / 过小的 geosite.dat（< MIN_GEOSITE_BYTES）不得被采信去剔除 GEOSITE 规则，
+        // 应跳过并继续查找后续完整库或回退默认放行。
+        let dir_truncated = dir.join("truncated");
+        let dir_full = dir.join("full");
+        std::fs::create_dir_all(&dir_truncated).unwrap();
+        std::fs::create_dir_all(&dir_full).unwrap();
+        std::fs::write(dir_truncated.join("geosite.dat"), vec![0x0a; 130_209]).unwrap();
+        assert!(find_geo_dat_file_in(
+            std::slice::from_ref(&dir_truncated),
+            "geosite.dat",
+            MIN_GEOSITE_BYTES
+        )
+        .is_none());
+        std::fs::write(
+            dir_full.join("geosite.dat"),
+            vec![0x0a; MIN_GEOSITE_BYTES as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            find_geo_dat_file_in(
+                &[dir_truncated.clone(), dir_full.clone()],
+                "geosite.dat",
+                MIN_GEOSITE_BYTES
+            ),
+            Some(dir_full.join("geosite.dat"))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
