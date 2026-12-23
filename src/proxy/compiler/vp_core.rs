@@ -334,6 +334,93 @@ fn parse_dsl_rule_line(line: &str) -> Option<(String, String)> {
     Some((cond, target))
 }
 
+fn is_ipv6_only_proxy(po: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let kind_low = po
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_tunnel = matches!(kind_low.as_str(), "wireguard" | "masque");
+    let ipv6_policy = po
+        .get("ip-version")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            low == "ipv6-only" || (is_tunnel && low == "ipv6")
+        });
+    if ipv6_policy {
+        return true;
+    }
+    let has_v6 = po
+        .get("ipv6")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_v4 = po
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    is_tunnel && has_v6 && !has_v4
+}
+
+/// 纯 IPv6 代理隧道无法拨号 IPv4 字面量（`1.1.1.1` / `8.8.8.8` / `8.8.4.4`）：
+/// - 若所有节点均仅支持 IPv6，将 `#PROXY` 境外 DoH 直接替换为对应 IPv6 字面量（保留原 `#<DETOUR>`，不篡改 `#DIRECT`）；
+/// - 若为双栈/IPv4 节点与纯 IPv6 节点共存的混合节点池，则在保留原有条目的同时追加 IPv6 `#PROXY` DoH，
+///   确保切换或测速任一路径都有可用的并发 DoH 上游。
+fn adapt_proxy_dns_list_for_ipv6(
+    items: &[serde_json::Value],
+    all_ipv6_only: bool,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<serde_json::Value>, s: String| {
+        let val = serde_json::Value::String(s);
+        if !list.contains(&val) {
+            list.push(val);
+        }
+    };
+    let cf_v6 = "https://[2606:4700:4700::1111]/dns-query#PROXY";
+    let gg_v6 = "https://[2001:4860:4860::8888]/dns-query#PROXY";
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        if all_ipv6_only {
+            let (base, detour) = raw
+                .split_once('#')
+                .map(|(b, d)| (b.trim(), Some(d.trim())))
+                .unwrap_or((raw.trim(), None));
+            if let Some(d) = detour {
+                if !d.is_empty() && !d.eq_ignore_ascii_case("PROXY") {
+                    push_unique(&mut out, raw.to_string());
+                    continue;
+                }
+            }
+            let suffix = detour.filter(|d| !d.is_empty()).unwrap_or("PROXY");
+            let mapped = if base.contains("1.1.1.1") || base.contains("1.0.0.1") {
+                format!("https://[2606:4700:4700::1111]/dns-query#{suffix}")
+            } else if base.contains("8.8.8.8")
+                || base.contains("8.8.4.4")
+                || base.contains("dns.google")
+            {
+                format!("https://[2001:4860:4860::8888]/dns-query#{suffix}")
+            } else {
+                raw.to_string()
+            };
+            push_unique(&mut out, mapped);
+        } else {
+            push_unique(&mut out, raw.to_string());
+        }
+    }
+    let has_v6_literal = out
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|s| s.contains("://["));
+    if !all_ipv6_only || !has_v6_literal {
+        push_unique(&mut out, cf_v6.to_string());
+        push_unique(&mut out, gg_v6.to_string());
+    }
+    out
+}
+
 impl BackendCompiler for VpCoreCompiler {
     fn kernel(&self) -> KernelKind {
         KernelKind::VpCore
@@ -427,8 +514,24 @@ impl BackendCompiler for VpCoreCompiler {
             obj.remove("geosite-url");
             obj.remove("geoip-url");
 
-            // 保持 IPv6 双栈同步
-            if plan.dns.ipv6 {
+            let (any_proxy_ipv6_only, all_proxies_ipv6_only) = obj
+                .get("proxies")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    let any = arr
+                        .iter()
+                        .any(|p| p.as_object().is_some_and(is_ipv6_only_proxy));
+                    let all = !arr.is_empty()
+                        && arr
+                            .iter()
+                            .all(|p| p.as_object().is_some_and(is_ipv6_only_proxy));
+                    (any, all)
+                })
+                .unwrap_or((false, false));
+            let effective_ipv6 = plan.dns.ipv6 || any_proxy_ipv6_only;
+
+            // 保持 IPv6 双栈同步（选中纯 IPv6 出站时自动补开）
+            if effective_ipv6 {
                 obj.insert("ipv6".into(), serde_json::json!(true));
             }
 
@@ -436,7 +539,7 @@ impl BackendCompiler for VpCoreCompiler {
             if plan.inbounds.mode.has_tun() {
                 // Issue #13: 针对 TUN 模式，IPv6 双栈开启时 MTU 钳制至 1280 防止二层封装突破物理 MTU (1500/1492)；
                 // IPv4 设为业界标准安全尺寸 1400 (Sing-box/WireGuard 推荐)，确保 TCP MSS 正确协商，避免 10040 报错。
-                let tun_mtu = if plan.dns.ipv6 { 1280 } else { 1400 };
+                let tun_mtu = if effective_ipv6 { 1280 } else { 1400 };
                 let exclude_cidrs = crate::proxy::bypass_cidrs(&plan.inbounds.bypass_list);
                 let mut tun_cfg = serde_json::json!({
                     "enable": true,
@@ -457,7 +560,7 @@ impl BackendCompiler for VpCoreCompiler {
                         );
                     }
                 }
-                if plan.dns.ipv6 {
+                if effective_ipv6 {
                     if let Some(t_obj) = tun_cfg.as_object_mut() {
                         t_obj.insert("ipv6".into(), serde_json::json!(true));
                         t_obj.insert("address6".into(), serde_json::json!("fdfe:dcba:9876::1/64"));
@@ -526,11 +629,11 @@ impl BackendCompiler for VpCoreCompiler {
                 if plan.inbounds.mode.has_tun() {
                     dns.insert("enhanced-mode".into(), serde_json::json!("fake-ip"));
                     dns.insert("fake-ip-range".into(), serde_json::json!("198.18.0.0/16"));
-                    if plan.dns.ipv6 {
+                    if effective_ipv6 {
                         dns.insert("fake-ip-range6".into(), serde_json::json!("fc00::/18"));
                     }
                 }
-                if plan.dns.ipv6 {
+                if effective_ipv6 {
                     dns.insert("ipv6".into(), serde_json::json!(true));
                 }
                 // VP-Core 现已原生支持 DNS `respect-rules` 与 `#PROXY` detour：
@@ -550,6 +653,11 @@ impl BackendCompiler for VpCoreCompiler {
                     .iter()
                     .map(|u| serde_json::Value::String(pin_proxy_detour(u)))
                     .collect();
+                let mut final_overseas = overseas_pinned.clone();
+                if any_proxy_ipv6_only {
+                    final_overseas =
+                        adapt_proxy_dns_list_for_ipv6(&final_overseas, all_proxies_ipv6_only);
+                }
                 if let Some(nsp) = dns
                     .get_mut("nameserver-policy")
                     .and_then(|p| p.as_object_mut())
@@ -561,20 +669,37 @@ impl BackendCompiler for VpCoreCompiler {
                                     *item = serde_json::Value::String(pin_proxy_detour(s));
                                 }
                             }
+                            if any_proxy_ipv6_only {
+                                *arr = adapt_proxy_dns_list_for_ipv6(arr, all_proxies_ipv6_only);
+                            }
                         } else if let Some(s) = geo_non_cn.as_str() {
-                            *geo_non_cn = serde_json::Value::String(pin_proxy_detour(s));
+                            let pinned = serde_json::Value::String(pin_proxy_detour(s));
+                            if any_proxy_ipv6_only {
+                                *geo_non_cn = serde_json::Value::Array(
+                                    adapt_proxy_dns_list_for_ipv6(&[pinned], all_proxies_ipv6_only),
+                                );
+                            } else {
+                                *geo_non_cn = pinned;
+                            }
                         }
                     }
                 }
-                if !overseas_pinned.is_empty()
+                if !final_overseas.is_empty()
                     && dns
                         .get("nameserver")
                         .is_some_and(|cur| *cur == serde_json::json!(plan.dns.overseas_nameservers))
                 {
                     dns.insert(
                         "nameserver".into(),
-                        serde_json::Value::Array(overseas_pinned),
+                        serde_json::Value::Array(final_overseas),
                     );
+                } else if any_proxy_ipv6_only
+                    && plan.routing_mode != crate::proxy::types::RoutingMode::Direct
+                    && !matches!(plan.default_action, crate::proxy::ir::IRAction::Direct)
+                {
+                    if let Some(cur) = dns.get_mut("nameserver").and_then(|v| v.as_array_mut()) {
+                        *cur = adapt_proxy_dns_list_for_ipv6(cur, all_proxies_ipv6_only);
+                    }
                 }
             }
 
@@ -1753,6 +1878,21 @@ rules:
             obj["mtu"], 1280,
             "含 ipv6/ip-version=ipv6 的 wireguard MTU 应钳制到 1280"
         );
+        assert_eq!(val["ipv6"], json!(true));
+        assert_eq!(val["dns"]["ipv6"], json!(true));
+        let dns_ns = val["dns"]["nameserver"].as_array().unwrap();
+        assert!(
+            dns_ns
+                .iter()
+                .any(|v| v.as_str() == Some("https://[2606:4700:4700::1111]/dns-query#PROXY")),
+            "纯 IPv6 节点应将 1.1.1.1#PROXY 映射为 IPv6 DoH: {dns_ns:?}"
+        );
+        assert!(
+            !dns_ns
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("1.1.1.1")),
+            "纯 IPv6 节点不应保留不可达的 IPv4 字面量 DoH: {dns_ns:?}"
+        );
     }
 
     #[test]
@@ -2055,5 +2195,156 @@ rules:
         assert!(dsl.contains("X-Custom-Header: \"1\""), "{dsl}");
         assert!(dsl.contains("\"X Custom\": \"2\""), "{dsl}");
         assert!(dsl.contains("noGRPCHeader: true"), "{dsl}");
+    }
+
+    #[test]
+    fn vpcore_mixed_pool_with_ipv6_wireguard_appends_ipv6_doh() {
+        let ss_node = test_node(
+            "ss",
+            json!({
+                "type": "ss",
+                "server": "1.2.3.4",
+                "port": 8388,
+                "cipher": "aes-128-gcm",
+                "password": "secret",
+            }),
+        );
+        let options = MihomoConfigOptions {
+            mixed_port: 7890,
+            controller_port: 9090,
+            url_test: true,
+            url_test_nodes: vec![
+                json!({
+                    "name": "v4-node",
+                    "type": "ss",
+                    "server": "1.2.3.4",
+                    "port": 8388,
+                    "cipher": "aes-128-gcm",
+                    "password": "secret",
+                }),
+                json!({
+                    "name": "v6-wg",
+                    "type": "wireguard",
+                    "server": "148.59.165.6",
+                    "port": 20470,
+                    "ipv6": "2a11:6c7:f09:1e9::2/64",
+                    "private-key": "priv=",
+                    "public-key": "pub=",
+                    "ip-version": "ipv6",
+                    "udp": true,
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&ss_node));
+        plan.dns.ipv6 = false;
+        plan.dns.overseas_nameservers = vec![
+            "https://1.1.1.1/dns-query".into(),
+            "https://8.8.8.8/dns-query".into(),
+        ];
+        let artifact = VpCoreCompiler.compile(&plan).expect("compile mixed pool");
+        let parsed = artifact.as_json_value().expect("valid json");
+        assert_eq!(parsed["ipv6"], true);
+        assert_eq!(parsed["dns"]["ipv6"], true);
+        let ns: Vec<String> = parsed["dns"]["nameserver"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(ns.iter().any(|s| s == "https://1.1.1.1/dns-query#PROXY"));
+        assert!(ns
+            .iter()
+            .any(|s| s == "https://[2606:4700:4700::1111]/dns-query#PROXY"));
+        assert!(ns
+            .iter()
+            .any(|s| s == "https://[2001:4860:4860::8888]/dns-query#PROXY"));
+    }
+
+    #[test]
+    fn vpcore_pure_ipv6_wireguard_maps_dns_google_to_ipv6_doh() {
+        let wg_node = test_node(
+            "wireguard",
+            json!({
+                "type": "wireguard",
+                "server": "148.59.165.6",
+                "port": 20470,
+                "ipv6": "2a11:6c7:f09:1e9::2/64",
+                "private-key": "priv=",
+                "public-key": "pub=",
+                "ip-version": "ipv6",
+                "udp": true,
+            }),
+        );
+        let options = MihomoConfigOptions {
+            mixed_port: 7890,
+            controller_port: 9090,
+            ..Default::default()
+        };
+        let mut plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&wg_node));
+        plan.dns.ipv6 = false;
+        let artifact = VpCoreCompiler.compile(&plan).expect("compile ipv6 wg");
+        let parsed = artifact.as_json_value().expect("valid json");
+        let policy = parsed["dns"]["nameserver-policy"]["geosite:geolocation-!cn"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(
+            !policy.iter().any(|s| s.contains("dns.google")),
+            "{policy:?}"
+        );
+        assert!(policy
+            .iter()
+            .any(|s| s == "https://[2606:4700:4700::1111]/dns-query#PROXY"));
+        assert!(policy
+            .iter()
+            .any(|s| s == "https://[2001:4860:4860::8888]/dns-query#PROXY"));
+    }
+
+    #[test]
+    fn vpcore_direct_mode_does_not_inject_proxy_ipv6_doh_and_preserves_direct_detour() {
+        let adapted = adapt_proxy_dns_list_for_ipv6(
+            &[
+                serde_json::json!("https://1.1.1.1/dns-query#DIRECT"),
+                serde_json::json!("https://9.9.9.9/dns-query#PROXY"),
+            ],
+            true,
+        );
+        let strs: Vec<&str> = adapted.iter().filter_map(|v| v.as_str()).collect();
+        assert!(strs.contains(&"https://1.1.1.1/dns-query#DIRECT"));
+        assert!(strs.contains(&"https://[2606:4700:4700::1111]/dns-query#PROXY"));
+
+        let wg_node = test_node(
+            "wireguard",
+            json!({
+                "type": "wireguard",
+                "server": "148.59.165.6",
+                "port": 20470,
+                "ipv6": "2a11:6c7:f09:1e9::2/64",
+                "private-key": "priv=",
+                "public-key": "pub=",
+                "ip-version": "ipv6",
+                "udp": true,
+            }),
+        );
+        let mut options = MihomoConfigOptions {
+            mixed_port: 7890,
+            controller_port: 9090,
+            ..Default::default()
+        };
+        options.routing_mode = crate::proxy::types::RoutingMode::Direct;
+        let mut plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&wg_node));
+        plan.dns.ipv6 = false;
+        let artifact = VpCoreCompiler.compile(&plan).expect("compile direct wg");
+        let parsed = artifact.as_json_value().expect("valid json");
+        let ns: Vec<&str> = parsed["dns"]["nameserver"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(ns.iter().all(|s| !s.contains("#PROXY")), "{ns:?}");
     }
 }

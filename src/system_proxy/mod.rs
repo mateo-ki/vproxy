@@ -2147,6 +2147,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "会改动宿主机真实 WinINet ProxyEnable 并广播变更，避免常规 cargo test 惊扰本机网络"]
     fn test_direct_disable_wininet_proxy_atomic_executes_safely() {
         // 保存执行前的值，测完立刻还原现场，绝不污染宿主机的真实系统代理！
         let previous = query_reg_value("ProxyEnable").and_then(|v| parse_dword(&v));

@@ -420,7 +420,7 @@ mod tests {
 
     /// 大规模回归：多节点 + 多线程 runtime 走完整 test_all_sources 链路，
     /// 必须在有限时间内完成（曾因 worker 池 sender 未释放而永久挂起）。
-    /// 节点用 TEST-NET 地址：TCP 必连失败但立即返回，不碰真实网络。
+    /// 节点用本地回环地址：避免向外网发大量 SYN 探测包影响宿主机网络。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_all_sources_completes_on_many_nodes() {
         let path = std::env::temp_dir().join(format!("vproxy-scale-{}.db", uuid::Uuid::new_v4()));
@@ -432,7 +432,7 @@ mod tests {
                 source_id: Some(format!("src-{}", i % 5)),
                 protocol: "ss".into(),
                 name: format!("node-{i}"),
-                server: format!("192.0.2.{}", (i % 254) + 1),
+                server: "127.0.0.1".into(),
                 port: (1000 + i % 60000) as u16,
                 raw: format!("ss://scale-{i}"),
                 config: serde_json::json!({"password": format!("pw-{i}"), "cipher": "aes-256-gcm"}),

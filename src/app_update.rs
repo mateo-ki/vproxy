@@ -102,8 +102,8 @@ pub struct AppAsset {
     pub sha256: Option<String>,
 }
 
-/// 更新通道。稳定通道只问 `/releases/latest`（GitHub 保证它不含 draft、也不含 prerelease）；
-/// 预发通道问 `/releases` 列表里第一条非 draft 的 —— 那通常就是刚打上去的 beta。
+/// 更新通道。稳定通道与预发通道均通过 `/releases?per_page=30`（及 Atom 回退）按 semver 择高：
+/// 稳定通道跳过 draft 与 prerelease；预发通道跳过 draft。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateChannel {
     Stable,
@@ -597,23 +597,43 @@ fn client_for(proxy: Option<&str>, connect_secs: u64, total_secs: u64) -> Result
     builder.build().context("构建下载客户端失败")
 }
 
+fn pick_latest_for_channel<T>(
+    items: impl IntoIterator<Item = T>,
+    channel: UpdateChannel,
+    is_draft: impl Fn(&T) -> bool,
+    is_prerelease: impl Fn(&T) -> bool,
+    tag_of: impl Fn(&T) -> &str,
+) -> Option<T> {
+    let mut best: Option<T> = None;
+    for item in items {
+        if is_draft(&item) {
+            continue;
+        }
+        if matches!(channel, UpdateChannel::Stable) && is_prerelease(&item) {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(current_best) => version_is_newer(tag_of(&item), tag_of(current_best)),
+        };
+        if replace {
+            best = Some(item);
+        }
+    }
+    best
+}
+
 /// 查最新 Release。`current` 传本机版本（默认取 `current_version()`，测试里传假值）。
 ///
-/// 稳定通道问 `/releases/latest`（GitHub 保证它跳过 draft 和 prerelease）；预发通道问
-/// `/releases` 列表并取第一条非 draft 的。两条通道任一时刻都只有一条连接在跑。
+/// 两条通道统一拉取最近 30 条 Release（一次连接），按语义化版本择优：
+/// - 稳定通道仅纳入非草稿、非预发版本，避免被上游 `/releases/latest` 指针滞后卡死；
+/// - 预发通道纳入所有非草稿版本（包含 alpha/beta/rc）。
 pub async fn check(
     app_proxy: Option<&str>,
     current: &str,
     channel: UpdateChannel,
 ) -> Result<AppReleaseInfo> {
-    let url = match channel {
-        UpdateChannel::Stable => {
-            format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
-        }
-        UpdateChannel::Insider => {
-            format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=15")
-        }
-    };
+    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
     let mut failures = Vec::new();
     for transport in transports(app_proxy)? {
         let mut request = transport
@@ -644,18 +664,19 @@ pub async fn check(
             ));
             continue;
         }
-        let picked: Result<Option<ReleaseJson>> = match channel {
-            UpdateChannel::Stable => response
-                .json::<ReleaseJson>()
-                .await
-                .map(Some)
-                .map_err(|error| anyhow::anyhow!(error)),
-            UpdateChannel::Insider => response
-                .json::<Vec<ReleaseJson>>()
-                .await
-                .map(|list| list.into_iter().find(|release| !release.draft))
-                .map_err(|error| anyhow::anyhow!(error)),
-        };
+        let picked: Result<Option<ReleaseJson>> = response
+            .json::<Vec<ReleaseJson>>()
+            .await
+            .map(|list| {
+                pick_latest_for_channel(
+                    list,
+                    channel,
+                    |release| release.draft,
+                    |release| release.prerelease,
+                    |release| &release.tag_name,
+                )
+            })
+            .map_err(|error| anyhow::anyhow!(error));
         match picked {
             Ok(Some(release)) => return Ok(summarize(release, current, channel)),
             Ok(None) => failures.push(format!("{}: 这个通道里还没有已发布的版本", transport.label)),
@@ -665,10 +686,13 @@ pub async fn check(
 
     // 若 GitHub API（未认证 60 次/小时）遭遇限流或网络阻断，透明回退至 releases.atom 备用源
     if let Ok(atom_items) = fetch_releases_from_atom(app_proxy, current).await {
-        let picked = match channel {
-            UpdateChannel::Stable => atom_items.into_iter().find(|r| !r.prerelease),
-            UpdateChannel::Insider => atom_items.into_iter().next(),
-        };
+        let picked = pick_latest_for_channel(
+            atom_items,
+            channel,
+            |_| false,
+            |item| item.prerelease,
+            |item| &item.tag,
+        );
         if let Some(item) = picked {
             crate::startup_log(&format!(
                 "[更新] GitHub API 请求受阻，已通过 Atom 备用源获取到版本 {}",
@@ -2127,5 +2151,40 @@ ID-LIKE=\"debian\"
         let err = launch_installer(&pkg).unwrap_err();
         assert!(err.to_string().contains("篡改"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stable_channel_picks_highest_non_draft_non_prerelease_semver() {
+        let mut draft = release("v1.18.0", vec![]);
+        draft.draft = true;
+        let mut beta = release("v1.17.21-beta.1", vec![]);
+        beta.prerelease = true;
+        let newer = release("v1.17.20", vec![]);
+        let older_hotfix = release("v1.17.8", vec![]);
+
+        let stable_picked = pick_latest_for_channel(
+            vec![
+                draft.clone(),
+                older_hotfix.clone(),
+                beta.clone(),
+                newer.clone(),
+            ],
+            UpdateChannel::Stable,
+            |r| r.draft,
+            |r| r.prerelease,
+            |r| &r.tag_name,
+        )
+        .unwrap();
+        assert_eq!(stable_picked.tag_name, "v1.17.20");
+
+        let insider_picked = pick_latest_for_channel(
+            vec![draft, older_hotfix, newer, beta],
+            UpdateChannel::Insider,
+            |r| r.draft,
+            |r| r.prerelease,
+            |r| &r.tag_name,
+        )
+        .unwrap();
+        assert_eq!(insider_picked.tag_name, "v1.17.21-beta.1");
     }
 }

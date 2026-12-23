@@ -311,6 +311,54 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn effective_vpcore_probe_timeout(
+    timeout: Duration,
+    prepared: &[PreparedProxy],
+    has_chain: bool,
+) -> Duration {
+    let has_cold_tunnel = has_chain
+        || prepared.iter().any(|p| {
+            p.config
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(is_cold_start_udp_protocol)
+        });
+    if has_cold_tunnel {
+        timeout.max(Duration::from_millis(5_000))
+    } else {
+        timeout
+    }
+}
+
+/// 为 `vpcore test` 构造独立测速配置：
+/// 必须显式启用 `dns.enable` + `dns.ipv6` 并提供可达上游 DNS，否则在纯 IPv4 本机网络上
+/// 测速纯 IPv6 隧道（如 Route64 WireGuard）时，系统 DNS 不返回 AAAA 记录导致地址解析为空并秒失败。
+fn build_vpcore_probe_config(prepared: &[PreparedProxy], chain_entry: Option<&Value>) -> Value {
+    let member_names: Vec<String> = prepared.iter().map(|p| p.name.clone()).collect();
+    let mut proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
+    if let Some(entry_cfg) = chain_entry {
+        proxies_val.push(entry_cfg.clone());
+    }
+    json!({
+        "mixed-port": 0,
+        "mode": "rule",
+        "ipv6": true,
+        "dns": {
+            "enable": true,
+            "ipv6": true,
+            "nameserver": ["223.5.5.5", "119.29.29.29"],
+            "fallback": ["1.1.1.1", "8.8.8.8"],
+        },
+        "proxies": proxies_val,
+        "proxy-groups": [{
+            "name": "PROBE_ALL",
+            "type": "select",
+            "proxies": member_names,
+        }],
+        "rules": ["MATCH,PROBE_ALL"],
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_nodes_with_vpcore_path(
     nodes: Vec<Node>,
@@ -354,41 +402,29 @@ async fn verify_nodes_with_vpcore_path(
         return Ok(results.into_iter().flatten().collect());
     }
 
-    let chain_entry_cfg = if let Some(entry) = chain_entry {
+    let mut chain_entry_cfg = if let Some(entry) = chain_entry {
         prepare_chain_entry_and_wire(entry, &mut prepared)?
     } else {
         None
     };
+    if let Some(ref mut entry_cfg) = chain_entry_cfg {
+        if let Some(po) = entry_cfg.as_object_mut() {
+            crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
+        }
+    }
 
     let work_dir = std::env::temp_dir().join(format!("vproxy-vpcore-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&work_dir).await?;
     let _dir_guard = TempDirGuard(work_dir.clone());
 
-    let member_names: Vec<String> = prepared.iter().map(|p| p.name.clone()).collect();
-    let mut proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
-    if let Some(mut entry_cfg) = chain_entry_cfg {
-        if let Some(po) = entry_cfg.as_object_mut() {
-            crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
-        }
-        proxies_val.push(entry_cfg);
-    }
-    let group = json!({
-        "name": "PROBE_ALL",
-        "type": "select",
-        "proxies": member_names,
-    });
-    let config = json!({
-        "mixed-port": 0,
-        "mode": "rule",
-        "proxies": proxies_val,
-        "proxy-groups": [group],
-        "rules": ["MATCH,PROBE_ALL"],
-    });
+    let effective_timeout =
+        effective_vpcore_probe_timeout(timeout, &prepared, chain_entry_cfg.is_some());
+    let config = build_vpcore_probe_config(&prepared, chain_entry_cfg.as_ref());
 
     let config_path = work_dir.join("config.yaml");
     tokio::fs::write(&config_path, serde_yaml::to_string(&config)?).await?;
 
-    let timeout_ms = (timeout.as_millis() as u64).max(500);
+    let timeout_ms = (effective_timeout.as_millis() as u64).max(500);
     let mut command = Command::new(vpcore);
     command
         .env_remove("HTTP_PROXY")
@@ -415,7 +451,9 @@ async fn verify_nodes_with_vpcore_path(
         command.creation_flags(0x0800_0000);
     }
 
-    let batch_budget = timeout.saturating_mul(6).max(Duration::from_secs(60));
+    let batch_budget = effective_timeout
+        .saturating_mul(6)
+        .max(Duration::from_secs(60));
     let output = tokio::time::timeout(batch_budget, command.output())
         .await
         .map_err(|_| {
@@ -2130,5 +2168,55 @@ mod tests {
         assert_eq!(proxies[2]["name"].as_str(), Some(CHAIN_ENTRY_PROXY_NAME));
         let group_proxies = built["proxy-groups"][0]["proxies"].as_array().unwrap();
         assert_eq!(group_proxies.len(), 2);
+    }
+
+    #[test]
+    fn vpcore_probe_config_enables_ipv6_dns_and_cold_udp_timeout_floor() {
+        let tcp = PreparedProxy {
+            index: 0,
+            id: "ss-1".into(),
+            name: "ss-1".into(),
+            config: json!({"name": "ss-1", "type": "ss", "server": "1.1.1.1", "port": 8388}),
+        };
+        let wg = PreparedProxy {
+            index: 1,
+            id: "wg-1".into(),
+            name: "wg-1".into(),
+            config: json!({"name": "wg-1", "type": "wireguard", "server": "148.59.165.6", "port": 20470, "ipv6": "2a11:6c7:f09:1e9::2/64", "ip-version": "ipv6"}),
+        };
+
+        assert_eq!(
+            effective_vpcore_probe_timeout(
+                Duration::from_millis(1500),
+                std::slice::from_ref(&tcp),
+                false
+            ),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            effective_vpcore_probe_timeout(
+                Duration::from_millis(1500),
+                std::slice::from_ref(&wg),
+                false
+            ),
+            Duration::from_millis(5000)
+        );
+        assert_eq!(
+            effective_vpcore_probe_timeout(
+                Duration::from_millis(8000),
+                std::slice::from_ref(&wg),
+                false
+            ),
+            Duration::from_millis(8000)
+        );
+        assert_eq!(
+            effective_vpcore_probe_timeout(Duration::from_millis(1500), &[tcp], true),
+            Duration::from_millis(5000)
+        );
+
+        let built = build_vpcore_probe_config(&[wg], None);
+        assert_eq!(built["dns"]["enable"], json!(true));
+        assert_eq!(built["dns"]["ipv6"], json!(true));
+        assert!(!built["dns"]["nameserver"].as_array().unwrap().is_empty());
     }
 }

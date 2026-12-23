@@ -363,7 +363,9 @@ jobs:
               & "scripts/build_release_notes.ps1" -Tag $env:TAG -Repo $env:GITHUB_REPOSITORY -OutFile $notesFile
               $editArgs = @("$env:TAG")
               if (Test-Path $notesFile) { $editArgs += @("--notes-file", $notesFile) }
-              if ($pre) { $editArgs += "--prerelease" } else { $editArgs += "--prerelease=false" }
+              # gh release edit 把 --prerelease 改为 false 时不会自动切换 GitHub 的 Latest 指针，
+              # 必须显式传 --latest，否则 /releases/latest 会一直停在旧版本导致稳定通道检测不到更新。
+              if ($pre) { $editArgs += "--prerelease" } else { $editArgs += @("--prerelease=false", "--latest") }
               gh release edit @editArgs
               if ($LASTEXITCODE -ne 0) { throw "Release 转正失败" }
               exit 0
