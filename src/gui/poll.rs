@@ -1475,7 +1475,8 @@ impl VpnApp {
                             self.service_checks_running = false;
                         }
                         BgMsg::KernelGroupSwitched { seq, result } => {
-                            if seq != self.kernel_member_switch_seq {
+                            if seq != self.kernel_member_switch_seq || !self.kernel_member_switching
+                            {
                                 continue;
                             }
                             self.kernel_member_switching = false;

@@ -7807,6 +7807,11 @@ mod port_mapping_prime_tests {
         assert_eq!(app.kernel_groups[0].now.as_deref(), Some("SG-01"));
         let seq = app.kernel_member_switch_seq;
 
+        // 隔离 select_kernel_member 真实异步 PUT 任务持有的旧 tx，避免连接拒绝错误先/后于模拟响应竞态覆盖 app.status
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app.tx = tx2;
+        app.rx = rx2;
+
         let ctx = eframe::egui::Context::default();
         app.tx
             .send(BgMsg::KernelGroupSwitched {
