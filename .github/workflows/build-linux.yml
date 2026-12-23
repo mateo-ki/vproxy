@@ -239,6 +239,7 @@ jobs:
       - name: 把三个 Linux 包及校验挂到同一个 Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
