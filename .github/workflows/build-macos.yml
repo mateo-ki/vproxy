@@ -55,6 +55,8 @@ jobs:
 
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vproxy-macos-test
 
       - name: 跑全量测试
         # --nocapture：字体垂直居中那条断言会打印这台 mac 上每个候选字体的实测偏移，
@@ -63,7 +65,6 @@ jobs:
 
   build:
     name: 编译 macOS (${{ matrix.target }})
-    needs: [test]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15-intel
     timeout-minutes: 35
@@ -100,7 +101,7 @@ jobs:
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: vproxy-macos-${{ matrix.target }}
 
       - name: 编译 release 版 (${{ matrix.target }})
         run: |
@@ -119,7 +120,7 @@ jobs:
   package:
     name: 打包 macOS 发行版 (Universal)
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [build]
+    needs: [test, build]
     runs-on: macos-15-intel
     timeout-minutes: 25
     permissions:

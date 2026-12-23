@@ -52,6 +52,8 @@ jobs:
 
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vproxy-win-debug
 
       - name: 缓存代理内核与规则库
         id: cache-kernels

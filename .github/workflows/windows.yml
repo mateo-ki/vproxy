@@ -61,14 +61,45 @@ jobs:
           }
           Write-Host "已预创建 Release $env:TAG，各平台构建完成后可直接上传资产；Windows 资产到位后再转正为 Latest"
 
-  installer:
-    name: 打包 Windows 安装包与便携版并发布
+  test:
+    name: 发布前测试与门禁校验 (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 装 stable 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+
+      - name: 缓存 cargo 依赖和 target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vproxy-win-debug
+
+      - name: 发布前测试与门禁校验
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --no-default-features
+          cargo test --locked --lib
+
+  build:
+    name: 编译打包 Windows 安装包与便携版
     needs: [prepare-release]
     if: always() && !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,21 +125,11 @@ jobs:
 
       - name: 装 stable 工具链
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt,clippy
 
       - name: 缓存 cargo 依赖和 target
         uses: Swatinem/rust-cache@v2
-
-      - name: 发布前测试与门禁校验
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo check --locked --no-default-features
-          cargo test --locked --lib
+        with:
+          shared-key: vproxy-win-release
 
       - name: 装 Inno Setup
         run: choco install innosetup --no-progress -y
@@ -159,9 +180,27 @@ jobs:
             dist/sha256.txt
           if-no-files-found: error
 
+  publish-windows:
+    name: 上传 Windows Release 资产并同步 Scoop
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare-release, test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 下载 Windows 打包产物
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-binaries
+          path: dist
+
       # 只有 push tag 才真的发 Release。
       - name: 发布到 GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -259,7 +298,7 @@ jobs:
   finalize-release:
     name: 校验多平台资产齐全并转正 Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [installer]
+    needs: [publish-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     permissions:
