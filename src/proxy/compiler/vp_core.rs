@@ -803,6 +803,32 @@ pub(crate) fn sanitize_vpcore_proxy_in_place(
         "client-fingerprint",
         &["client-fingerprint", "client_fingerprint", "fp"],
     );
+    coalesce_non_empty_alias(po, "ports", &["ports", "mport"]);
+    coalesce_non_empty_alias(po, "auth-str", &["auth-str", "auth_str"]);
+    if ty == "hysteria" {
+        for empty_key in ["auth", "obfs", "obfs-password", "obfs_password"] {
+            if po
+                .get(empty_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                po.remove(empty_key);
+            }
+        }
+        if let Some(p_raw) = po
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            if p_raw.is_empty() {
+                po.insert("protocol".into(), serde_json::json!("udp"));
+            } else if p_raw == "wechat_video" {
+                po.insert("protocol".into(), serde_json::json!("wechat-video"));
+            } else {
+                po.insert("protocol".into(), serde_json::json!(p_raw));
+            }
+        }
+    }
 
     // 剥离大陆防火墙(GFW)全网阻断丢包的 ECH 扩展，防止触发黑洞导致代理出站硬超时
     po.remove("ech");
@@ -886,10 +912,20 @@ pub(crate) fn vpcore_supports_proxy(p: &serde_json::Value) -> bool {
         .unwrap_or("tcp")
         .trim()
         .to_ascii_lowercase();
-    if matches!(
-        ty.as_str(),
-        "hysteria" | "masque" | "wireguard" | "tailscale"
-    ) {
+    if ty == "hysteria" {
+        let hy_proto = p
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return matches!(net.as_str(), "" | "tcp" | "udp")
+            && matches!(
+                hy_proto.as_str(),
+                "" | "udp" | "wechat-video" | "wechat_video"
+            );
+    }
+    if matches!(ty.as_str(), "masque" | "wireguard" | "tailscale") {
         return matches!(net.as_str(), "" | "tcp" | "udp");
     }
     // xhttp/splithttp、httpupgrade、h2 已由 VP-Core 1.7.4 原生支持
@@ -1333,6 +1369,8 @@ rules:
         assert!(ok(json!({"type": "masque"})));
         assert!(ok(json!({"type": "masque", "network": "udp"})));
         assert!(ok(json!({"type": "hysteria"})));
+        assert!(ok(json!({"type": "hysteria", "protocol": "wechat-video"})));
+        assert!(!ok(json!({"type": "hysteria", "protocol": "faketcp"})));
         assert!(!ok(json!({"type": "hysteria", "network": "ws"})));
     }
 
@@ -1391,6 +1429,30 @@ rules:
             is_node_incompatible_with_vpcore(&mk("vless", json!({"network": "ws"}), "")).is_none()
         );
         assert!(is_node_incompatible_with_vpcore(&mk("ss", json!({}), "")).is_none());
+
+        // Hysteria v1：udp / wechat-video 兼容 VP-Core，faketcp 回退 Mihomo
+        assert!(
+            is_node_incompatible_with_vpcore(&mk("hysteria", json!({"protocol": "udp"}), ""))
+                .is_none()
+        );
+        assert!(is_node_incompatible_with_vpcore(&mk(
+            "hysteria",
+            json!({"protocol": "wechat-video"}),
+            ""
+        ))
+        .is_none());
+        assert!(is_node_incompatible_with_vpcore(&mk(
+            "hysteria",
+            json!({"protocol": "faketcp"}),
+            ""
+        ))
+        .is_some());
+        assert!(is_node_incompatible_with_vpcore(&mk(
+            "hysteria",
+            json!({}),
+            "hysteria://1.2.3.4:443/?protocol=faketcp#hy1"
+        ))
+        .is_some());
 
         // OpenVPN 兼容性：CBC/SHA1 遗留套件不兼容，AEAD/GCM 兼容
         assert!(is_node_incompatible_with_vpcore(&mk(
@@ -1482,6 +1544,43 @@ rules:
             .find(|p| p["type"] == "hysteria2")
             .unwrap();
         assert_eq!(hy2_v4["mtu"], 1360);
+    }
+
+    #[test]
+    fn test_vpcore_hy1_normalization_and_wechat_video() {
+        let node = test_node(
+            "hysteria",
+            json!({
+                "auth": "",
+                "auth-str": "hy1-token",
+                "auth_str": "hy1-token",
+                "protocol": "wechat_video",
+                "obfs": "",
+                "mport": "20000-20010",
+                "up": "20",
+                "down": "100",
+                "skip-cert-verify": true
+            }),
+        );
+        let options = MihomoConfigOptions::default();
+        let plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&node));
+        let artifact = VpCoreCompiler.compile(&plan).expect("compile success");
+        let val = artifact.as_json_value().expect("json value");
+        let hy1 = val["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "hysteria")
+            .expect("hy1 proxy kept");
+        let obj = hy1.as_object().unwrap();
+        assert!(!obj.contains_key("auth_str"));
+        assert!(!obj.contains_key("mport"));
+        assert!(!obj.contains_key("auth"));
+        assert!(!obj.contains_key("obfs"));
+        assert_eq!(obj["auth-str"], "hy1-token");
+        assert_eq!(obj["protocol"], "wechat-video");
+        assert_eq!(obj["ports"], "20000-20010");
+        assert_eq!(obj["udp"], true);
     }
 
     #[test]

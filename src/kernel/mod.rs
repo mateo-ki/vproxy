@@ -384,6 +384,8 @@ impl KernelKind {
                     | "vless"
                     | "trojan"
                     | "snell"
+                    | "hysteria"
+                    | "hy"
                     | "hysteria2"
                     | "hy2"
                     | "tuic"
@@ -575,11 +577,24 @@ pub fn is_node_incompatible_with_vpcore(node: &Node) -> Option<&'static str> {
         }
     }
 
+    let raw_low = node.raw.to_ascii_lowercase();
+    if matches!(proto.as_str(), "hysteria" | "hy")
+        || matches!(config_type.as_str(), "hysteria" | "hy")
+    {
+        let hy_proto = node
+            .config
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if hy_proto == "faketcp" || raw_low.contains("protocol=faketcp") {
+            return Some("Hysteria v1 FakeTCP 传输层（VP-Core 暂不支持）");
+        }
+    }
     let mut nets: Vec<String> = Vec::new();
     if let Some(net) = node.config.get("network").and_then(|v| v.as_str()) {
         nets.push(net.to_ascii_lowercase());
     }
-    let raw_low = node.raw.to_ascii_lowercase();
     let mut rest = raw_low.as_str();
     while let Some(pos) = rest.find("network=") {
         let after = &rest[pos + "network=".len()..];
@@ -1678,6 +1693,8 @@ Use tags: with_gvisor
             "vless",
             "trojan",
             "snell",
+            "hysteria",
+            "hy",
             "hysteria2",
             "tuic",
             "anytls",
