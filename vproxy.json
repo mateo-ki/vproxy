@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/mateo-ki/vproxy/releases/download/v1.17.21/vproxy-1.17.21-windows-x64-portable.zip",
-      "hash": "c739d3e46d85a46972fc57098ceafa28ee2f06c11879abf732844364a62f7fcc"
+      "hash": "c73514909751b174adaf5a3a68d349ac430374076a3f86523f811ba357629a8d"
     }
   },
   "bin": "vproxy.exe",
