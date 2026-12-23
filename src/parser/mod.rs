@@ -4,6 +4,7 @@ pub mod openrung;
 mod uri;
 pub mod vpngate;
 pub mod warp_masque;
+pub mod wireguard;
 
 pub use clash::{
     extract_clash_groups_yaml, extract_clash_rules, extract_clash_rules_yaml, parse_clash_yaml,
@@ -15,6 +16,7 @@ pub use openrung::parse_openrung_json;
 pub use uri::parse_uri;
 pub use vpngate::parse_vpngate_csv;
 pub use warp_masque::parse_warp_masque_json;
+pub use wireguard::{looks_like_wireguard_conf, parse_wireguard_conf};
 
 use crate::models::Node;
 use chrono::Utc;
@@ -118,6 +120,14 @@ pub fn parse_subscription(content: &str, source_id: Option<&str>) -> Vec<Node> {
         || (content.contains("#HostName,IP,Score") && content.contains("OpenVPN_ConfigData_Base64"))
     {
         let nodes = parse_vpngate_csv(content, source_id);
+        if !nodes.is_empty() {
+            return dedup_nodes(nodes);
+        }
+    }
+
+    // 0.3) Try standard WireGuard INI (.conf: [Interface] / [Peer])
+    if looks_like_wireguard_conf(content) {
+        let nodes = parse_wireguard_conf(content, source_id);
         if !nodes.is_empty() {
             return dedup_nodes(nodes);
         }

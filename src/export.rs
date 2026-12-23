@@ -1113,21 +1113,41 @@ fn rebuild_wireguard_uri(cfg: &Value, node: &Node) -> Option<String> {
     if let Some(pub_key) = str_field(cfg, &["public-key", "public_key", "publicKey"]) {
         params.push(format!("publickey={}", urlencoding_lite(&pub_key)));
     }
+    let mut addr_parts: Vec<String> = Vec::new();
     if let Some(ip_val) = obj.get("ip").or_else(|| obj.get("address")) {
-        let addr_joined = match ip_val {
-            Value::String(s) => s.trim().to_string(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => String::new(),
-        };
-        if !addr_joined.is_empty() {
-            params.push(format!("address={}", urlencoding_lite(&addr_joined)));
+        match ip_val {
+            Value::String(s) => {
+                for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    if !addr_parts.iter().any(|x| x == p) {
+                        addr_parts.push(p.to_string());
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for p in arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    if !addr_parts.iter().any(|x| x == p) {
+                        addr_parts.push(p.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    if let Some(v6) = str_field(cfg, &["ipv6", "ip6"]) {
+        if !addr_parts.iter().any(|x| x == &v6) {
+            addr_parts.push(v6);
+        }
+    }
+    if !addr_parts.is_empty() {
+        params.push(format!(
+            "address={}",
+            urlencoding_lite(&addr_parts.join(","))
+        ));
     }
     if let Some(psk) = str_field(cfg, &["pre-shared-key", "pre_shared_key", "preshared-key"]) {
         params.push(format!("presharedkey={}", urlencoding_lite(&psk)));

@@ -51,8 +51,8 @@ impl VpnApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let file = rfd::AsyncFileDialog::new()
-                .set_title("选择本地 Clash YAML 文件")
-                .add_filter("YAML 配置文件 (*.yaml, *.yml)", &["yaml", "yml"])
+                .set_title("选择本地配置文件 (YAML / WireGuard .conf)")
+                .add_filter("配置文件 (*.yaml, *.yml, *.conf)", &["yaml", "yml", "conf"])
                 .add_filter("全部文件 (*.*)", &["*"])
                 .pick_file()
                 .await;

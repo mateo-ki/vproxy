@@ -221,6 +221,15 @@ pub fn recognize(text: &str) -> Option<Detected> {
     {
         return Some(Detected::NodeLinks { count: 57 });
     }
+    // 3.5) 标准 WireGuard .conf（[Interface] / [Peer]）
+    if crate::parser::looks_like_wireguard_conf(trimmed) {
+        let wg_nodes = crate::parser::parse_wireguard_conf(trimmed, None);
+        if !wg_nodes.is_empty() {
+            return Some(Detected::NodeLinks {
+                count: wg_nodes.len(),
+            });
+        }
+    }
     // 4) 节点链接（ss://, vmess:// 等）
     let nodes = node_link_count(trimmed);
     if nodes > 0 {

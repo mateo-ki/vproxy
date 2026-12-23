@@ -773,6 +773,11 @@ pub(crate) fn sanitize_vpcore_proxy_in_place(
         po.insert("udp".into(), serde_json::json!(true));
     }
 
+    coalesce_non_empty_alias(po, "ip-version", &["ip-version", "ip_version"]);
+    if ty == "wireguard" {
+        normalize_vpcore_wireguard_addrs(po);
+    }
+
     // Issue #13: 针对基于 UDP/QUIC 的协议 (Hysteria2/Tuic/WireGuard/Masque)，
     // 当开启 IPv6 或目标服务器为 IPv6 地址时，Windows PPPoE/局域网下默认 1500/1452 MTU
     // 会引发 WSAEMSGSIZE (10040) "数据报套接字上的消息大于内部缓冲区" 警告。
@@ -785,7 +790,19 @@ pub(crate) fn sanitize_vpcore_proxy_in_place(
             .get("server")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.contains(':'));
-        let safe_mtu = if ipv6 || is_ipv6_dest { 1280 } else { 1360 };
+        let has_ipv6_tunnel = po
+            .get("ipv6")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_ipv6_policy = po
+            .get("ip-version")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("ipv6"));
+        let safe_mtu = if ipv6 || is_ipv6_dest || has_ipv6_tunnel || has_ipv6_policy {
+            1280
+        } else {
+            1360
+        };
         if let Some(m) = po.get("mtu").and_then(|v| v.as_u64()) {
             if m > safe_mtu {
                 po.insert("mtu".into(), serde_json::json!(safe_mtu));
@@ -871,6 +888,64 @@ pub(crate) fn sanitize_vpcore_proxy_in_place(
                 );
             }
         }
+    }
+}
+
+/// 将 WireGuard 的 `ip` / `address` / `local-address` / `ipv6` 字段规范化为 VP-Core `WgCfg`
+/// 可反序列化的标量字符串 `ip`（首个 IPv4，可选）与 `ipv6`（首个 IPv6，可选）。
+fn normalize_vpcore_wireguard_addrs(po: &mut serde_json::Map<String, serde_json::Value>) {
+    let mut v4: Option<String> = None;
+    let mut v6: Option<String> = None;
+    let mut inspect_raw = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let bare = trimmed
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(_) if v4.is_none() => v4 = Some(trimmed.to_string()),
+                    std::net::IpAddr::V6(_) if v6.is_none() => v6 = Some(trimmed.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    for key in [
+        "ipv6",
+        "ip6",
+        "ip",
+        "address",
+        "local-address",
+        "local_address",
+    ] {
+        if let Some(val) = po.remove(key) {
+            match val {
+                serde_json::Value::String(s) => inspect_raw(&s),
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            inspect_raw(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(ip4) = v4 {
+        po.insert("ip".into(), serde_json::json!(ip4));
+    }
+    if let Some(ip6) = v6 {
+        po.insert("ipv6".into(), serde_json::json!(ip6));
     }
 }
 
@@ -1635,6 +1710,49 @@ rules:
         assert_eq!(obj["protocol"], "wechat-video");
         assert_eq!(obj["ports"], "20000-20010");
         assert_eq!(obj["udp"], true);
+    }
+
+    #[test]
+    fn test_vpcore_wireguard_ipv6_only_and_ip_version_normalization() {
+        let mut node = test_node(
+            "wireguard",
+            json!({
+                "ip": ["auto", "2a11:6c7:f06:60::2/128"],
+                "address": ["2a11:6c7:f06:60::2/128"],
+                "private-key": "priv==",
+                "public-key": "pub==",
+                "ip_version": "ipv6",
+                "mtu": 1420,
+                "udp": true
+            }),
+        );
+        node.server = "wg.example.com".into();
+        let options = MihomoConfigOptions::default();
+        let plan = crate::proxy::ir::lower_options_to_ir(&options, Some(&node));
+        let val = VpCoreCompiler
+            .compile(&plan)
+            .expect("compile success")
+            .as_json_value()
+            .expect("json value");
+        let wg = val["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "wireguard")
+            .expect("wg proxy kept");
+        let obj = wg.as_object().unwrap();
+        assert!(
+            !obj.contains_key("ip"),
+            "纯 IPv6 wireguard 不应保留数组/无效 ip"
+        );
+        assert!(!obj.contains_key("address"));
+        assert!(!obj.contains_key("ip_version"));
+        assert_eq!(obj["ipv6"], "2a11:6c7:f06:60::2/128");
+        assert_eq!(obj["ip-version"], "ipv6");
+        assert_eq!(
+            obj["mtu"], 1280,
+            "含 ipv6/ip-version=ipv6 的 wireguard MTU 应钳制到 1280"
+        );
     }
 
     #[test]
