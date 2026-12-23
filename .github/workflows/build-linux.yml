@@ -244,9 +244,14 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           files=()
-          for f in linux-packages/*.deb linux-packages/*.rpm linux-packages/*.AppImage linux-packages/*.sha256; do
-            [ -f "$f" ] && files+=("$f")
-          done
+          while IFS= read -r -d '' f; do
+            files+=("$f")
+          done < <(find linux-packages -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.sha256' \) -print0 | sort -z)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "未在 linux-packages 下找到任何 Linux 发布资产:" >&2
+            find linux-packages -maxdepth 3 >&2 || true
+            exit 1
+          fi
           for i in $(seq 1 36); do
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "release $tag 已存在（第 $i 次查到），上传 Linux 资产 (${#files[@]} 个)"
