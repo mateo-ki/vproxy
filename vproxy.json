@@ -1,12 +1,12 @@
 {
-  "version": "1.17.21",
+  "version": "1.17.22",
   "description": "VProxy: A modern cross-platform proxy workstation with desktop GUI, multi-core compilers and HTTP API.",
   "homepage": "https://github.com/mateo-ki/vproxy",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/mateo-ki/vproxy/releases/download/v1.17.21/vproxy-1.17.21-windows-x64-portable.zip",
-      "hash": "c73514909751b174adaf5a3a68d349ac430374076a3f86523f811ba357629a8d"
+      "url": "https://github.com/mateo-ki/vproxy/releases/download/v1.17.22/vproxy-1.17.22-windows-x64-portable.zip",
+      "hash": "5929fc73348ed584b373dd24cf8689f4585bd13ed8678e82c4a8e1199698bee6"
     }
   },
   "bin": "vproxy.exe",
