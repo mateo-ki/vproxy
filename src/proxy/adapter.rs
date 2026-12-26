@@ -469,7 +469,7 @@ impl KernelAdapter for VpCoreAdapter {
     }
 
     fn batch_size(&self) -> usize {
-        1024
+        crate::proxy_probe::VPCORE_MAX_BATCH_SIZE
     }
 
     #[allow(clippy::too_many_arguments)]

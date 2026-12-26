@@ -53,6 +53,8 @@ struct PreparedProxy {
 
 /// 「常驻内核」打开时一批装下的节点数：一个内核实例装下整轮候选，只付一次冷启动。
 pub const PERSISTENT_MIHOMO_BATCH_SIZE: usize = 8192;
+/// `vpcore test` 单批最大节点数（与内部 32 并发匹配，避免单批过大无进度或整批超时）。
+pub const VPCORE_MAX_BATCH_SIZE: usize = 64;
 const CHAIN_ENTRY_PROXY_NAME: &str = "__vproxy_chain_entry__";
 
 fn prepare_chain_entry_and_wire(
@@ -234,73 +236,170 @@ pub async fn verify_nodes_with_vpcore_progress_limited_with_chain(
         })?;
     let total = nodes.len();
     let started = tokio::time::Instant::now();
-    let batches = nodes
-        .chunks(batch_size.max(1))
-        .map(|batch| batch.to_vec())
-        .collect::<Vec<_>>();
+    let effective_batch_size = batch_size.clamp(1, VPCORE_MAX_BATCH_SIZE);
+    let initial_available_permits = network_limit.available_permits();
+    let batch_concurrency = vpcore_batch_concurrency(initial_available_permits);
+    let permit_cap = initial_available_permits.max(1);
+
+    // 将普通节点与冷启动 UDP/QUIC 节点分开分批，防止 1 条 WireGuard/Hysteria2 节点拖长同批 63 条 TCP 节点的超时。
+    let mut batches: Vec<Vec<(usize, Node)>> = Vec::new();
+    if chain_entry.is_some() {
+        let indexed: Vec<(usize, Node)> = nodes.into_iter().enumerate().collect();
+        for chunk in indexed.chunks(effective_batch_size) {
+            batches.push(chunk.to_vec());
+        }
+    } else {
+        let mut normal = Vec::new();
+        let mut cold_udp = Vec::new();
+        for (idx, node) in nodes.into_iter().enumerate() {
+            if is_cold_start_udp_protocol(node.protocol.trim()) {
+                cold_udp.push((idx, node));
+            } else {
+                normal.push((idx, node));
+            }
+        }
+        for chunk in normal.chunks(effective_batch_size) {
+            batches.push(chunk.to_vec());
+        }
+        for chunk in cold_udp.chunks(effective_batch_size) {
+            batches.push(chunk.to_vec());
+        }
+    }
+
     let batch_total = batches.len();
     let mut batches = batches.into_iter();
     let mut tasks = JoinSet::new();
-    let mut results = Vec::with_capacity(total);
-    let batch_concurrency = if network_limit.available_permits() <= 32 {
-        1
-    } else if network_limit.available_permits() <= 64 {
-        2
-    } else {
-        4
-    };
+    let mut ordered_results: Vec<Option<ProxyProbeResult>> = vec![None; total];
+    let mut done_count = 0usize;
+    let mut ok_count = 0usize;
     let mut completed_batches = 0usize;
     loop {
         while tasks.len() < batch_concurrency {
             let Some(batch) = batches.next() else { break };
-            let ids = batch.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
             let vpcore = vpcore.clone();
             let network_limit = network_limit.clone();
             let test_url = test_url.clone();
             let chain_entry = chain_entry.clone();
             tasks.spawn(async move {
-                let outcome = verify_nodes_with_vpcore_path(
+                run_vpcore_batch_isolated(
                     batch,
                     timeout,
                     &vpcore,
-                    None::<fn(ProxyProbeProgress)>,
                     network_limit,
+                    permit_cap,
                     conditional_isolation,
                     test_url,
                     chain_entry.as_ref(),
                 )
-                .await;
-                (ids, outcome)
+                .await
             });
         }
         let Some(joined) = tasks.join_next().await else {
             break;
         };
-        let (ids, outcome) = joined.map_err(|error| anyhow!("VP-Core 测速批次失败: {error}"))?;
-        match outcome {
-            Ok(mut batch_results) => results.append(&mut batch_results),
-            Err(error) => results.extend(ids.into_iter().map(|id| ProxyProbeResult {
-                id,
-                ok: false,
-                latency_ms: None,
-                message: format!("VP-Core 测速批次失败: {error}"),
-            })),
+        let batch_outcome = joined.map_err(|error| anyhow!("VP-Core 测速批次失败: {error}"))?;
+        let batch_items = match batch_outcome {
+            Ok(items) => items,
+            Err(err) => {
+                tasks.abort_all();
+                return Err(err);
+            }
+        };
+        for (orig_idx, res) in batch_items {
+            if ordered_results[orig_idx].is_none() {
+                done_count += 1;
+                if res.ok {
+                    ok_count += 1;
+                }
+            }
+            ordered_results[orig_idx] = Some(res);
         }
         completed_batches += 1;
         if let Some(progress) = progress.as_ref() {
-            let ok = results.iter().filter(|result| result.ok).count();
             progress(ProxyProbeProgress {
-                done: results.len(),
+                done: done_count,
                 total,
-                ok,
-                fail: results.len().saturating_sub(ok),
+                ok: ok_count,
+                fail: done_count.saturating_sub(ok_count),
                 elapsed: started.elapsed(),
                 batch_index: Some(completed_batches),
                 batch_total: Some(batch_total),
             });
         }
     }
-    Ok(results)
+    Ok(ordered_results.into_iter().flatten().collect())
+}
+
+fn vpcore_batch_concurrency(available_permits: usize) -> usize {
+    (available_permits / 32).clamp(1, 3)
+}
+
+fn is_vpcore_fatal_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("不支持原生批量测速参数")
+        || msg.contains("执行 vpcore test 失败")
+        || msg.contains("链式测速前置节点")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_vpcore_batch_isolated(
+    batch: Vec<(usize, Node)>,
+    timeout: Duration,
+    vpcore: &Path,
+    network_limit: Arc<Semaphore>,
+    permit_cap: usize,
+    conditional_isolation: bool,
+    test_url: Option<String>,
+    chain_entry: Option<&Node>,
+) -> Result<Vec<(usize, ProxyProbeResult)>> {
+    let mut stack = vec![batch];
+    let mut out = Vec::new();
+    while let Some(chunk) = stack.pop() {
+        let indices: Vec<usize> = chunk.iter().map(|(idx, _)| *idx).collect();
+        let ids: Vec<String> = chunk.iter().map(|(_, n)| n.id.clone()).collect();
+        let batch_nodes: Vec<Node> = chunk.iter().map(|(_, n)| n.clone()).collect();
+        match verify_nodes_with_vpcore_path_capped(
+            batch_nodes,
+            timeout,
+            vpcore,
+            None::<fn(ProxyProbeProgress)>,
+            network_limit.clone(),
+            permit_cap,
+            conditional_isolation,
+            test_url.clone(),
+            chain_entry,
+        )
+        .await
+        {
+            Ok(batch_results) => {
+                for (orig_idx, res) in indices.into_iter().zip(batch_results) {
+                    out.push((orig_idx, res));
+                }
+            }
+            Err(err) if is_vpcore_fatal_error(&err) => return Err(err),
+            Err(_) if chunk.len() > 1 => {
+                let mid = chunk.len() / 2;
+                let mut left = chunk;
+                let right = left.split_off(mid);
+                stack.push(right);
+                stack.push(left);
+            }
+            Err(err) => {
+                for (orig_idx, id) in indices.into_iter().zip(ids) {
+                    out.push((
+                        orig_idx,
+                        ProxyProbeResult {
+                            id,
+                            ok: false,
+                            latency_ms: None,
+                            message: format!("VP-Core 测速批次失败: {err}"),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 struct TempDirGuard(std::path::PathBuf);
@@ -331,8 +430,9 @@ fn effective_vpcore_probe_timeout(
 }
 
 /// 为 `vpcore test` 构造独立测速配置：
-/// 必须显式启用 `dns.enable` + `dns.ipv6` 并提供可达上游 DNS，否则在纯 IPv4 本机网络上
-/// 测速纯 IPv6 隧道（如 Route64 WireGuard）时，系统 DNS 不返回 AAAA 记录导致地址解析为空并秒失败。
+/// - 显式开启 `unified-delay: true`，与 Mihomo 对齐仅统计暖连接 HTTP 往返而非冷建连握手；
+/// - 显式启用 `dns.enable` + `dns.ipv6` + `default-nameserver` / `proxy-server-nameserver`，
+///   确保纯 UDP 直连解析节点域名（避免无 default-nameserver 时退回系统 DNS 拿到宿主 TUN Fake-IP 导致全超时）。
 fn build_vpcore_probe_config(prepared: &[PreparedProxy], chain_entry: Option<&Value>) -> Value {
     let member_names: Vec<String> = prepared.iter().map(|p| p.name.clone()).collect();
     let mut proxies_val: Vec<Value> = prepared.iter().map(|p| p.config.clone()).collect();
@@ -343,9 +443,12 @@ fn build_vpcore_probe_config(prepared: &[PreparedProxy], chain_entry: Option<&Va
         "mixed-port": 0,
         "mode": "rule",
         "ipv6": true,
+        "unified-delay": true,
         "dns": {
             "enable": true,
             "ipv6": true,
+            "default-nameserver": ["223.5.5.5", "119.29.29.29", "8.8.8.8"],
+            "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
             "nameserver": ["223.5.5.5", "119.29.29.29"],
             "fallback": ["1.1.1.1", "8.8.8.8"],
         },
@@ -359,13 +462,110 @@ fn build_vpcore_probe_config(prepared: &[PreparedProxy], chain_entry: Option<&Va
     })
 }
 
+fn vpcore_cli_timeout_ms(effective_timeout: Duration) -> u64 {
+    // vpcore `probe_plan` 会把总预算按 0.7 / 0.3 拆给主目标与备用目标；
+    // 这里按 10/7 上浮传参，确保主目标获得与 Mihomo 等同的完整单次超时预算。
+    u64::try_from(effective_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(10)
+        .div_ceil(7)
+        .clamp(500, 30_000)
+}
+
+fn prepare_vpcore_chain_entry_and_wire(
+    entry: &Node,
+    prepared: &mut [PreparedProxy],
+) -> Result<Option<Value>> {
+    if prepared.iter().all(|proxy| proxy.id == entry.id) {
+        return Ok(None);
+    }
+    let mut entry_cfg = nodes_to_clash_proxies(std::slice::from_ref(entry))
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("链式测速前置节点暂不支持转换为代理配置: {}", entry.protocol))?;
+    if let Some(obj) = entry_cfg.as_object_mut() {
+        obj.insert("name".into(), json!(CHAIN_ENTRY_PROXY_NAME));
+        // 先清洗前置节点（补齐 WireGuard address/ip 与 MTU 裁剪）再做嵌套隧道参数调整
+        crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(obj, false);
+    }
+    if !crate::proxy::compiler::vp_core::vpcore_supports_proxy(&entry_cfg) {
+        return Err(anyhow!(
+            "链式测速前置节点不被 VP-Core 支持: {} ({})",
+            entry.name,
+            entry.protocol
+        ));
+    }
+    for proxy in prepared.iter_mut() {
+        if proxy.id == entry.id {
+            continue;
+        }
+        if let Some(obj) = proxy.config.as_object_mut() {
+            obj.insert("dialer-proxy".into(), json!(CHAIN_ENTRY_PROXY_NAME));
+        }
+        crate::proxy::compiler::mihomo::adjust_nested_tunnel_chain(&entry_cfg, &mut proxy.config);
+    }
+    Ok(Some(entry_cfg))
+}
+
+fn parse_vpcore_test_stdout_json(
+    stdout_str: &str,
+) -> std::result::Result<std::collections::HashMap<String, Option<i64>>, serde_json::Error> {
+    let trimmed = stdout_str.trim();
+    if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, Option<i64>>>(trimmed)
+    {
+        return Ok(map);
+    }
+    let candidate = match (stdout_str.find('{'), stdout_str.rfind('}')) {
+        (Some(start), Some(end)) if start <= end => &stdout_str[start..=end],
+        _ => trimmed,
+    };
+    serde_json::from_str(candidate)
+}
+
+fn vpcore_batch_budget(node_count: usize, cli_timeout_ms: u64) -> Duration {
+    let waves = (node_count.max(1).div_ceil(32) as u32).max(1);
+    let per_wave = Duration::from_millis(cli_timeout_ms);
+    per_wave
+        .saturating_mul(waves.saturating_add(1))
+        .saturating_add(Duration::from_secs(20))
+        .max(Duration::from_secs(60))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn verify_nodes_with_vpcore_path(
     nodes: Vec<Node>,
     timeout: Duration,
     vpcore: &Path,
     progress: Option<impl Fn(ProxyProbeProgress) + Send + Sync>,
-    _network_limit: Arc<Semaphore>,
+    network_limit: Arc<Semaphore>,
+    conditional_isolation: bool,
+    test_url: Option<String>,
+    chain_entry: Option<&Node>,
+) -> Result<Vec<ProxyProbeResult>> {
+    let permit_cap = network_limit.available_permits().max(1);
+    verify_nodes_with_vpcore_path_capped(
+        nodes,
+        timeout,
+        vpcore,
+        progress,
+        network_limit,
+        permit_cap,
+        conditional_isolation,
+        test_url,
+        chain_entry,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_nodes_with_vpcore_path_capped(
+    nodes: Vec<Node>,
+    timeout: Duration,
+    vpcore: &Path,
+    progress: Option<impl Fn(ProxyProbeProgress) + Send + Sync>,
+    network_limit: Arc<Semaphore>,
+    permit_cap: usize,
     _conditional_isolation: bool,
     test_url: Option<String>,
     chain_entry: Option<&Node>,
@@ -402,16 +602,17 @@ async fn verify_nodes_with_vpcore_path(
         return Ok(results.into_iter().flatten().collect());
     }
 
-    let mut chain_entry_cfg = if let Some(entry) = chain_entry {
-        prepare_chain_entry_and_wire(entry, &mut prepared)?
+    let chain_entry_cfg = if let Some(entry) = chain_entry {
+        prepare_vpcore_chain_entry_and_wire(entry, &mut prepared)?
     } else {
         None
     };
-    if let Some(ref mut entry_cfg) = chain_entry_cfg {
-        if let Some(po) = entry_cfg.as_object_mut() {
-            crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
-        }
-    }
+
+    let permits_needed = (prepared.len().min(32).min(permit_cap.max(1)).max(1)) as u32;
+    let _permits = network_limit
+        .acquire_many(permits_needed)
+        .await
+        .map_err(|_| anyhow!("网络并发信号量已关闭"))?;
 
     let work_dir = std::env::temp_dir().join(format!("vproxy-vpcore-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&work_dir).await?;
@@ -424,7 +625,7 @@ async fn verify_nodes_with_vpcore_path(
     let config_path = work_dir.join("config.yaml");
     tokio::fs::write(&config_path, serde_yaml::to_string(&config)?).await?;
 
-    let timeout_ms = (effective_timeout.as_millis() as u64).max(500);
+    let timeout_ms = vpcore_cli_timeout_ms(effective_timeout);
     let mut command = Command::new(vpcore);
     command
         .env_remove("HTTP_PROXY")
@@ -451,9 +652,7 @@ async fn verify_nodes_with_vpcore_path(
         command.creation_flags(0x0800_0000);
     }
 
-    let batch_budget = effective_timeout
-        .saturating_mul(6)
-        .max(Duration::from_secs(60));
+    let batch_budget = vpcore_batch_budget(prepared.len(), timeout_ms);
     let output = tokio::time::timeout(batch_budget, command.output())
         .await
         .map_err(|_| {
@@ -492,27 +691,22 @@ async fn verify_nodes_with_vpcore_path(
         ));
     }
 
-    let json_candidate = match (stdout_str.find('{'), stdout_str.rfind('}')) {
-        (Some(start), Some(end)) if start <= end => &stdout_str[start..=end],
-        _ => stdout_str.trim(),
+    let map = match parse_vpcore_test_stdout_json(&stdout_str) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                status = %output.status,
+                err = %e,
+                stderr = %stderr_str,
+                stdout = %stdout_str,
+                "vpcore test 输出非合法 JSON"
+            );
+            return Err(anyhow!(
+                "vpcore test 输出非合法 JSON (status: {}): {e}",
+                output.status
+            ));
+        }
     };
-    let map: std::collections::HashMap<String, Option<i64>> =
-        match serde_json::from_str(json_candidate) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    status = %output.status,
-                    err = %e,
-                    stderr = %stderr_str,
-                    stdout = %stdout_str,
-                    "vpcore test 输出非合法 JSON"
-                );
-                return Err(anyhow!(
-                    "vpcore test 输出非合法 JSON (status: {}): {e}",
-                    output.status
-                ));
-            }
-        };
 
     for proxy in &prepared {
         let latency_opt = map.get(&proxy.name).copied().flatten();
@@ -2215,8 +2409,80 @@ mod tests {
         );
 
         let built = build_vpcore_probe_config(&[wg], None);
+        assert_eq!(built["unified-delay"], json!(true));
         assert_eq!(built["dns"]["enable"], json!(true));
         assert_eq!(built["dns"]["ipv6"], json!(true));
+        assert!(!built["dns"]["default-nameserver"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!built["dns"]["proxy-server-nameserver"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         assert!(!built["dns"]["nameserver"].as_array().unwrap().is_empty());
+
+        let cli_ms = vpcore_cli_timeout_ms(Duration::from_millis(2000));
+        assert!(cli_ms >= 2857);
+        assert_eq!(vpcore_cli_timeout_ms(Duration::from_millis(100)), 500);
+        assert_eq!(vpcore_cli_timeout_ms(Duration::from_secs(60)), 30_000);
+        assert!(vpcore_batch_budget(512, 5000) > Duration::from_secs(90));
+        assert_eq!(vpcore_batch_budget(64, 2858), Duration::from_secs(60));
+        assert_eq!(vpcore_batch_concurrency(1), 1);
+        assert_eq!(vpcore_batch_concurrency(32), 1);
+        assert_eq!(vpcore_batch_concurrency(33), 1);
+        assert_eq!(vpcore_batch_concurrency(63), 1);
+        assert_eq!(vpcore_batch_concurrency(64), 2);
+        assert_eq!(vpcore_batch_concurrency(95), 2);
+        assert_eq!(vpcore_batch_concurrency(96), 3);
+
+        let parsed = parse_vpcore_test_stdout_json("{\"nodeA\": 42, \"nodeB\": null}").unwrap();
+        assert_eq!(parsed.get("nodeA"), Some(&Some(42)));
+        assert_eq!(parsed.get("nodeB"), Some(&None));
+    }
+
+    #[test]
+    fn vpcore_chain_entry_sanitizes_before_wiring_and_excludes_entry_from_group() {
+        let mut entry = node(
+            "wireguard",
+            json!({
+                "server": "1.1.1.1",
+                "port": 51820,
+                "local-address": ["10.0.0.2/32"],
+                "private-key": "priv1",
+                "public-key": "pub1",
+                "mtu": 1480
+            }),
+        );
+        entry.id = "wg-entry".into();
+        let exit = node(
+            "wireguard",
+            json!({
+                "server": "2.2.2.2",
+                "port": 51820,
+                "ip": "10.0.0.2",
+                "private-key": "priv2",
+                "public-key": "pub2",
+                "mtu": 1420
+            }),
+        );
+        let (mut prepared, _) = prepare_proxies(&[exit]);
+        for p in &mut prepared {
+            if let Some(po) = p.config.as_object_mut() {
+                crate::proxy::compiler::vp_core::sanitize_vpcore_proxy_in_place(po, false);
+            }
+        }
+        let entry_cfg = prepare_vpcore_chain_entry_and_wire(&entry, &mut prepared)
+            .unwrap()
+            .expect("chain entry should be wired");
+        assert!(entry_cfg["mtu"].as_u64().unwrap_or(0) <= 1420);
+        let built = build_vpcore_probe_config(&prepared, Some(&entry_cfg));
+        let group_members = built["proxy-groups"][0]["proxies"].as_array().unwrap();
+        assert_eq!(group_members.len(), 1);
+        assert!(built["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == CHAIN_ENTRY_PROXY_NAME));
     }
 }

@@ -1,5 +1,5 @@
 cask "vproxy" do
-  version "1.17.21"
+  version "1.17.22"
   sha256 :no_check
 
   url "https://github.com/mateo-ki/vproxy/releases/download/v#{version}/vproxy-#{version}-darwin-universal.dmg"
