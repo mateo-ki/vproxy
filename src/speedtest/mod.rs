@@ -49,7 +49,23 @@ impl SpeedtestIntensity {
 pub struct SpeedTester {
     db: Database,
     tasks: TaskTracker,
-    cancel: Arc<AtomicBool>,
+    manual_cancelled: Arc<AtomicBool>,
+    active_cancels: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+}
+
+pub struct ActiveCancelGuard {
+    active_cancels: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| !Arc::ptr_eq(entry, &self.token));
+    }
 }
 
 #[derive(Clone)]
@@ -126,25 +142,60 @@ impl SpeedTester {
         Self {
             db,
             tasks,
-            cancel: Arc::new(AtomicBool::new(false)),
+            manual_cancelled: Arc::new(AtomicBool::new(false)),
+            active_cancels: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
+    /// 派生一个完全独立取消域的 SpeedTester（供调度器 / HTTP API 与 GUI 各自隔离取消状态）。
+    pub fn fork(&self) -> Self {
+        Self::new(self.db.clone(), self.tasks.clone())
+    }
+
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.manual_cancelled.store(true, Ordering::Relaxed);
+        let guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for token in guard.iter() {
+            token.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn reset_cancel(&self) {
-        self.cancel.store(false, Ordering::Relaxed);
+        // 仅清零空闲态的手动标记；绝不重置其他已在运行的任务 token。
+        self.manual_cancelled.store(false, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        if self.manual_cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|token| token.load(Ordering::Relaxed))
     }
 
-    #[allow(dead_code)]
-    pub fn cancel_token(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
+    pub fn register_run_cancel(&self) -> (Arc<AtomicBool>, ActiveCancelGuard) {
+        // 不在此处清零 manual_cancelled：避免在异步查库等待窗口期已按下的"停止测速"被吞掉；
+        // 清零由调用方发起新测速前的 reset_cancel() 负责。
+        let already_cancelled = self.manual_cancelled.load(Ordering::Relaxed);
+        let token = Arc::new(AtomicBool::new(already_cancelled));
+        {
+            let mut guard = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push(token.clone());
+        }
+        let drop_guard = ActiveCancelGuard {
+            active_cancels: self.active_cancels.clone(),
+            token: token.clone(),
+        };
+        (token, drop_guard)
     }
 
     pub async fn test_one(&self, node_id: &str, opts: SpeedTestOptions) -> Result<LatencyResult> {
@@ -182,7 +233,7 @@ impl SpeedTester {
         opts: SpeedTestOptions,
         progress: Option<impl Fn(SpeedTestProgress) + Send + Sync>,
     ) -> Result<SpeedTestSummary> {
-        self.reset_cancel();
+        let (run_cancel, _cancel_guard) = self.register_run_cancel();
         let groups = self.db.list_node_groups(None, None, None).await?;
         let source_keys: Vec<String> = groups
             .iter()
@@ -205,7 +256,19 @@ impl SpeedTester {
                 )
             }),
         );
+        if run_cancel.load(Ordering::Relaxed) {
+            for source_id in &source_keys {
+                self.tasks.complete(&task_id, source_id, "测速已手动停止");
+            }
+            anyhow::bail!("测速已手动停止");
+        }
         let all_nodes = self.db.list_nodes_for_speedtest().await?;
+        if run_cancel.load(Ordering::Relaxed) {
+            for source_id in &source_keys {
+                self.tasks.complete(&task_id, source_id, "测速已手动停止");
+            }
+            anyhow::bail!("测速已手动停止");
+        }
         if all_nodes.is_empty() {
             anyhow::bail!("没有可测速节点");
         }
@@ -250,7 +313,7 @@ impl SpeedTester {
         let progress_callback = progress.as_ref();
         let speedtest_started = Instant::now();
         let summary = self
-            .run_speedtest(
+            .run_speedtest_with_token(
                 representatives,
                 opts.clone(),
                 Some(move |state: SpeedTestProgress| {
@@ -270,8 +333,16 @@ impl SpeedTester {
                     }
                 }),
                 Arc::new(Semaphore::new(opts.concurrency.clamp(1, 512) as usize)),
+                run_cancel.clone(),
             )
             .await?;
+
+        if run_cancel.load(Ordering::Relaxed) {
+            for source_id in &source_keys {
+                self.tasks.complete(&task_id, source_id, "测速已手动停止");
+            }
+            return Ok(summary);
+        }
 
         let representative_results: HashMap<String, LatencyResult> = summary
             .results
@@ -357,32 +428,29 @@ impl SpeedTester {
         progress: Option<impl Fn(SpeedTestProgress) + Send + Sync>,
         network_limit: Arc<Semaphore>,
     ) -> Result<SpeedTestSummary> {
-        self.reset_cancel();
+        let (run_cancel, _cancel_guard) = self.register_run_cancel();
         let nodes = if let Some(ids) = node_ids {
             self.db.get_nodes(&ids).await?
         } else {
             self.db.list_nodes_for_speedtest().await?
         };
-        self.run_speedtest(nodes, opts, progress, network_limit)
+        if run_cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("测速已手动停止");
+        }
+        self.run_speedtest_with_token(nodes, opts, progress, network_limit, run_cancel)
             .await
     }
 
-    async fn run_speedtest(
+    async fn run_speedtest_with_token(
         &self,
         nodes: Vec<Node>,
         opts: SpeedTestOptions,
         progress: Option<impl Fn(SpeedTestProgress) + Send + Sync>,
         network_limit: Arc<Semaphore>,
+        run_cancel: Arc<AtomicBool>,
     ) -> Result<SpeedTestSummary> {
-        pipeline::run_speedtest_pipeline(
-            &self.db,
-            nodes,
-            opts,
-            progress,
-            network_limit,
-            self.cancel.clone(),
-        )
-        .await
+        pipeline::run_speedtest_pipeline(&self.db, nodes, opts, progress, network_limit, run_cancel)
+            .await
     }
 }
 
@@ -692,5 +760,33 @@ mod tests {
             pipeline::reaches_proxy_stage(&res, Some(&polluted_addrs)),
             "被投毒的域名应放行进入第二阶段真实内核测试"
         );
+    }
+
+    #[tokio::test]
+    async fn speedtester_fork_isolates_cancel_state() {
+        let path =
+            std::env::temp_dir().join(format!("vproxy-fork-cancel-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::connect(path.to_str().unwrap()).await.unwrap();
+        let tasks = TaskTracker::default();
+        let tester_a = SpeedTester::new(db, tasks);
+        let tester_b = tester_a.fork();
+
+        let (token_a, _guard_a) = tester_a.register_run_cancel();
+        let (token_b, _guard_b) = tester_b.register_run_cancel();
+
+        tester_a.cancel();
+        assert!(token_a.load(Ordering::Relaxed));
+        assert!(tester_a.is_cancelled());
+        assert!(!token_b.load(Ordering::Relaxed));
+        assert!(!tester_b.is_cancelled());
+
+        drop(_guard_a);
+        drop(_guard_b);
+        drop(tester_a);
+        drop(tester_b);
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{}{}", path.to_string_lossy(), suffix);
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

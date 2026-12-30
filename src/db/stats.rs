@@ -201,16 +201,20 @@ impl Database {
             return Ok(groups);
         }
 
-        // 缓存未热时，下推 SQL 查询
+        // 缓存未热时，下推 SQL 查询（与 cached 分支及 build_node_filter_sql 保持同等 trim/大小写/"all" 语义）
         let mut where_sql = String::from("WHERE 1=1");
         let mut binds: Vec<String> = Vec::new();
-        if let Some(value) = protocol {
-            where_sql.push_str(" AND protocol = ?");
-            binds.push(value.to_string());
+        if let Some(proto) = protocol.map(str::trim).filter(|s| !s.is_empty()) {
+            if !proto.eq_ignore_ascii_case("all") {
+                where_sql.push_str(" AND lower(protocol) = ?");
+                binds.push(proto.to_ascii_lowercase());
+            }
         }
-        if let Some(value) = keyword {
-            let pattern = format!("%{}%", value.to_ascii_lowercase());
-            where_sql.push_str(" AND (lower(name) LIKE ? OR lower(server) LIKE ?)");
+        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = super::escape_like_pattern(&kw.to_ascii_lowercase());
+            where_sql.push_str(
+                r" AND (lower(name) LIKE ? ESCAPE '\' OR lower(server) LIKE ? ESCAPE '\')",
+            );
             binds.push(pattern.clone());
             binds.push(pattern);
         }

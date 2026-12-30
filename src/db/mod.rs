@@ -40,6 +40,31 @@ pub struct Database {
     pub(crate) source_write_locks: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     >,
+    /// 按分片 stem 串行化首次打开/迁移节点池，避免并发 cache miss 重复建池覆盖。
+    pub(crate) node_pool_open_locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
+    /// 串行化 node_index 全量重建，避免并发操作临时表 `node_index_new` 互相覆盖。
+    pub(crate) node_index_rebuild_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// 索引失效单调代次：防 rebuild 扫描中途发生写库失效，却把 built_at 误标成新鲜。
+    pub(crate) node_index_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// 转义 SQLite `LIKE ... ESCAPE '\'` 模式中的通配符（`\`、`%`、`_`），确保关键字按字面匹配。
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 impl Database {
@@ -89,6 +114,11 @@ impl Database {
             source_write_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            node_pool_open_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            node_index_rebuild_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            node_index_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         db.migrate().await?;
         let _ = db.prune_telemetry().await;
@@ -118,15 +148,21 @@ impl Database {
         *cache = None;
     }
 
-    /// 按分片 stem 获取或创建异步写入锁。
-    pub(crate) fn source_write_lock(&self, stem: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        let mut map = self
-            .source_write_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.entry(stem.to_string())
+    fn scoped_mutex(
+        locks: &std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+        >,
+        key: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.to_string())
             .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// 按分片 stem 获取或创建异步写入锁。
+    pub(crate) fn source_write_lock(&self, stem: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        Self::scoped_mutex(&self.source_write_locks, stem)
     }
 
     /// 节点库缓存键：`None`（未分组）用固定哨兵，避免与真实来源 id 撞车。
@@ -160,25 +196,61 @@ impl Database {
             .join(format!("{}.db", Self::node_db_stem(source_id)))
     }
 
-    pub(crate) async fn open_node_pool(&self, source_id: Option<&str>) -> Result<SqlitePool> {
+    async fn open_node_pool_inner(
+        &self,
+        source_id: Option<&str>,
+        create_if_missing: bool,
+    ) -> Result<Option<SqlitePool>> {
         let key = Self::node_pool_cache_key(source_id);
         {
             let mut pools = self.node_pools.lock().unwrap();
             if let Some((pool, last_used)) = pools.get_mut(&key) {
                 if !pool.is_closed() {
                     *last_used = std::time::Instant::now();
-                    return Ok(pool.clone());
+                    return Ok(Some(pool.clone()));
                 } else {
                     pools.remove(&key);
                 }
             }
         }
-        let pool = Self::connect_node_pool(&self.node_db_path(source_id)).await?;
+        // 同分片首次打开与换名串行化：在 open_lock 内检查磁盘存在性并建池，避免并发写库换名期间建出空库
+        let open_lock = Self::scoped_mutex(&self.node_pool_open_locks, &key);
+        let _guard = open_lock.lock().await;
+        {
+            let mut pools = self.node_pools.lock().unwrap();
+            if let Some((pool, last_used)) = pools.get_mut(&key) {
+                if !pool.is_closed() {
+                    *last_used = std::time::Instant::now();
+                    return Ok(Some(pool.clone()));
+                } else {
+                    pools.remove(&key);
+                }
+            }
+        }
+        let path = self.node_db_path(source_id);
+        if !create_if_missing && !path.exists() {
+            return Ok(None);
+        }
+        let pool = Self::connect_node_pool(&path).await?;
         self.node_pools
             .lock()
             .unwrap()
             .insert(key, (pool.clone(), std::time::Instant::now()));
-        Ok(pool)
+        Ok(Some(pool))
+    }
+
+    pub(crate) async fn open_node_pool(&self, source_id: Option<&str>) -> Result<SqlitePool> {
+        self.open_node_pool_inner(source_id, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("打开节点分片池失败"))
+    }
+
+    /// 仅当节点分片库已存在时才打开连接池（避免只读路径因 `mode=rwc` 创建空库文件）。
+    pub(crate) async fn open_node_pool_if_exists(
+        &self,
+        source_id: Option<&str>,
+    ) -> Result<Option<SqlitePool>> {
+        self.open_node_pool_inner(source_id, false).await
     }
 
     /// 打开（不缓存）一个节点库连接池，`open_node_pool` 的底层实现。
@@ -291,7 +363,7 @@ impl Database {
             let db = self.clone();
             let id = id.to_owned();
             tasks.spawn(async move {
-                let Ok(pool) = db.open_node_pool(scope.as_deref()).await else {
+                let Ok(Some(pool)) = db.open_node_pool_if_exists(scope.as_deref()).await else {
                     return None;
                 };
                 let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nodes WHERE id = ?")
@@ -318,10 +390,9 @@ impl Database {
         let scopes = self.node_scopes(source_id).await?;
         let mut pools = Vec::with_capacity(scopes.len());
         for scope in scopes {
-            if !self.node_db_path(scope.as_deref()).exists() {
+            let Some(pool) = self.open_node_pool_if_exists(scope.as_deref()).await? else {
                 continue;
-            }
-            let pool = self.open_node_pool(scope.as_deref()).await?;
+            };
             pools.push((scope, pool));
         }
         Ok(pools)

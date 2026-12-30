@@ -1959,3 +1959,80 @@ async fn trim_cached_pools_evicts_idle_and_excess_pools() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn like_escape_and_readonly_shard_and_sources_read() {
+    let dir = std::env::temp_dir().join(format!("vproxy-db-fixes-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("vproxy.db");
+    let db = Database::connect(db_path.to_str().unwrap()).await.unwrap();
+
+    // 1. 不存在的分片库在只读打开时不创建空库文件
+    assert!(db
+        .open_node_pool_if_exists(Some("missing-src"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!db.node_db_path(Some("missing-src")).exists());
+
+    // 2. 删除 __ungrouped__ 记录后，list_sources 仍返回默认源且不向库写入新行
+    sqlx::query("DELETE FROM sources WHERE id = ?")
+        .bind(UNGROUPED_SOURCE_ID)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let listed = db.list_sources().await.unwrap();
+    assert!(listed.iter().any(|s| s.id == UNGROUPED_SOURCE_ID));
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sources WHERE id = ?")
+        .bind(UNGROUPED_SOURCE_ID)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0);
+
+    // 3. LIKE 通配符 % 和 _ 按字面匹配
+    let now = chrono::Utc::now();
+    let make_node = |id: &str, name: &str, port: u16| Node {
+        id: id.into(),
+        source_id: None,
+        protocol: "ss".into(),
+        name: name.into(),
+        server: "1.2.3.4".into(),
+        port,
+        raw: format!("ss://{id}"),
+        config: serde_json::json!({}),
+        country: None,
+        latency_ms: None,
+        latency_ok: None,
+        download_kbps: None,
+        latency_kernel: None,
+        latency_test_kind: None,
+        latency_tested_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    db.import_nodes(&[
+        make_node("n-pct", "HK-100%_vip", 443),
+        make_node("n-plain", "HK-1000-vip", 444),
+    ])
+    .await
+    .unwrap();
+    let matched = db
+        .list_nodes(
+            None,
+            Some(UNGROUPED_SOURCE_ID),
+            Some("100%_"),
+            None,
+            None,
+            1,
+            20,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched.items.len(), 1);
+    assert_eq!(matched.items[0].id, "n-pct");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

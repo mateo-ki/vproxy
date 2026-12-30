@@ -301,8 +301,10 @@ impl Database {
             binds.push(value.to_string());
         }
         if let Some(value) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = format!("%{}%", value.to_ascii_lowercase());
-            where_sql.push_str(" AND (lower(name) LIKE ? OR lower(server) LIKE ?)");
+            let pattern = super::escape_like_pattern(&value.to_ascii_lowercase());
+            where_sql.push_str(
+                r" AND (lower(name) LIKE ? ESCAPE '\' OR lower(server) LIKE ? ESCAPE '\')",
+            );
             binds.push(pattern.clone());
             binds.push(pattern);
         }
@@ -1980,6 +1982,12 @@ impl Database {
                 .await;
             old_pool.close().await;
         }
+        // 持有 open_lock 完成旧连接回收与文件原子换名，阻止并发只读路径在 rename 前重开句柄
+        let open_lock = Self::scoped_mutex(
+            &self.node_pool_open_locks,
+            &Self::node_pool_cache_key(Some(source_id)),
+        );
+        let _open_guard = open_lock.lock().await;
         // 清理构建期间可能被读者重新打开并缓存的连接池句柄
         if let Ok(Some(reopened)) = self.take_node_pool(Some(source_id)).await {
             let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -2009,6 +2017,7 @@ impl Database {
         } else {
             std::fs::rename(&temporary, &destination)?;
         }
+        drop(_open_guard);
         // 整源换血：汇总表必须重扫，否则候选还是上一批的 id。
         self.invalidate_node_index().await;
         Ok(inserted + carried_over)

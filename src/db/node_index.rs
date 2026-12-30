@@ -69,16 +69,23 @@ impl Database {
         .await;
     }
 
-    /// 分片内容变了就调这个：把索引标成过期，下一次读会先重建。
+    /// 分片内容变了就调这个：递增失效代次并把索引标成过期，下一次读会先重建。
     /// 拉取完成、测速完成、删源/清空这些"结果马上要用"的地方都走它。
     pub async fn invalidate_node_index(&self) {
+        self.node_index_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.set_node_index_built_at(0).await;
         self.invalidate_node_cache().await;
     }
 
     /// 全量重建：并发扫各分片的元数据 -> 先写临时表 -> 换名。
-    /// 换名而不是 DELETE+INSERT：中途失败不会留下一张空索引让读侧当真。
+    /// 换名而不是 DELETE+INSERT：中途失败不会留下一张空索引让读侧当真；
+    /// 串行单飞（singleflight）且任意分片扫描出错或中途被并发写入失效都不以残缺/过期结果标新。
     pub async fn rebuild_node_index(&self) -> Result<u64> {
+        let _guard = self.node_index_rebuild_lock.lock().await;
+        let start_epoch = self
+            .node_index_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut tasks = tokio::task::JoinSet::new();
         for scope in self.node_scopes(None).await? {
             if !self.node_db_path(scope.as_deref()).exists() {
@@ -86,8 +93,13 @@ impl Database {
             }
             let db = self.clone();
             tasks.spawn(async move {
-                let Ok(pool) = db.open_node_pool(scope.as_deref()).await else {
-                    return Vec::new();
+                let Some(pool) = db
+                    .open_node_pool_if_exists(scope.as_deref())
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    return Err(());
                 };
                 match sqlx::query(
                     "SELECT id, source_id, protocol, latency_ms, latency_ok FROM nodes",
@@ -95,7 +107,7 @@ impl Database {
                 .fetch_all(&pool)
                 .await
                 {
-                    Ok(rows) => rows
+                    Ok(rows) => Ok(rows
                         .into_iter()
                         .filter_map(|row| {
                             Some(IndexedNode {
@@ -116,19 +128,24 @@ impl Database {
                                     != 0,
                             })
                         })
-                        .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()),
                     Err(error) => {
                         tracing::warn!(%error, "node_index 重建：分片扫描失败");
-                        Vec::new()
+                        Err(())
                     }
                 }
             });
         }
         let mut rows = Vec::new();
+        let mut partial_failure = false;
         while let Some(joined) = tasks.join_next().await {
-            if let Ok(part) = joined {
-                rows.extend(part);
+            match joined {
+                Ok(Ok(part)) => rows.extend(part),
+                Ok(Err(())) | Err(_) => partial_failure = true,
             }
+        }
+        if partial_failure {
+            anyhow::bail!("node_index 重建遭遇部分分片失败，回退分片扫描以防漏节点");
         }
 
         let mut tx = self.pool.begin().await?;
@@ -180,7 +197,15 @@ impl Database {
             .await?;
         tx.commit().await?;
 
-        self.set_node_index_built_at(now_unix()).await;
+        if self
+            .node_index_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == start_epoch
+        {
+            self.set_node_index_built_at(now_unix()).await;
+        } else {
+            self.set_node_index_built_at(0).await;
+        }
         tracing::debug!(stored = rows.len(), "node_index 重建完成");
         Ok(rows.len() as u64)
     }

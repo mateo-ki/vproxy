@@ -2176,6 +2176,10 @@ impl VpnApp {
     }
 
     pub(crate) fn speedtest_one(&mut self, id: String) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         self.speedtester.reset_cancel();
         self.speedtest_target_node_id = Some(id.clone());
         let st = self.speedtester.clone();
@@ -2201,8 +2205,12 @@ impl VpnApp {
     }
 
     pub(crate) fn speedtest_one_download(&mut self, id: String) {
+        if self.busy || self.speedtest_busy {
+            self.status = "已有测速或其它任务正在运行，请稍候".into();
+            return;
+        }
         self.speedtester.reset_cancel();
-        let cancel_token = self.speedtester.cancel_token();
+        let (cancel_token, cancel_guard) = self.speedtester.register_run_cancel();
         self.speedtest_busy = true;
         self.speedtest_phase = 1;
         self.speedtest_live_mbps = 0.0;
@@ -2248,6 +2256,7 @@ impl VpnApp {
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
+            let _cancel_guard = cancel_guard;
             // 如果不是当前活动节点，拉起独立的临时测速内核，绝不切换、不干扰当前主代理！
             let target_node = if !is_current_active {
                 match db.get_node(&id).await {
@@ -3115,19 +3124,33 @@ impl VpnApp {
         }
     }
 
-    /// 将 `proxy_config.rules` 同步回 `custom_rules_text`（与 `Subscription` 原生文本），并保存应用到内核。
+    /// 将 `proxy_config.rules` 同步回 `custom_rules_text`（非 Subscription 模式），并保存应用到内核。
     pub(crate) fn sync_rules_text_and_save(&mut self) {
-        if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
-            self.custom_rules_text = lines
-                .into_iter()
-                .map(|l| format!("- {l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-        } else {
-            self.custom_rules_text.clear();
+        if self.proxy_config.routing_mode != RoutingMode::Subscription {
+            if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
+                self.custom_rules_text = lines
+                    .into_iter()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            } else {
+                self.custom_rules_text.clear();
+            }
         }
-        if self.proxy_config.routing_mode == RoutingMode::Subscription {
-            self.proxy_config.subscription_rules_yaml = Some(self.custom_rules_text.clone());
+        crate::gui::views::proxy::connections::prune_recent_unmatched_by_rules(
+            &mut self.recent_unmatched_connections,
+            &self.proxy_config.rules,
+        );
+        if crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
+            self.proxy_config.routing_mode,
+        ) && self.pending_rule_conn_prune.is_empty()
+        {
+            self.pending_rule_conn_prune = self
+                .proxy_config
+                .rules
+                .iter()
+                .map(|r| r.matcher.clone())
+                .collect();
         }
         self.save_proxy_config();
     }

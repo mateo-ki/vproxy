@@ -34,6 +34,14 @@ pub unsafe extern "C" fn vpn_free_string(ptr: *mut c_char) {
     }
 }
 
+/// 辅助函数：将 Rust String 转换为堆分配的 CString 指针（含内部 `\0` 时转为合法 JSON 错误响应）。
+fn to_c_string_or_error(s: String, context: &str) -> *mut c_char {
+    match CString::new(s) {
+        Ok(c) => CString::into_raw(c),
+        Err(_) => ffi_error_json(&format!("{context} contains interior NUL byte")),
+    }
+}
+
 /// 辅助函数：将 Rust String 转换为堆分配的 CString 指针。
 fn to_c_string(s: String) -> *mut c_char {
     CString::new(s)
@@ -41,13 +49,30 @@ fn to_c_string(s: String) -> *mut c_char {
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// 辅助函数：将 C 字符串安全解析为 &str。
-unsafe fn c_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+/// 构造合法 JSON 错误响应字符串（由 serde_json 自动转义引号与控制字符）。
+fn ffi_error_json(msg: &str) -> *mut c_char {
+    to_c_string(serde_json::json!({ "error": msg }).to_string())
+}
+
+/// FFI 边界异常隔离：防止 Rust panic 跨 C ABI 传播导致未定义行为。
+fn ffi_catch<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// 辅助函数：将 C 字符串安全解析为 Option<&str>，区分 NULL 与非法 UTF-8。
+unsafe fn c_to_opt_str<'a>(
+    ptr: *const c_char,
+) -> std::result::Result<Option<&'a str>, std::str::Utf8Error> {
     if ptr.is_null() {
-        None
+        Ok(None)
     } else {
-        CStr::from_ptr(ptr).to_str().ok()
+        CStr::from_ptr(ptr).to_str().map(Some)
     }
+}
+
+/// 辅助函数：将 C 字符串安全解析为 &str（NULL 或非法 UTF-8 均返回 None）。
+unsafe fn c_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    c_to_opt_str(ptr).ok().flatten()
 }
 
 /// 解析订阅文本或多行节点链接为 JSON 字符串。
@@ -66,15 +91,17 @@ unsafe fn c_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 /// 保持有效的合法 UTF-8 C 字符串。
 #[no_mangle]
 pub unsafe extern "C" fn vpn_parse_subscription(content: *const c_char) -> *mut c_char {
-    let Some(raw_content) = c_to_str(content) else {
-        return to_c_string(r#"{"error":"invalid null or non-utf8 string"}"#.to_string());
-    };
+    ffi_catch(std::ptr::null_mut(), || {
+        let Some(raw_content) = c_to_str(content) else {
+            return ffi_error_json("invalid null or non-utf8 string");
+        };
 
-    let nodes = crate::parser::parse_subscription(raw_content, None);
-    match serde_json::to_string(&nodes) {
-        Ok(json) => to_c_string(json),
-        Err(e) => to_c_string(format!(r#"{{"error":"serialization failed: {e}"}}"#)),
-    }
+        let nodes = crate::parser::parse_subscription(raw_content, None);
+        match serde_json::to_string(&nodes) {
+            Ok(json) => to_c_string(json),
+            Err(e) => ffi_error_json(&format!("serialization failed: {e}")),
+        }
+    })
 }
 
 /// 快捷获取订阅文本中包含的可用节点数量。
@@ -84,11 +111,13 @@ pub unsafe extern "C" fn vpn_parse_subscription(content: *const c_char) -> *mut 
 /// 保持有效的合法 UTF-8 C 字符串。
 #[no_mangle]
 pub unsafe extern "C" fn vpn_parse_nodes_count(content: *const c_char) -> i32 {
-    let Some(raw_content) = c_to_str(content) else {
-        return -1;
-    };
-    let nodes = crate::parser::parse_subscription(raw_content, None);
-    nodes.len() as i32
+    ffi_catch(-1, || {
+        let Some(raw_content) = c_to_str(content) else {
+            return -1;
+        };
+        let nodes = crate::parser::parse_subscription(raw_content, None);
+        i32::try_from(nodes.len()).unwrap_or(i32::MAX)
+    })
 }
 
 /// 将节点与配置选项编译为目标代理内核的配置内容（YAML 或 JSON 字符串）。
@@ -113,47 +142,54 @@ pub unsafe extern "C" fn vpn_compile_config(
     node_json: *const c_char,
     options_json: *const c_char,
 ) -> *mut c_char {
-    let Some(k_str) = c_to_str(kernel_kind) else {
-        return to_c_string(r#"{"error":"kernel_kind must not be null"}"#.to_string());
-    };
-    let Some(n_str) = c_to_str(node_json) else {
-        return to_c_string(r#"{"error":"node_json must not be null"}"#.to_string());
-    };
+    ffi_catch(std::ptr::null_mut(), || {
+        let k_str = match c_to_opt_str(kernel_kind) {
+            Ok(Some(s)) => s,
+            Ok(None) => return ffi_error_json("kernel_kind must not be null"),
+            Err(_) => return ffi_error_json("kernel_kind is not valid utf-8"),
+        };
+        let n_str = match c_to_opt_str(node_json) {
+            Ok(Some(s)) => s,
+            Ok(None) => return ffi_error_json("node_json must not be null"),
+            Err(_) => return ffi_error_json("node_json is not valid utf-8"),
+        };
 
-    let node: Node = match serde_json::from_str(n_str) {
-        Ok(n) => n,
-        Err(e) => return to_c_string(format!(r#"{{"error":"invalid node_json: {e}"}}"#)),
-    };
+        let node: Node = match serde_json::from_str(n_str) {
+            Ok(n) => n,
+            Err(e) => return ffi_error_json(&format!("invalid node_json: {e}")),
+        };
 
-    let options: MihomoConfigOptions = if let Some(opt_str) = c_to_str(options_json) {
-        match serde_json::from_str(opt_str) {
-            Ok(opts) => opts,
-            Err(e) => return to_c_string(format!(r#"{{"error":"invalid options_json: {e}"}}"#)),
+        let options: MihomoConfigOptions = match c_to_opt_str(options_json) {
+            Ok(Some(opt_str)) => match serde_json::from_str(opt_str) {
+                Ok(opts) => opts,
+                Err(e) => return ffi_error_json(&format!("invalid options_json: {e}")),
+            },
+            Ok(None) => MihomoConfigOptions::default(),
+            Err(_) => return ffi_error_json("options_json is not valid utf-8"),
+        };
+
+        let plan = lower_options_to_ir(&options, Some(&node));
+
+        let result = match k_str.to_ascii_lowercase().as_str() {
+            "mihomo" | "clash" => MihomoCompiler::default().compile(&plan),
+            "sing-box" | "singbox" => SingBoxCompiler::default().compile(&plan),
+            "vp-core" | "vpcore" | "vp_core" => VpCoreCompiler.compile(&plan),
+            "xray" => XrayCompiler::default().compile(&plan),
+            "meow" => MeowCompiler.compile(&plan),
+            other => return ffi_error_json(&format!("unsupported kernel kind: {other}")),
+        };
+
+        match result {
+            Ok(artifact) => match artifact {
+                CompiledArtifact::Yaml(yaml) => to_c_string_or_error(yaml, "compiled yaml"),
+                CompiledArtifact::Json(json) => to_c_string_or_error(
+                    serde_json::to_string_pretty(&json).unwrap_or_else(|_| json.to_string()),
+                    "compiled json",
+                ),
+            },
+            Err(e) => ffi_error_json(&format!("compilation failed: {e}")),
         }
-    } else {
-        MihomoConfigOptions::default()
-    };
-
-    let plan = lower_options_to_ir(&options, Some(&node));
-
-    let result = match k_str.to_ascii_lowercase().as_str() {
-        "mihomo" | "clash" => MihomoCompiler::default().compile(&plan),
-        "sing-box" | "singbox" => SingBoxCompiler::default().compile(&plan),
-        "vp-core" | "vpcore" | "vp_core" => VpCoreCompiler.compile(&plan),
-        "xray" => XrayCompiler::default().compile(&plan),
-        "meow" => MeowCompiler.compile(&plan),
-        other => return to_c_string(format!(r#"{{"error":"unsupported kernel kind: {other}"}}"#)),
-    };
-
-    match result {
-        Ok(artifact) => match artifact {
-            CompiledArtifact::Yaml(yaml) => to_c_string(yaml),
-            CompiledArtifact::Json(json) => to_c_string(
-                serde_json::to_string_pretty(&json).unwrap_or_else(|_| json.to_string()),
-            ),
-        },
-        Err(e) => to_c_string(format!(r#"{{"error":"compilation failed: {e}"}}"#)),
-    }
+    })
 }
 
 /// 快速轻量 TCP 握手测速（跨平台阻塞探测，毫秒单位）。
@@ -176,31 +212,38 @@ pub unsafe extern "C" fn vpn_test_tcp_latency(
     port: u16,
     timeout_ms: u32,
 ) -> i32 {
-    let Some(host_str) = c_to_str(host) else {
-        return -1;
-    };
+    ffi_catch(-1, || {
+        let Some(host_str) = c_to_str(host) else {
+            return -1;
+        };
 
-    let timeout = Duration::from_millis(timeout_ms as u64);
-    let start = Instant::now();
+        let timeout = Duration::from_millis(u64::from(timeout_ms));
+        let start = Instant::now();
+        let deadline = start + timeout;
 
-    let addrs: Vec<SocketAddr> = match (host_str, port).to_socket_addrs() {
-        Ok(iter) => iter.collect(),
-        Err(_) => return -1,
-    };
+        let addrs: Vec<SocketAddr> = match (host_str, port).to_socket_addrs() {
+            Ok(iter) => iter.collect(),
+            Err(_) => return -1,
+        };
 
-    if addrs.is_empty() {
-        return -1;
-    }
-
-    // 优先尝试可解析的套接字地址
-    for addr in addrs {
-        if let Ok(_stream) = TcpStream::connect_timeout(&addr, timeout) {
-            let elapsed = start.elapsed().as_millis() as i32;
-            return elapsed.max(1);
+        if addrs.is_empty() {
+            return -1;
         }
-    }
 
-    -1
+        // 在总 timeout 预算内依次探测候选地址，避免多地址逐一消费完整 timeout
+        for addr in addrs {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(_stream) = TcpStream::connect_timeout(&addr, remaining) {
+                let elapsed_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+                return elapsed_ms.max(1);
+            }
+        }
+
+        -1
+    })
 }
 
 // ── VProxy 品牌规范导出别名 ───────────────────────────────────────
@@ -354,6 +397,29 @@ mod tests {
         unsafe {
             let latency = vpn_test_tcp_latency(invalid_host.as_ptr(), 54321, 100);
             assert_eq!(latency, -1);
+        }
+    }
+
+    #[test]
+    fn test_ffi_error_json_escapes_special_chars() {
+        let valid_nodes = crate::parser::parse_subscription(
+            "ss://YWVzLTEyOC1nY206cGFzc3dvcmRAMTI3LjAuMC4xOjgzODg=#T",
+            None,
+        );
+        let good_node = CString::new(serde_json::to_string(&valid_nodes[0]).unwrap()).unwrap();
+        let bad_kernel = CString::new("bad\"kernel\nline").unwrap();
+        unsafe {
+            let err_ptr =
+                vpn_compile_config(bad_kernel.as_ptr(), good_node.as_ptr(), std::ptr::null());
+            assert!(!err_ptr.is_null());
+            let err_str = CStr::from_ptr(err_ptr).to_str().unwrap();
+            let parsed: serde_json::Value =
+                serde_json::from_str(err_str).expect("error output must always be valid JSON");
+            assert!(parsed["error"]
+                .as_str()
+                .unwrap()
+                .contains("bad\"kernel\nline"));
+            vpn_free_string(err_ptr);
         }
     }
 }

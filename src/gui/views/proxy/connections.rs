@@ -39,6 +39,80 @@ fn unmatched_dedup_key(c: &ActiveConnectionInfo) -> (String, String) {
     (target, c.process.trim().to_ascii_lowercase())
 }
 
+/// 提取当前路由模式下实际生效的用户分流规则列表：
+/// - `Rule` / `ChinaDirect` / `GfwList`：仅返回 `config.rules`（避免误用未保存草稿或订阅规则）。
+/// - `Subscription`：合并用户新增规则 `config.rules` 与当前订阅原生规则文本（带缓存，避免 60FPS 重复解析）。
+pub(crate) fn effective_covered_rules<'a>(
+    config: &'a crate::proxy::MihomoConfigOptions,
+    custom_rules_text: &str,
+) -> std::borrow::Cow<'a, [crate::proxy::TrafficRule]> {
+    if !routing_mode_uses_user_rules(config.routing_mode) {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    if config.routing_mode != crate::proxy::RoutingMode::Subscription {
+        return std::borrow::Cow::Borrowed(&config.rules);
+    }
+
+    let sub_text = config
+        .subscription_rules_yaml
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(custom_rules_text);
+    if sub_text.trim().is_empty() {
+        return std::borrow::Cow::Borrowed(&config.rules);
+    }
+
+    thread_local! {
+        static SUB_RULE_CACHE: std::cell::RefCell<Option<(String, Vec<crate::proxy::TrafficRule>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let parsed_sub = SUB_RULE_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_src, cached_rules)) = guard.as_ref() {
+            if cached_src == sub_text {
+                return cached_rules.clone();
+            }
+        }
+        let parsed = crate::proxy::rule_io::parse_rules_text(sub_text).rules;
+        *guard = Some((sub_text.to_string(), parsed.clone()));
+        parsed
+    });
+
+    if parsed_sub.is_empty() {
+        return std::borrow::Cow::Borrowed(&config.rules);
+    }
+    if config.rules.is_empty() {
+        return std::borrow::Cow::Owned(parsed_sub);
+    }
+    let mut combined = Vec::with_capacity(config.rules.len() + parsed_sub.len());
+    combined.extend(config.rules.iter().cloned());
+    combined.extend(parsed_sub);
+    std::borrow::Cow::Owned(combined)
+}
+
+/// 判断连接是否仍属于「未匹配规则」：
+/// 除内核标签仍为 MATCH/FINAL 外，还要求尚未被当前已保存/待热重载的用户规则覆盖。
+pub(crate) fn connection_is_still_unmatched(
+    c: &ActiveConnectionInfo,
+    covered_rules: &[crate::proxy::TrafficRule],
+) -> bool {
+    is_unmatched_rule(&c.rule)
+        && !covered_rules
+            .iter()
+            .any(|rule| connection_matches_rule_matcher(c, &rule.matcher))
+}
+
+/// 判断 DNS 记录是否仍属于「未匹配规则」（同连接列表逻辑，复用共享匹配器）。
+pub(crate) fn dns_record_is_unmatched(
+    r: &DnsRecord,
+    covered_rules: &[crate::proxy::TrafficRule],
+) -> bool {
+    is_unmatched_rule(&r.rule)
+        && !covered_rules.iter().any(|rule| {
+            fields_match_rule_matcher(&r.host, &r.ip, &r.process, &r.network, &rule.matcher)
+        })
+}
+
 /// 将本轮快照里刚刚断开且曾命中兜底 (MATCH/FINAL) 的连接记入历史环形队列，按目标+进程去重并置顶。
 /// 若该连接已经被 `covered_rules` 中的现有用户规则覆盖，则不再回写进历史未匹配列表。
 pub(crate) fn record_closed_unmatched_connections(
@@ -130,7 +204,17 @@ pub(crate) fn connection_matches_rule_matcher(
     c: &ActiveConnectionInfo,
     matcher: &crate::proxy::RuleMatcher,
 ) -> bool {
-    let host = c.host.trim();
+    fields_match_rule_matcher(&c.host, &c.destination, &c.process, &c.network, matcher)
+}
+
+fn fields_match_rule_matcher(
+    host: &str,
+    destination: &str,
+    process: &str,
+    network: &str,
+    matcher: &crate::proxy::RuleMatcher,
+) -> bool {
+    let host = host.trim();
     match matcher {
         crate::proxy::RuleMatcher::Domain(domain) => host.eq_ignore_ascii_case(domain.trim()),
         crate::proxy::RuleMatcher::DomainSuffix(suffix) => {
@@ -138,35 +222,39 @@ pub(crate) fn connection_matches_rule_matcher(
             if s.is_empty() || host.is_empty() {
                 return false;
             }
-            let h_low = host.to_ascii_lowercase();
-            let s_low = s.to_ascii_lowercase();
-            h_low == s_low || h_low.ends_with(&format!(".{s_low}"))
+            if host.len() == s.len() {
+                host.eq_ignore_ascii_case(s)
+            } else if host.len() > s.len() {
+                let split = host.len() - s.len();
+                host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(s)
+            } else {
+                false
+            }
         }
         crate::proxy::RuleMatcher::DomainKeyword(kw) => {
             let k = kw.trim();
             !k.is_empty() && contains_ignore_case(host, k)
         }
         crate::proxy::RuleMatcher::IpCidr(cidr) => {
-            let raw_ip = extract_ip_from_dest(&c.destination);
-            if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
-                ip_in_cidr(ip, cidr)
-            } else {
-                let prefix = cidr.trim().split('/').next().unwrap_or("");
-                !prefix.is_empty() && raw_ip.eq_ignore_ascii_case(prefix)
+            // 用户手动添加的 IP-CIDR 规则带 `no-resolve` 编译（见 lower.rs），仅当连接无域名或 host 本身就是 IP 字面量时才会命中
+            if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+                return false;
             }
+            let raw_ip = extract_connection_ip(host, destination);
+            raw_ip
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_some_and(|ip| ip_in_cidr(ip, cidr))
         }
         crate::proxy::RuleMatcher::ProcessName(proc_name) => {
-            c.process.trim().eq_ignore_ascii_case(proc_name.trim())
+            process.trim().eq_ignore_ascii_case(proc_name.trim())
         }
         crate::proxy::RuleMatcher::DestinationPort(spec) => {
-            let Some((_, port_str)) = c.destination.trim().rsplit_once(':') else {
-                return false;
-            };
-            let Ok(port) = port_str.trim().parse::<u16>() else {
+            let Some(port) = extract_connection_port(destination) else {
                 return false;
             };
             let spec = spec.trim();
-            if let Some((start_s, end_s)) = spec.split_once('-') {
+            if let Some((start_s, end_s)) = spec.split_once('-').or_else(|| spec.split_once(':')) {
                 if let (Ok(start), Ok(end)) =
                     (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
                 {
@@ -176,9 +264,12 @@ pub(crate) fn connection_matches_rule_matcher(
             spec.parse::<u16>().ok() == Some(port)
         }
         crate::proxy::RuleMatcher::Network(proto) => match proto {
-            crate::proxy::NetworkProtocol::Tcp => c.network.eq_ignore_ascii_case("tcp"),
-            crate::proxy::NetworkProtocol::Udp => c.network.eq_ignore_ascii_case("udp"),
+            crate::proxy::NetworkProtocol::Tcp => network.eq_ignore_ascii_case("tcp"),
+            crate::proxy::NetworkProtocol::Udp => network.eq_ignore_ascii_case("udp"),
         },
+        crate::proxy::RuleMatcher::Quic => {
+            network.eq_ignore_ascii_case("udp") && extract_connection_port(destination) == Some(443)
+        }
         _ => false,
     }
 }
@@ -189,6 +280,21 @@ pub(crate) fn prune_recent_unmatched_by_rule(
     matcher: &crate::proxy::RuleMatcher,
 ) {
     recent.retain(|entry| !connection_matches_rule_matcher(&entry.info, matcher));
+}
+
+/// 批量按当前生效规则集合清理「最近已断开的未匹配记录」。
+pub(crate) fn prune_recent_unmatched_by_rules(
+    recent: &mut std::collections::VecDeque<RecentUnmatchedConnection>,
+    rules: &[crate::proxy::TrafficRule],
+) {
+    if rules.is_empty() {
+        return;
+    }
+    recent.retain(|entry| {
+        !rules
+            .iter()
+            .any(|r| connection_matches_rule_matcher(&entry.info, &r.matcher))
+    });
 }
 
 /// 零堆内存分配的大小写无关子串搜索（针对 ASCII 路径执行零拷贝字节滑动窗口，非 ASCII 自动平滑回退）
@@ -244,6 +350,14 @@ fn infer_domain_suffix(host: &str) -> String {
 /// 从形如 "104.21.5.12:443" 或 "[::1]:80" 中提取纯 IP
 fn extract_ip_from_dest(dest: &str) -> String {
     let dest = dest.trim();
+    if dest.parse::<std::net::IpAddr>().is_ok() {
+        return dest.to_string();
+    }
+    if let Some(rest) = dest.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip.to_string();
+        }
+    }
     if let Some(idx) = dest.rfind(':') {
         dest[..idx]
             .trim_start_matches('[')
@@ -252,6 +366,38 @@ fn extract_ip_from_dest(dest: &str) -> String {
     } else {
         dest.to_string()
     }
+}
+
+/// 优先从 `destination` 提取真实 IP，若 `destination` 仅含端口（如 VP-Core 未回填 destinationIP 时）
+/// 且 `host` 本身是 IP 字面量，则回退提取 `host`。
+fn extract_connection_ip(host: &str, dest: &str) -> String {
+    let raw = extract_ip_from_dest(dest);
+    if raw.parse::<std::net::IpAddr>().is_ok() {
+        return raw;
+    }
+    let host_ip = extract_ip_from_dest(host);
+    if host_ip.parse::<std::net::IpAddr>().is_ok() {
+        return host_ip;
+    }
+    raw
+}
+
+/// 从 `destination`（支持 "ip:port"、"443" 或 "[::1]:443"）解析目标端口号，排除裸 IPv6 地址误匹配。
+fn extract_connection_port(dest: &str) -> Option<u16> {
+    let dest = dest.trim();
+    if let Ok(port) = dest.parse::<u16>() {
+        return Some(port);
+    }
+    if dest.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if dest.starts_with('[') {
+        return dest
+            .rsplit_once("]:")
+            .and_then(|(_, port_str)| port_str.trim().parse::<u16>().ok());
+    }
+    dest.rsplit_once(':')
+        .and_then(|(_, port_str)| port_str.trim().parse::<u16>().ok())
 }
 
 impl VpnApp {
@@ -379,11 +525,15 @@ impl VpnApp {
                         || contains_ignore_case(&c.rule, &filter)
                 };
 
+                let covered_rules =
+                    effective_covered_rules(&self.proxy_config, &self.custom_rules_text);
                 let filtered: Vec<&ActiveConnectionInfo> = self
                     .active_connections
                     .iter()
                     .filter(|c| {
-                        if self.connections_unmatched_only && !is_unmatched_rule(&c.rule) {
+                        if self.connections_unmatched_only
+                            && !connection_is_still_unmatched(c, covered_rules.as_ref())
+                        {
                             return false;
                         }
                         matches_conn_filter(c)
@@ -393,24 +543,22 @@ impl VpnApp {
                 let active_unmatched_keys: std::collections::HashSet<(String, String)> = self
                     .active_connections
                     .iter()
-                    .filter(|c| is_unmatched_rule(&c.rule))
+                    .filter(|c| connection_is_still_unmatched(c, covered_rules.as_ref()))
                     .map(unmatched_dedup_key)
                     .collect();
                 let active_unmatched_count = self
                     .active_connections
                     .iter()
-                    .filter(|c| is_unmatched_rule(&c.rule))
+                    .filter(|c| connection_is_still_unmatched(c, covered_rules.as_ref()))
                     .count();
-                let check_covered = routing_mode_uses_user_rules(self.proxy_config.routing_mode);
                 let recent_unmatched_all: Vec<&RecentUnmatchedConnection> = self
                     .recent_unmatched_connections
                     .iter()
                     .filter(|r| {
                         !active_unmatched_keys.contains(&unmatched_dedup_key(&r.info))
-                            && (!check_covered
-                                || !self.proxy_config.rules.iter().any(|rule| {
-                                    connection_matches_rule_matcher(&r.info, &rule.matcher)
-                                }))
+                            && !covered_rules.iter().any(|rule| {
+                                connection_matches_rule_matcher(&r.info, &rule.matcher)
+                            })
                     })
                     .collect();
                 let recent_unmatched_total = recent_unmatched_all.len();
@@ -778,7 +926,8 @@ impl VpnApp {
                                             );
 
                                             // 4. 分流规则微标 (零堆分配引用与惰性气泡提示)
-                                            let is_unmatched = is_unmatched_rule(&c.rule);
+                                            let is_kernel_unmatched = is_unmatched_rule(&c.rule);
+                                            let is_unmatched = connection_is_still_unmatched(c, covered_rules.as_ref());
                                             let is_direct = c.target.eq_ignore_ascii_case("direct") || c.rule.contains("DIRECT");
                                             let (rule_fill, rule_color) = if is_unmatched {
                                                 (theme::warning().gamma_multiply(0.18), theme::warning())
@@ -789,6 +938,8 @@ impl VpnApp {
                                             };
                                             let rule_label: &str = if is_unmatched {
                                                 "⚠️ 兜底 (MATCH)"
+                                            } else if is_kernel_unmatched {
+                                                "✓ 已加规则"
                                             } else {
                                                 c.rule.as_str()
                                             };
@@ -810,6 +961,8 @@ impl VpnApp {
                                                             if rule_resp.hovered() {
                                                                 if is_unmatched {
                                                                     rule_resp.on_hover_text("该连接未命中任何专属分流规则，当前由默认兜底规则 (MATCH) 接管。可点击右侧「➕ 规则」为其添加专属分流规则。");
+                                                                } else if is_kernel_unmatched {
+                                                                    rule_resp.on_hover_text(format!("已添加覆盖规则（等待旧连接重连后生效）\n原规则: {}\n派发目标: {}", c.rule, c.target));
                                                                 } else {
                                                                     rule_resp.on_hover_text(format!("命中分流规则: {}\n派发目标: {}", c.rule, c.target));
                                                                 }
@@ -835,10 +988,11 @@ impl VpnApp {
 
                                             // 7. 操作
                                             ui.horizontal(|ui| {
-                                                if ui
-                                                    .small_button("➕ 规则")
-                                                    .on_hover_text("为此目标地址或进程快捷添加分流规则并热重载生效")
-                                                    .clicked()
+                                                if is_unmatched
+                                                    && ui
+                                                        .small_button("➕ 规则")
+                                                        .on_hover_text("为此目标地址或进程快捷添加分流规则并热重载生效")
+                                                        .clicked()
                                                 {
                                                     open_quick_rule = Some((
                                                         c.host.clone(),
@@ -1050,6 +1204,8 @@ impl VpnApp {
                 }
             }
             ConnectionsTab::Dns => {
+                let covered_rules =
+                    effective_covered_rules(&self.proxy_config, &self.custom_rules_text);
                 // 统计各分流目标分组数量，便于排查某一个分组的 DNS 记录
                 let mut dns_group_counts: Vec<(String, usize)> = Vec::new();
                 for r in &self.dns_records {
@@ -1156,7 +1312,7 @@ impl VpnApp {
                     .filter(|r| {
                         let group_match = match g_filter {
                             "all" | "" => true,
-                            "MATCH" => is_unmatched_rule(&r.rule),
+                            "MATCH" => dns_record_is_unmatched(r, covered_rules.as_ref()),
                             other => {
                                 let tgt = if r.target.trim().is_empty() {
                                     "未分组"
@@ -1331,13 +1487,24 @@ impl VpnApp {
                                                 });
 
                                             // 6. 分流动作（同时展示出站分组 + 命中规则，点击可直筛该分组）
-                                            let is_direct = r.target.eq_ignore_ascii_case("direct") || r.rule.contains("DIRECT");
-                                            let (rule_fill, rule_color) = if is_direct {
+                                            let is_kernel_unmatched = is_unmatched_rule(&r.rule);
+                                            let dns_unmatched =
+                                                dns_record_is_unmatched(r, covered_rules.as_ref());
+                                            let is_direct = r.target.eq_ignore_ascii_case("direct")
+                                                || r.rule.contains("DIRECT");
+                                            let (rule_fill, rule_color) = if dns_unmatched {
+                                                (
+                                                    theme::warning().gamma_multiply(0.18),
+                                                    theme::warning(),
+                                                )
+                                            } else if is_direct {
                                                 (theme::panel_hover(), theme::text_secondary())
                                             } else {
                                                 (theme::accent_bg(), theme::accent_strong())
                                             };
-                                            let action_label = if r.target.trim().is_empty() {
+                                            let action_label = if is_kernel_unmatched && !dns_unmatched {
+                                                "✓ 已加规则".to_string()
+                                            } else if r.target.trim().is_empty() {
                                                 r.rule.clone()
                                             } else {
                                                 format!("{} · {}", r.target, r.rule)
@@ -1385,10 +1552,11 @@ impl VpnApp {
 
                                             // 7. 操作与复制
                                             ui.horizontal(|ui| {
-                                                if ui
-                                                    .small_button("➕ 规则")
-                                                    .on_hover_text("为此解析域名快捷添加分流规则并热重载生效")
-                                                    .clicked()
+                                                if dns_unmatched
+                                                    && ui
+                                                        .small_button("➕ 规则")
+                                                        .on_hover_text("为此解析域名快捷添加分流规则并热重载生效")
+                                                        .clicked()
                                                 {
                                                     open_quick_rule = Some((
                                                         r.host.clone(),
@@ -1440,10 +1608,15 @@ impl VpnApp {
         }
 
         if let Some((host, dest, proc, direct)) = open_quick_rule {
-            let raw_ip = extract_ip_from_dest(&dest);
-            let (rule_type, payload) = if !host.is_empty() {
+            let raw_ip = extract_connection_ip(&host, &dest);
+            let valid_ip = raw_ip.parse::<std::net::IpAddr>().is_ok();
+            let host_is_ip = !host.trim().is_empty()
+                && extract_ip_from_dest(&host)
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
+            let (rule_type, payload) = if !host.is_empty() && !host_is_ip {
                 (QuickRuleType::DomainSuffix, infer_domain_suffix(&host))
-            } else if !raw_ip.is_empty() {
+            } else if valid_ip {
                 (QuickRuleType::IpCidr, format!("{raw_ip}/32"))
             } else {
                 (QuickRuleType::ProcessName, proc.clone())
@@ -1456,7 +1629,7 @@ impl VpnApp {
             self.quick_rule_modal = Some(QuickRuleModalState {
                 rule_type,
                 host,
-                ip: raw_ip,
+                ip: if valid_ip { raw_ip } else { String::new() },
                 process: proc,
                 payload,
                 action,
@@ -1647,7 +1820,10 @@ impl VpnApp {
                 matcher,
                 action: state.action,
             };
-            if self.proxy_config.rules.is_empty() && !self.custom_rules_text.trim().is_empty() {
+            if self.proxy_config.routing_mode != crate::proxy::RoutingMode::Subscription
+                && self.proxy_config.rules.is_empty()
+                && !self.custom_rules_text.trim().is_empty()
+            {
                 self.proxy_config.rules =
                     crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text).rules;
             }
@@ -1660,15 +1836,13 @@ impl VpnApp {
             );
             self.pending_rule_conn_prune.push(new_rule.matcher.clone());
             self.proxy_config.rules.insert(0, new_rule);
-            if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
-                self.custom_rules_text = lines
-                    .into_iter()
-                    .map(|l| format!("- {l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if self.proxy_config.routing_mode == crate::proxy::RoutingMode::Subscription {
-                    self.proxy_config.subscription_rules_yaml =
-                        Some(self.custom_rules_text.clone());
+            if self.proxy_config.routing_mode != crate::proxy::RoutingMode::Subscription {
+                if let Ok(lines) = crate::proxy::rule_io::export_lines(&self.proxy_config.rules) {
+                    self.custom_rules_text = lines
+                        .into_iter()
+                        .map(|l| format!("- {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 }
             }
             self.save_proxy_config();
@@ -1776,5 +1950,157 @@ mod tests {
 
         record_closed_unmatched_connections(&mut recent, &prev2, &curr, "09:07:00", &[added_rule]);
         assert!(recent.is_empty());
+    }
+
+    #[test]
+    fn vpcore_ip_and_active_unmatched_are_covered_by_rules() {
+        let conn_ip = ActiveConnectionInfo {
+            id: "vp-1".into(),
+            network: "tcp".into(),
+            host: "1.1.1.1".into(),
+            destination: "443".into(),
+            process: "chrome.exe".into(),
+            rule: "MATCH".into(),
+            target: "PROXY".into(),
+            chains: vec![],
+            upload: 0,
+            download: 0,
+        };
+        let ip_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::IpCidr("1.1.1.1/32".into()),
+            action: crate::proxy::RuleAction::Direct,
+        };
+        let port_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::DestinationPort("443".into()),
+            action: crate::proxy::RuleAction::Proxy,
+        };
+        assert!(connection_matches_rule_matcher(&conn_ip, &ip_rule.matcher));
+        assert!(connection_matches_rule_matcher(
+            &conn_ip,
+            &port_rule.matcher
+        ));
+        assert!(connection_is_still_unmatched(&conn_ip, &[]));
+        assert!(!connection_is_still_unmatched(&conn_ip, &[ip_rule]));
+
+        let conn_domain = ActiveConnectionInfo {
+            id: "c-2".into(),
+            network: "tcp".into(),
+            host: "api.bilibili.com".into(),
+            destination: "1.2.3.4:443".into(),
+            process: "chrome.exe".into(),
+            rule: "MATCH(PROXY)".into(),
+            target: "PROXY".into(),
+            chains: vec![],
+            upload: 10,
+            download: 20,
+        };
+        let bili_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::DomainSuffix("bilibili.com".into()),
+            action: crate::proxy::RuleAction::Direct,
+        };
+        assert!(!connection_is_still_unmatched(&conn_domain, &[bili_rule]));
+
+        let cfg = crate::proxy::MihomoConfigOptions {
+            routing_mode: crate::proxy::RoutingMode::Subscription,
+            ..Default::default()
+        };
+        let covered = effective_covered_rules(&cfg, "- DOMAIN-SUFFIX,983698.xyz,DIRECT");
+        assert_eq!(covered.len(), 1);
+        assert_eq!(
+            covered[0].matcher,
+            crate::proxy::RuleMatcher::DomainSuffix("983698.xyz".into())
+        );
+
+        let matched_conn = ActiveConnectionInfo {
+            rule: "DOMAIN-SUFFIX(github.com, PROXY)".into(),
+            ..conn_domain.clone()
+        };
+        assert!(!connection_is_still_unmatched(&matched_conn, &[]));
+
+        let dns_matched = DnsRecord {
+            id: "d-1".into(),
+            host: "github.com".into(),
+            ip: "1.2.3.4:443".into(),
+            port: "443".into(),
+            process: "chrome.exe".into(),
+            rule: "DOMAIN-SUFFIX(github.com)".into(),
+            target: "PROXY".into(),
+            network: "TCP".into(),
+            time_str: "10:00:00".into(),
+        };
+        let dns_unmatched = DnsRecord {
+            id: "d-2".into(),
+            host: "sub.983698.xyz".into(),
+            rule: "MATCH".into(),
+            ..dns_matched.clone()
+        };
+        assert!(!dns_record_is_unmatched(&dns_matched, &[]));
+        assert!(dns_record_is_unmatched(&dns_unmatched, &[]));
+        assert!(!dns_record_is_unmatched(&dns_unmatched, &covered));
+    }
+
+    #[test]
+    fn rule_matcher_quic_colon_port_and_no_resolve_cidr() {
+        let udp_quic = ActiveConnectionInfo {
+            id: "q-1".into(),
+            network: "udp".into(),
+            host: "www.google.com".into(),
+            destination: "142.250.1.1:443".into(),
+            process: "chrome.exe".into(),
+            rule: "MATCH".into(),
+            target: "PROXY".into(),
+            chains: vec![],
+            upload: 0,
+            download: 0,
+        };
+        let quic_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::Quic,
+            action: crate::proxy::RuleAction::Reject,
+        };
+        assert!(connection_matches_rule_matcher(
+            &udp_quic,
+            &quic_rule.matcher
+        ));
+
+        let colon_port_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::DestinationPort("400:500".into()),
+            action: crate::proxy::RuleAction::Proxy,
+        };
+        assert!(connection_matches_rule_matcher(
+            &udp_quic,
+            &colon_port_rule.matcher
+        ));
+
+        // 带 no-resolve 的 IP-CIDR 规则不会命中含真实域名的连接（即使 destination 是 IP:443）
+        let cidr_rule = crate::proxy::TrafficRule {
+            matcher: crate::proxy::RuleMatcher::IpCidr("142.250.0.0/16".into()),
+            action: crate::proxy::RuleAction::Proxy,
+        };
+        assert!(!connection_matches_rule_matcher(
+            &udp_quic,
+            &cidr_rule.matcher
+        ));
+
+        // 裸 IPv6 地址（未带端口）不应把最后一段解析为端口
+        assert_eq!(extract_connection_port("fe80::443"), None);
+        assert_eq!(extract_connection_port("[fe80::443]:8443"), Some(8443));
+
+        // Subscription 模式同时覆盖 user rules + subscription_rules_yaml；Rule 模式绝不读取订阅文本
+        let sub_cfg = crate::proxy::MihomoConfigOptions {
+            routing_mode: crate::proxy::RoutingMode::Subscription,
+            rules: vec![quic_rule.clone()],
+            subscription_rules_yaml: Some("- DOMAIN-SUFFIX,983698.xyz,DIRECT".into()),
+            ..Default::default()
+        };
+        let sub_covered = effective_covered_rules(&sub_cfg, "");
+        assert_eq!(sub_covered.len(), 2);
+
+        let rule_cfg = crate::proxy::MihomoConfigOptions {
+            routing_mode: crate::proxy::RoutingMode::Rule,
+            rules: vec![],
+            subscription_rules_yaml: Some("- DOMAIN-SUFFIX,983698.xyz,DIRECT".into()),
+            ..Default::default()
+        };
+        assert!(effective_covered_rules(&rule_cfg, "- DOMAIN-SUFFIX,foo.com,PROXY").is_empty());
     }
 }

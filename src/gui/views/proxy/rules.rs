@@ -992,10 +992,33 @@ impl VpnApp {
                         if save_rules_clicked {
                             let import =
                                 crate::proxy::rule_io::parse_rules_text(&self.custom_rules_text);
-                            self.proxy_config.rules = import.rules;
                             if self.proxy_config.routing_mode == RoutingMode::Subscription {
+                                // Subscription 模式下编辑器编辑的是订阅规则文本，绝不能覆盖并重复写入 proxy_config.rules，
+                                // 以免破坏 IP-CIDR6/DOMAIN-REGEX/策略组名并导致规则双倍生成。
                                 self.proxy_config.subscription_rules_yaml =
                                     Some(self.custom_rules_text.clone());
+                                crate::gui::views::proxy::connections::prune_recent_unmatched_by_rules(
+                                    &mut self.recent_unmatched_connections,
+                                    &import.rules,
+                                );
+                                self.pending_rule_conn_prune =
+                                    import.rules.iter().map(|r| r.matcher.clone()).collect();
+                            } else {
+                                self.proxy_config.rules = import.rules.clone();
+                                crate::gui::views::proxy::connections::prune_recent_unmatched_by_rules(
+                                    &mut self.recent_unmatched_connections,
+                                    &self.proxy_config.rules,
+                                );
+                                if crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
+                                    self.proxy_config.routing_mode,
+                                ) {
+                                    self.pending_rule_conn_prune = self
+                                        .proxy_config
+                                        .rules
+                                        .iter()
+                                        .map(|r| r.matcher.clone())
+                                        .collect();
+                                }
                             }
                             self.save_proxy_config();
                             if !import.unparsed.is_empty() {

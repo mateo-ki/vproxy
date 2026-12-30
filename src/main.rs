@@ -991,7 +991,7 @@ fn main() -> Result<()> {
     }
 
     // Background scheduler: auto-fetch / auto-speedtest
-    let scheduler_handle = Scheduler::new(db.clone(), collector.clone(), speedtester.clone());
+    let scheduler_handle = Scheduler::new(db.clone(), collector.clone(), speedtester.fork());
     {
         let scheduler = scheduler_handle.clone();
         rt.spawn(async move {
@@ -1004,7 +1004,7 @@ fn main() -> Result<()> {
         AppState {
             db: db.clone(),
             collector: collector.clone(),
-            speedtester: speedtester.clone(),
+            speedtester: speedtester.fork(),
             tasks: tasks.clone(),
             kernel_manager: kernel_manager.clone(),
             proxy_manager: proxy_manager.clone(),

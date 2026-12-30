@@ -506,7 +506,12 @@ impl Database {
 
     async fn ensure_column(&self, table: &str, column: &str, decl: &str) -> Result<()> {
         let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
-        let _ = sqlx::query(&sql).execute(&self.pool).await;
+        if let Err(err) = sqlx::query(&sql).execute(&self.pool).await {
+            let msg = err.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column name") {
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
 

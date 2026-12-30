@@ -1550,12 +1550,27 @@ impl VpnApp {
                                     self.set_proxy_config(saved.config);
                                     let pending_matchers =
                                         std::mem::take(&mut self.pending_rule_conn_prune);
+                                    let covered = crate::gui::views::proxy::connections::effective_covered_rules(
+                                        &self.proxy_config,
+                                        &self.custom_rules_text,
+                                    )
+                                    .into_owned();
+                                    crate::gui::views::proxy::connections::prune_recent_unmatched_by_rules(
+                                        &mut self.recent_unmatched_connections,
+                                        &covered,
+                                    );
                                     if saved.applied
                                         && crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
                                             self.proxy_config.routing_mode,
                                         )
                                     {
-                                        self.close_stale_unmatched_connections(&pending_matchers);
+                                        if pending_matchers.is_empty() {
+                                            let all_matchers: Vec<crate::proxy::RuleMatcher> =
+                                                covered.iter().map(|r| r.matcher.clone()).collect();
+                                            self.close_stale_unmatched_connections(&all_matchers);
+                                        } else {
+                                            self.close_stale_unmatched_connections(&pending_matchers);
+                                        }
                                     }
                                     // 模式开关（系统代理/TUN）在保存期间登记的待应用变更：
                                     // busy 已清、配置已落库，此时才能真正走热切换/重启。
@@ -1571,6 +1586,8 @@ impl VpnApp {
                                     self.pending_mode_apply = None;
                                     self.pending_rule_conn_prune.clear();
                                     self.status = format!("保存代理配置失败: {error:#}");
+                                    // 后端已回滚数据库/内核状态，同步刷回 UI 配置以免规则微标失真
+                                    self.reload_proxy();
                                 }
                             }
                         }
@@ -1884,20 +1901,18 @@ impl VpnApp {
                                 self.flush_rule_hits();
                             }
                             let closed_now = chrono::Local::now().format("%H:%M:%S").to_string();
-                            let covered_rules: &[crate::proxy::TrafficRule] =
-                                if crate::gui::views::proxy::connections::routing_mode_uses_user_rules(
-                                    self.proxy_config.routing_mode,
-                                ) {
-                                    &self.proxy_config.rules
-                                } else {
-                                    &[]
-                                };
+                            let covered_rules =
+                                crate::gui::views::proxy::connections::effective_covered_rules(
+                                    &self.proxy_config,
+                                    &self.custom_rules_text,
+                                )
+                                .into_owned();
                             crate::gui::views::proxy::connections::record_closed_unmatched_connections(
                                 &mut self.recent_unmatched_connections,
                                 &self.active_connections,
                                 &connections,
                                 &closed_now,
-                                covered_rules,
+                                &covered_rules,
                             );
                             self.active_connections = connections;
 

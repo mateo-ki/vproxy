@@ -181,7 +181,6 @@ pub fn sync_geo_to_all_kernels(src_dir: &Path) -> Vec<String> {
     let root = crate::kernel::managed_kernel_root();
     let kernel_dirs = [
         root.join("mihomo"),
-        root.join("vp_core"),
         root.join("vpcore"),
         root.join("meow"),
         root.join("xray"),

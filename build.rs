@@ -3,10 +3,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/windows.rc");
     println!("cargo:rerun-if-changed=Cargo.toml");
 
-    // 版本号只有一个真源：Cargo.toml 的 version。build.rs 把它落到 `target/cargo-version.txt`，
-    // 安装包脚本（installer/vpn-parser.iss）读那个文件 —— 这样就不会再出现
+    // 版本号只有一个真源：Cargo.toml 的 version。build.rs 把它落到 `target/cargo-version.iss`，
+    // 安装包脚本（installer/vproxy.iss）读那个文件 —— 这样就不会再出现
     // "Cargo.toml 写 1.0.0、安装包写 1.0、tag 写 v1.0.1" 三处各说各话。
-    // OUT_DIR 形如 target/<profile>/build/vpn-parser-<hash>/out，往上找到 build 再退两级就是 target。
+    // OUT_DIR 形如 target/<profile>/build/vproxy-<hash>/out，往上找到 build 再退两级就是 target。
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR 未设置"));
     if let Some(target_dir) = out_dir
         .ancestors()

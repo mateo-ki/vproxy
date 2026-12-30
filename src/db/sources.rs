@@ -25,20 +25,35 @@ impl Database {
         .await?;
         let mut sources: Vec<Source> = rows.into_iter().map(row_to_source).collect();
 
-        // 确保“导入节点 / 本地自建节点池”订阅源始终常驻
+        // 保持只读语义：若因外部清理等导致未分组源记录不在库中，仅在内存中补齐虚拟默认条目，不触发写入。
         if !sources.iter().any(|s| s.id == super::UNGROUPED_SOURCE_ID) {
-            let _ = sqlx::query(
-                r#"INSERT OR IGNORE INTO sources
-                   (id, name, url_template, enabled, remark, last_fetch_at, last_status,
-                    last_node_count, created_at, updated_at)
-                   VALUES ('__ungrouped__', '导入节点', 'local://ungrouped', 1, '本地导入 / 剪贴板自建节点池',
-                           NULL, 'local', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z')"#,
-            )
-            .execute(&self.pool)
-            .await;
-            if let Ok(Some(s)) = self.get_source(super::UNGROUPED_SOURCE_ID).await {
-                sources.push(s);
-            }
+            let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap_or_else(Utc::now);
+            sources.push(Source {
+                id: super::UNGROUPED_SOURCE_ID.to_string(),
+                name: "导入节点".to_string(),
+                url_template: "local://ungrouped".to_string(),
+                enabled: true,
+                remark: Some("本地导入 / 剪贴板自建节点池".to_string()),
+                last_fetch_at: None,
+                last_status: Some("local".to_string()),
+                last_node_count: 0,
+                last_resolved_url: None,
+                last_etag: None,
+                last_modified: None,
+                content_sha256: None,
+                fail_streak: 0,
+                last_fetch_host: None,
+                push_disabled: false,
+                rules_yaml: None,
+                groups_yaml: None,
+                user_agent: None,
+                upload_bytes: None,
+                download_bytes: None,
+                total_bytes: None,
+                expire_at: None,
+                created_at: epoch,
+                updated_at: epoch,
+            });
         }
 
         // 动态校准未分组/导入源的当前真实节点总数（若节点分片库已落盘）
@@ -46,15 +61,12 @@ impl Database {
             .iter_mut()
             .find(|s| s.id == super::UNGROUPED_SOURCE_ID)
         {
-            let ungrouped_path = self.node_db_path(None);
-            if ungrouped_path.exists() {
-                if let Ok(pool) = self.open_node_pool(None).await {
-                    if let Ok(count) = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM nodes")
-                        .fetch_one(&pool)
-                        .await
-                    {
-                        ungrouped.last_node_count = count;
-                    }
+            if let Ok(Some(pool)) = self.open_node_pool_if_exists(None).await {
+                if let Ok(count) = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM nodes")
+                    .fetch_one(&pool)
+                    .await
+                {
+                    ungrouped.last_node_count = count;
                 }
             }
         }
